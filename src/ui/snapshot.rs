@@ -238,7 +238,7 @@ mod tests {
                 (&mut cfg.beside_fit, &mut cfg.beside_side), (&mut cfg.picture_search, "", &mut cfg.browser_link, "", &mut false),
                 &mut pin, &mut picking, &mut insert, &mut quit, &mut filter, &counts, &mut select, None, false, false, &keys,
             );
-            crate::ui::arrange_bar::show(ctx, 3, false, None, &m, &mut apart, &mut dim, &mut pack, &keys, false, None, false, &[], &[], false, &mut None);
+            crate::ui::arrange_bar::show(ctx, 3, false, None, &m, &mut apart, &mut dim, &mut pack, &keys, false, None, false, &[], &[], false, None, &mut None);
             crate::ui::slide_panel::show(ctx, &mut panel, &mut cfg, 10.0, &m);
             crate::ui::layer_panel::show(ctx, &mut cache, 0, &mut m);
             if with_palette {
@@ -252,6 +252,8 @@ mod tests {
         shoot("palette", [1500.0, 860.0], 1.0, &[Step::Idle], |ctx| draw(ctx, true));
         let mut find = crate::ui::find_bar::FindBar::default();
         find.open();
+        // Two tags linked as the same artist show each other.
+        find.aliases = Some(std::sync::Arc::new(vec![vec!["pose".to_string(), "study".to_string()]]));
         let tags = || {
             ["character", "pose", "study", "hands"]
                 .iter()
@@ -302,7 +304,7 @@ mod tests {
         let tags: Vec<(String, bool)> = [("pose", false), ("character", false), ("ref", true), ("hands", false), ("study", false)].iter().map(|(t, s)| (t.to_string(), *s)).collect();
         let mut asked = None;
         let mut draw = |ctx: &egui::Context| {
-            if let Some(a) = crate::ui::arrange_bar::show(ctx, 1, false, None, &m, &mut apart, &mut dim, &mut pack, &keys, false, None, false, &tags, &[], false, &mut None) {
+            if let Some(a) = crate::ui::arrange_bar::show(ctx, 1, false, None, &m, &mut apart, &mut dim, &mut pack, &keys, false, None, false, &tags, &[], false, Some("https://x.com/kaizin/status/1"), &mut None) {
                 asked = Some(a);
             }
         };

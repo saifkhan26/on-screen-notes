@@ -21,6 +21,7 @@ const LENS_URL = "https://www.google.com/?olud";
 // content.js's `sendAll` takes ("post": every picture of the post).
 const ACTIONS = [
   ["osn-send", "Send to On-Screen Notes", "send"],
+  ["osn-tagged", "Send, tagged with who posted it", "tagged"],
   ["osn-post", "Send all pictures in this post", "post"],
   ["osn-frame", "Send this video frame", "frame"],
   ["osn-record", "Record video as it plays", "record"],
@@ -35,8 +36,12 @@ function setupMenus() {
     .catch(() => {})
     .then(() => {
       for (const [id, title] of ACTIONS) api.contextMenus.create({ id, title, contexts: ["all"] });
+      api.contextMenus.create({ id: "osn-who", title: "Is this artist on my slides?", contexts: ["all"] });
       api.contextMenus.create({ id: "osn-pick", title: "Pick media to send…", contexts: ["all"] });
       api.contextMenus.create({ id: "osn-grid", title: "All media on this page…", contexts: ["all"] });
+      api.contextMenus.create({ id: "osn-shot", title: "Screenshot an area…", contexts: ["all"] });
+      api.contextMenus.create({ id: "osn-text", title: "Send highlighted text", contexts: ["selection"] });
+      api.contextMenus.create({ id: "osn-clipboard", title: "Send what's on the clipboard", contexts: ["all"] });
       api.contextMenus.create({ id: "osn-sep", type: "separator", contexts: ["all"] });
       api.contextMenus.create({ id: "osn-slides", title: "Send to: the open slide", contexts: ["all"] });
       api.contextMenus.create({ id: "osn-slide-open", parentId: "osn-slides", type: "radio", title: "The open slide", checked: true, contexts: ["all"] });
@@ -61,6 +66,10 @@ api.contextMenus.onClicked.addListener((info, tab) => {
   if (action) sendFromMenu(info, tab, action[2]);
   else if (id === "osn-pick") togglePicker(tab);
   else if (id === "osn-grid") toggleGrid(tab);
+  else if (id === "osn-who") whoAt(tab, info.frameId ?? 0, true);
+  else if (id === "osn-shot") toggleShot(tab);
+  else if (id === "osn-text") sendSelected(tab, info);
+  else if (id === "osn-clipboard") sendClipboard(tab);
   else if (id === "osn-tags") askTags(tab);
   else if (id === "osn-lens-tag") tagFromMenu(info, tab);
   else if (id.startsWith("osn-slide-")) pickSlide(id);
@@ -80,8 +89,13 @@ function keyAction(id, tab) {
   if (!action) return;
   if (action.where === "pointer") sendHovered(tab, action.mode);
   else if (action.where === "link") tagHovered(tab);
+  else if (action.where === "who") whoAt(tab, 0, false);
+  else if (action.where === "text") sendSelected(tab, {});
   else if (id === "pick") togglePicker(tab);
   else if (id === "grid") toggleGrid(tab);
+  else if (id === "shot") toggleShot(tab);
+  else if (id === "shot-again") shotAgain(tab);
+  else if (id === "clipboard") sendClipboard(tab);
   else if (id === "tags") askTags(tab);
   else if (id === "same-artist") {
     lensSame().then((r) => {
@@ -128,8 +142,29 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
   if (msg.type === "osn-relay-toast") {
-    toast(sender.tab, msg.text, msg.kind);
+    toast(sender.tab, msg.text, msg.kind, msg.actions);
     return;
+  }
+  if (msg.type === "osn-artists") {
+    artistsInfo(msg.names || [], !!msg.quiet).then(
+      (artists) => sendResponse({ ok: true, artists }),
+      (e) => sendResponse({ ok: false, error: e?.message || String(e) }),
+    );
+    return true;
+  }
+  if (msg.type === "osn-never") {
+    setNever(msg.author, msg.never !== false, !!msg.undo).then((r) => {
+      if (sender.tab && !msg.quiet) toast(sender.tab, r.ok ? r.message : r.error, r.ok ? "ok" : "error");
+      sendResponse(r);
+    });
+    return true;
+  }
+  if (msg.type === "osn-never-list") {
+    appRequest("POST", "/v1/artists", { headers: { "X-OSN-Names": "" } }).then(
+      (j) => sendResponse({ ok: true, never: j.never || [] }),
+      (e) => sendResponse({ ok: false, error: e?.message || String(e) }),
+    );
+    return true;
   }
   if (msg.type.startsWith("osn-lens-")) {
     lensMessage(msg, sender).then(sendResponse, (e) => sendResponse({ ok: false, error: e?.message || String(e) }));
@@ -154,6 +189,18 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg.type === "osn-look") {
     lookFor(msg.desc, sender.tab).then(sendResponse);
+    return true;
+  }
+  if (msg.type === "osn-send-shot") {
+    shoot(msg.desc, sender.tab).then(sendResponse);
+    return true;
+  }
+  if (msg.type === "osn-send-text") {
+    sendText(msg.text, msg.page, sender.tab).then(sendResponse);
+    return true;
+  }
+  if (msg.type === "osn-check-artist") {
+    checkArtist(msg.author).then(sendResponse);
     return true;
   }
 });
@@ -210,6 +257,36 @@ async function toggleGrid(tab) {
   if (await ensureContent(tab)) {
     await api.tabs.sendMessage(tab.id, { type: "osn-grid" }, { frameId: 0 }).catch(() => {});
   }
+}
+
+async function shotAgain(tab) {
+  if (await ensureContent(tab)) await api.tabs.sendMessage(tab.id, { type: "osn-shot-again" }, { frameId: 0 }).catch(() => {});
+}
+
+async function toggleShot(tab) {
+  if (await ensureContent(tab)) {
+    await api.tabs.sendMessage(tab.id, { type: "osn-shot" }, { frameId: 0 }).catch(() => {});
+  }
+}
+
+// The area the page's box was drawn over, as the screen shows it, sent
+// as a picture. Taken before anything else, so no note of the
+// extension's own ("Connecting…") is in it.
+async function shoot(desc, tab) {
+  let blob;
+  try {
+    blob = await screenGrab(tab, desc);
+  } catch (e) {
+    return { ok: false, error: `Couldn't take the screenshot: ${e?.message || e}` };
+  }
+  return send(desc, tab, blob);
+}
+
+// "Is this artist on my slides?" in `frameId`: where the right-click was
+// (`click`), else where the pointer is.
+async function whoAt(tab, frameId, click) {
+  if (!(await ensureContent(tab, frameId))) return;
+  await api.tabs.sendMessage(tab.id, { type: "osn-who", click }, { frameId }).catch(() => {});
 }
 
 // A key: act on what is under the pointer (`mode` as content.js's
@@ -327,6 +404,89 @@ function sentNote(x) {
   return s;
 }
 
+// ---- Text, the clipboard, artists ---------------------------------------
+
+// The highlighted text in `tab`: in the frame the right-click was in,
+// else in whichever frame has some.
+async function selectionIn(tab, frameId) {
+  if (frameId != null) {
+    const r = await api.tabs.sendMessage(tab.id, { type: "osn-get-text" }, { frameId }).catch(() => null);
+    if (r && r.text) return r.text;
+  }
+  try {
+    const found = await api.scripting.executeScript({
+      target: { tabId: tab.id, allFrames: true },
+      func: () => (globalThis.OSNSites ? globalThis.OSNSites.selectionText(document) : String(getSelection() || "").trim()),
+    });
+    for (const f of found || []) if (f && f.result) return f.result;
+  } catch {
+    /* a page scripts can't go in */
+  }
+  return "";
+}
+
+// Highlighted text as a label in the app: `{ ok, message }`.
+async function sendText(text, page, tab) {
+  try {
+    const app = await appStatus();
+    if (!app.running) throw new Error(NOT_RUNNING);
+    if (!app.paired) toast(tab, "Connecting — press Connect in On-Screen Notes", "");
+    const x = await extras({});
+    await appRequest("POST", "/v1/text", { headers: { ...x.headers, "Content-Type": "text/plain; charset=utf-8", "X-OSN-Page": enc(page) }, body: text });
+    return { ok: true, message: `Sent the text to On-Screen Notes as a label${sentNote(x)}` };
+  } catch (e) {
+    return { ok: false, error: e?.message || String(e) };
+  }
+}
+
+// The menu's (or a browser shortcut's) "Send highlighted text".
+async function sendSelected(tab, info) {
+  await ensureContent(tab); // for its note
+  // Chrome's `selectionText` loses the line breaks: the page's own first.
+  const text = (await selectionIn(tab, info.frameId ?? null)) || (info.selectionText || "").trim();
+  if (!text) {
+    toast(tab, "Highlight some text first", "error");
+    return;
+  }
+  const r = await sendText(text, info.pageUrl || tab.url || "", tab);
+  toast(tab, r.ok ? r.message : r.error, r.ok ? "ok" : "error");
+}
+
+// What's on the clipboard (a screenshot copied, a picture, text), sent:
+// the app reads it, so the extension needs no permission to.
+async function sendClipboard(tab) {
+  await ensureContent(tab); // for its note
+  try {
+    const app = await appStatus();
+    if (!app.running) throw new Error(NOT_RUNNING);
+    if (!app.paired) toast(tab, "Connecting — press Connect in On-Screen Notes", "");
+    const x = await extras({});
+    const j = await appRequest("POST", "/v1/paste", { headers: x.headers });
+    const where = sentNote(x);
+    if (j.what === "picture") toast(tab, `Sent the clipboard's picture to On-Screen Notes${where}`, "ok");
+    else if (j.what === "text") toast(tab, `Sent the clipboard's text to On-Screen Notes as a label${where}`, "ok");
+    else if (j.what === "objects") toast(tab, "The clipboard holds things copied in On-Screen Notes — paste them there with Ctrl+V", "error");
+    else toast(tab, "Nothing to send: the clipboard holds no picture or text", "error");
+  } catch (e) {
+    toast(tab, e?.message || String(e), "error");
+  }
+}
+
+// Ask the app for its tag for `author`; it opens its find on the tag
+// when it has one. `{ ok, message }`.
+async function checkArtist(author) {
+  try {
+    const j = await appRequest("POST", "/v1/artist", { headers: { "X-OSN-Author": enc(author) } });
+    const unread = j.unread ? ` (${j.unread} slide${j.unread === 1 ? "" : "s"} not read yet)` : "";
+    if (!j.found) return { ok: true, message: `No #${j.tag} on your slides yet${unread}` };
+    const things = j.objects === 1 ? "1 thing" : `${j.objects} things`;
+    const slides = j.slides === 1 ? "1 slide" : `${j.slides} slides`;
+    return { ok: true, message: `#${j.tag}: ${things} on ${slides} — showing them in On-Screen Notes${unread}` };
+  } catch (e) {
+    return { ok: false, error: e?.message || String(e) };
+  }
+}
+
 // ---- Looking at a picture: on a slide already? like it? ---------------
 
 // What the page shows of a picture, small: at most `side` on its long
@@ -378,8 +538,56 @@ async function lookFor(desc) {
   }
 }
 
-function toast(tab, text, kind) {
-  if (tab) api.tabs.sendMessage(tab.id, { type: "osn-toast", text, kind }, { frameId: 0 }).catch(() => {});
+// A note on the page; `actions`: buttons, each `{ label, msg }` — a
+// click sends `msg` here, as a content script would.
+function toast(tab, text, kind, actions = []) {
+  if (tab) api.tabs.sendMessage(tab.id, { type: "osn-toast", text, kind, actions }, { frameId: 0 }).catch(() => {});
+}
+
+// ---- What the app knows of artists -------------------------------------
+// Kept a minute (the counts change as you send), asked many at once.
+
+const artistCache = new Map(); // folded handle → { info, at }
+const ARTIST_KEEP_MS = 60_000;
+
+// `{ folded handle: { found, name, tag, aliases, objects, slides, never } }`
+// for `names`. `quiet`: never asks to connect (it runs as the pointer moves).
+async function artistsInfo(names, quiet) {
+  const now = Date.now();
+  const want = [...new Set(names.map((n) => String(n || "").replace(/^@/, "").trim()).filter(Boolean))];
+  const missing = want.filter((n) => {
+    const c = artistCache.get(n.toLowerCase());
+    return !c || now - c.at > ARTIST_KEEP_MS;
+  });
+  for (let i = 0; i < missing.length; i += 64) {
+    const part = missing.slice(i, i + 64);
+    const j = await appRequest("POST", "/v1/artists", { headers: { "X-OSN-Names": part.map(enc).join(",") }, quiet });
+    for (const a of j.artists || []) artistCache.set(String(a.name).toLowerCase(), { info: { ...a, unread: j.unread || 0 }, at: now });
+  }
+  const out = {};
+  for (const n of want) {
+    const c = artistCache.get(n.toLowerCase());
+    if (c) out[n.toLowerCase()] = c.info;
+  }
+  return out;
+}
+
+function forgetArtists(names) {
+  for (const n of names) if (n) artistCache.delete(String(n).replace(/^@/, "").toLowerCase());
+}
+
+// The account `author` posts others' art (`never`), or not after all;
+// `undo`: its handle comes off what was just sent tagged with it.
+async function setNever(author, never, undo) {
+  try {
+    const j = await appRequest("POST", "/v1/never", { headers: { "X-OSN-Author": enc(author), "X-OSN-Never": never ? "1" : "0", "X-OSN-Undo": undo ? "1" : "0" } });
+    forgetArtists([author]);
+    if (!never) return { ok: true, message: `@${author} can be the artist again` };
+    const off = j.untagged ? ` — #${author} taken off what you just sent` : "";
+    return { ok: true, message: `@${author} is never the artist now${off}` };
+  } catch (e) {
+    return { ok: false, error: e?.message || String(e) };
+  }
 }
 
 async function sendFromMenu(info, tab, mode) {
@@ -725,6 +933,7 @@ async function send(desc, tab, blob = null) {
     const who = desc.author && !x.tags ? ` — posted by @${desc.author}` : "";
     const grab = file.grabbed ? " (as shown on screen: the site would not hand over the file)" : "";
     refreshSlides();
+    forgetArtists([desc.author, ...(desc.tags || [])]);
     return { ok: true, message: `Sent to On-Screen Notes${sentNote(x)}${who}${grab}` };
   } catch (e) {
     return { ok: false, error: e?.message || String(e) };
@@ -827,7 +1036,8 @@ async function lensPicture(l) {
 
 // "Find the artist, then send" from a page: look the picture up in a new
 // tab; it is sent once the artist is picked there (or without one).
-async function lensFromPage(desc, tab) {
+// `sent`: it was sent already (untagged): the pick tags it in the app.
+async function lensFromPage(desc, tab, sent = false) {
   const file = await getFile(desc, tab);
   const id = `b${Date.now()}`;
   lensFiles.clear();
@@ -835,8 +1045,21 @@ async function lensFromPage(desc, tab) {
   lensPictures.clear();
   lensPictures.set(id, await lensJpeg(file.blob));
   const t = await api.tabs.create({ url: LENS_URL, index: tab.index + 1, openerTabId: tab.id });
-  await lensSave({ mode: "browser", tabId: t.id, id, index: 1, total: 1, sourceTabId: tab.id, desc });
+  await lensSave({ mode: "browser", tabId: t.id, id, index: 1, total: 1, sourceTabId: tab.id, desc, sent });
   return { ok: true, message: "Looking it up on Google Lens — pick the artist there" };
+}
+
+// Tag a picture sent earlier (untagged) with the artist picked for it.
+async function tagSent(desc, pick) {
+  try {
+    const headers = { "X-OSN-Media": enc((desc.urls || [])[0] || ""), "X-OSN-Author": enc(pick.author), "X-OSN-Site": enc(pick.site || ""), "X-OSN-Post": enc(pick.post || desc.post || "") };
+    await appRequest("POST", "/v1/tag-sent", { headers });
+    forgetArtists([pick.author]);
+    return { ok: true, message: `Tagged #${pick.author} in On-Screen Notes` };
+  } catch (e) {
+    const gone = /not sent this run/.test(e.message || "");
+    return { ok: false, error: gone ? "On-Screen Notes doesn't have that picture from this run any more — tag it there" : e?.message || String(e) };
+  }
 }
 
 // Send the picture looked up from a page, with the artist picked (or
@@ -845,7 +1068,9 @@ async function sendPicked(l, pick) {
   const desc = { ...l.desc, author: pick.author || l.desc.author, site: pick.site || l.desc.site, post: pick.post || l.desc.post, tags: pick.author ? [pick.author] : [] };
   const source = { id: l.sourceTabId };
   const file = lensFiles.get(l.id);
-  const r = file ? await send(desc, source, file.blob) : await send(desc, source);
+  let r;
+  if (l.sent) r = pick.author ? await tagSent(l.desc, pick) : { ok: true, message: "Left without an artist" };
+  else r = file ? await send(desc, source, file.blob) : await send(desc, source);
   if (r.ok && pick.author) await rememberArtist(pick.author, pick.site);
   await lensSave(null);
   lensFiles.delete(l.id);
@@ -996,7 +1221,7 @@ async function lensMessage(msg, sender) {
     case "osn-lens-same":
       return lensSame();
     case "osn-lens-browser":
-      return lensFromPage(msg.desc, sender.tab);
+      return lensFromPage(msg.desc, sender.tab, !!msg.sent);
     case "osn-lens-upload-here": {
       const l = await lensLoad();
       if (!l || l.tabId !== tabId) return { how: "inactive" };

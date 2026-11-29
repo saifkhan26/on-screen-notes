@@ -13,6 +13,46 @@ browsers (Manifest V3).
   `Shift`+click picks several and `Enter` sends them, `Ctrl`+click sends a
   video's frame, `Alt`+click records a video as it plays, `Esc` stops.
 - **Send what's under the pointer**: `Alt+Shift+D` — no menu, no picker.
+- **Send, tagged with who posted it**: `Alt+Shift+F` (or the right-click menu)
+  — the same, with the poster's handle put on as a tag right away, spelled as
+  the artist's tag you have already (`kaizin.art` joins your `kaizin_art`).
+  "Send all pictures of the post, tagged" has a key too (none by default).
+- **Is this artist on my slides?**: `Alt+Shift+W` (or the right-click menu)
+  over a post, a link to an artist, or their page — or with their name
+  highlighted, or a right-clicked link whose text is their name — and
+  On-Screen Notes comes to the front with find open on their tag; the page
+  says how many things carry it, or that none do yet. Names match your tags
+  whatever the case and punctuation (`Kaizin.Art` finds `#kaizin_art`).
+- **Accounts that are never the artist** (reposters, aggregator pages, pinners):
+  add one from the note after a tagged send (*@x isn't the artist* — it also
+  takes the tag off what you just sent), from the app (right-click a
+  `+#handle` chip), or in the options. A tagged send from such an account
+  looks for a credit in the post ("art by @x", "🎨 @x", "credit: @x") and tags
+  that artist; with none it sends untagged and offers *Find the artist (Lens)*,
+  which tags the picture already sent.
+- **How many of an artist's you have**: the picker's label and each tile of
+  *All media on this page* say `@handle · 34 on your slides` (or `new`, or
+  `reposts`). Opt in to a chip on posts in the options (it shows when the
+  pointer rests on a post; a click opens them in the app's find).
+- **Tagged in the picker and the grid**: `Alt+T` in the picker turns tagging
+  with the poster on or off; the grid has a *Tag with poster* switch.
+- **Already on a slide?** Sending a picture you have asks first: the same key
+  again sends it anyway (or *Send it anyway* / *Show it* on the note). Several
+  at once leave copies out and say how many. Options: Ask / Skip / Send.
+- **Screenshot an area**: `Alt+Shift+C` (or the right-click menu). The part
+  under the pointer is outlined — the wheel picks a bigger or smaller one,
+  a click takes it — or drag your own box (hold `Space` to move it while
+  dragging). Hold `Shift` as you let go to adjust it (drag a corner or the box,
+  `Enter` takes it). `Enter` alone sends the whole visible page, `Esc` stops.
+  *Screenshot the same area again* (a key you set) takes the last box again —
+  handy for a paused video's next frame. No need for the browser's own tool.
+- **Send highlighted text**: `Alt+Shift+X` (or right-click the highlight) — a
+  label on the slide, with your send tags. The label remembers the page: select
+  it in the app and the arrange bar's *Open the page* button opens it. Pictures
+  sent from the browser have the same button (their post, else their page).
+- **Send what's on the clipboard**: `Alt+Shift+V` (or the right-click menu) — a
+  picture (a screenshot you copied) or text. The app reads the clipboard, so
+  the extension needs no clipboard permission.
 - **All media on this page**: `Alt+Shift+A` or the right-click menu — every
   picture, GIF and video on the page as a grid; tick some (or *Select all*, or
   *Select ones not on a slide*) and send them. Tiles already on a slide say
@@ -144,10 +184,14 @@ Set them in the extension's options (`about:addons` → the extension →
 row — click it and press the new keys (`Esc` keeps the old one, `Backspace`
 takes it off). A key moved from one action to another leaves the first without
 one, and keys the browser keeps for itself (`Ctrl+W`, `Ctrl+T`…) are refused.
-Defaults: `Alt+Shift+D` send what's under the pointer, `Alt+Shift+S` the picker,
-`Alt+Shift+A` all media on the page, `Alt+Shift+T` *Tag as the artist* while Find
-artist looks a picture up (the name you highlighted, else the link under the
-pointer); the rest have none.
+Defaults: `Alt+Shift+D` send what's under the pointer, `Alt+Shift+F` the same,
+tagged with who posted it, `Alt+Shift+W` is this artist on my slides?,
+`Alt+Shift+C` screenshot an area, `Alt+Shift+X` send highlighted text,
+`Alt+Shift+V` send the clipboard, `Alt+Shift+S` the picker, `Alt+Shift+A` all
+media on the page, `Alt+Shift+T` *Tag as the artist* while Find artist looks a
+picture up (the name you highlighted, else the link under the pointer); the rest
+have none. Keys you set before keep their place; a new default that clashes
+with one of yours is worth a look in the options.
 
 These work on web pages. Every action is also a *browser shortcut* (none set),
 which works even while the address bar has the keyboard: the options' *Browser

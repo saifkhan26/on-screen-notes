@@ -625,6 +625,11 @@ pub enum TagAction {
     /// This tag names an artist (`true`) or not ("Find artist" passes over
     /// pictures with an artist's tag).
     Artist(String, bool),
+    /// These two tags name the same artist (another site's handle): both
+    /// stay, find and counts take them together.
+    Link(String, String),
+    /// This tag no longer names the same artist as the ones linked to it.
+    Unlink(String),
 }
 
 /// A small copy of `img` to show, its long side at most `THUMB` pixels.
@@ -687,6 +692,16 @@ pub struct FindBar {
     /// The tags that name an artist, for the tag list's switches (the app
     /// sets it); `None` hides them.
     pub artist_tags: Option<std::sync::Arc<std::collections::HashSet<String>>>,
+    /// Tags that name the same artist, a group each (folded): the tag
+    /// list shows them linked (the app sets it).
+    pub aliases: Option<std::sync::Arc<Vec<Vec<String>>>>,
+    /// A `#tag` search lists only that tag, not the ones linked to it.
+    pub only_tag: bool,
+    /// Said under the search while a `#tag` has linked tags (the app sets
+    /// it): which, with a switch for `only_tag`.
+    pub alias_note: Option<String>,
+    /// The tag whose same-artist tag is being picked in the tag list.
+    tag_linking: Option<String>,
     /// The tag being renamed in the tag list, and the name typed so far.
     tag_renaming: Option<(String, String)>,
     /// The rename field has yet to take the keyboard.
@@ -771,6 +786,7 @@ impl FindBar {
     pub fn close(&mut self) {
         self.open = false;
         self.tag_renaming = None;
+        self.tag_linking = None;
         self.tag_removing = None;
         self.retire_thumbs();
         if let Some(p) = &mut self.picture {
@@ -1301,8 +1317,19 @@ impl FindBar {
                     } else {
                         ui.label(egui::RichText::new(status).small().color(theme::TEXT_MUTED));
                     }
+                    if let (Some(note), None) = (&self.alias_note, self.rows()) {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(note).small().color(theme::TEXT_MUTED));
+                            let flip = if self.only_tag { "with the same artist's other tags" } else { "only this tag" };
+                            if ui.link(egui::RichText::new(flip).small()).clicked() {
+                                self.only_tag = !self.only_tag;
+                                ui.ctx().request_repaint();
+                            }
+                        });
+                    }
                     if self.rows().is_none() && self.query.trim().is_empty() {
-                        match tag_list(ui, &mut self.tag_renaming, &mut self.tag_focus, &mut self.tag_removing, &tags(), self.artist_tags.as_deref()) {
+                        let lists = TagLists { artists: self.artist_tags.as_deref(), aliases: self.aliases.as_deref().map(|a| a.as_slice()) };
+                        match tag_list(ui, &mut self.tag_renaming, &mut self.tag_focus, &mut self.tag_removing, &mut self.tag_linking, &tags(), lists) {
                             Some(TagPick::Find(tag)) => {
                                 self.query = format!("#{tag}");
                                 hits = search(&self.query);
@@ -1526,26 +1553,44 @@ enum TagPick {
 /// Most of the bar's height the tag list takes before it scrolls.
 const TAG_LIST_HEIGHT: f32 = 300.0;
 
+/// What the tag list shows beside each tag: `artists`, the tags that name
+/// an artist (as `units::tag_key` folds them), each row's switch for it;
+/// `aliases`, tags that name the same artist, a group each. `None` hides
+/// either.
+struct TagLists<'a> {
+    artists: Option<&'a std::collections::HashSet<String>>,
+    aliases: Option<&'a [Vec<String>]>,
+}
+
 /// Every tag in `index`, a click finding what has it, and beside each its
-/// counts, a rename (into `renaming`, `focus` for its first frame) and a
-/// remove (which asks first: `removing`).
-/// `artists`: the tags that name an artist (as `units::tag_key` folds
-/// them), each row's switch for it; `None` hides the switches.
+/// counts, a rename (into `renaming`, `focus` for its first frame), a
+/// remove (which asks first: `removing`), and a link to the tag that
+/// names the same artist (`linking`: the tag whose other one is being
+/// picked: a click on a tag then links them).
 fn tag_list(
     ui: &mut egui::Ui,
     renaming: &mut Option<(String, String)>,
     focus: &mut bool,
     removing: &mut Option<String>,
+    linking: &mut Option<String>,
     index: &[TagCount],
-    artists: Option<&std::collections::HashSet<String>>,
+    lists: TagLists,
 ) -> Option<TagPick> {
+    let artists = lists.artists;
     ui.add_space(6.0);
     if index.is_empty() {
         ui.label(egui::RichText::new("No tags yet: select something, then the arrange bar's tag button").small().color(theme::TEXT_MUTED));
         return None;
     }
-    let title = format!("Every tag · {} — a click finds what has it; the pen renames it everywhere, the bin removes it", index.len());
+    let title = match linking {
+        Some(from) => format!("Click the tag that names the same artist as #{from} (both stay) — ≈ again stops"),
+        None => format!("Every tag · {} — a click finds what has it; the pen renames it everywhere, the bin removes it, ≈ links another site's handle", index.len()),
+    };
     ui.label(egui::RichText::new(title).small().color(theme::TEXT_MUTED));
+    let alias_of = |tag: &str| -> Vec<String> {
+        let k = crate::canvas::units::tag_key(tag);
+        lists.aliases.and_then(|g| g.iter().find(|g| g.contains(&k))).map(|g| g.iter().filter(|m| **m != k).cloned().collect()).unwrap_or_default()
+    };
     let mut out = None;
     // Sized by its rows: on the frame it first shows, a scroll area
     // only knows how much fitted last frame, and cut the last row off.
@@ -1587,11 +1632,37 @@ fn tag_list(
                     return;
                 }
                 let label = egui::RichText::new(format!("#{}", t.tag)).color(theme::TEXT_PRIMARY);
-                if ui.add(egui::Button::new(label).frame(false)).on_hover_text("Find everything with this tag").clicked() {
-                    out = Some(TagPick::Find(t.tag.clone()));
+                match linking.clone() {
+                    Some(from) if !same_tag(&from, &t.tag) => {
+                        let tip = format!("#{from} and #{} name the same artist", t.tag);
+                        if ui.add(egui::Button::new(label)).on_hover_text(tip).clicked() {
+                            out = Some(TagPick::Change(TagAction::Link(from, t.tag.clone())));
+                            *linking = None;
+                        }
+                    }
+                    _ => {
+                        if ui.add(egui::Button::new(label).frame(false)).on_hover_text("Find everything with this tag").clicked() {
+                            out = Some(TagPick::Find(t.tag.clone()));
+                        }
+                    }
+                }
+                let others = alias_of(&t.tag);
+                if !others.is_empty() {
+                    let text = egui::RichText::new(format!("≈ {}", others.iter().map(|o| format!("#{o}")).collect::<Vec<_>>().join(" "))).small().color(theme::TEXT_MUTED);
+                    ui.label(text).on_hover_text("The same artist: finding one tag lists the others' too");
+                    if ui.small_button("×").on_hover_text(format!("#{} isn't the same artist as these", t.tag)).clicked() {
+                        out = Some(TagPick::Change(TagAction::Unlink(t.tag.clone())));
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
+                    let picking = linking.as_deref().is_some_and(|f| same_tag(f, &t.tag));
+                    let tip = if picking { "Stop linking" } else { "Same artist as another tag (another site's handle): click this, then that tag" };
+                    if ui.selectable_label(picking, egui::RichText::new("≈").small()).on_hover_text(tip).clicked() {
+                        *linking = if picking { None } else { Some(t.tag.clone()) };
+                        *renaming = None;
+                        *removing = None;
+                    }
                     let trash = egui::Image::new(egui::include_image!("../../assets/icons/trash.svg"));
                     if icon_btn(ui, trash, "Remove this tag from every object (on unlocked slides)") {
                         *removing = Some(t.tag.clone());
@@ -2081,6 +2152,7 @@ mod tests {
             tags: Vec::new(),
             turn: 0.0,
             link: 0,
+            page: String::new(),
         }
     }
 

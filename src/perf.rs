@@ -161,7 +161,7 @@ mod tests {
                     1 => Shape::Ellipse { a, b, color, stroke_width, border, filled: false, rotation, pin: 0, group: 0, tags: Vec::new(), turn: 0.0 },
                     2 => Shape::Line { a, b, color, stroke_width, border, pin: 0, group: 0, tags: Vec::new(), turn: 0.0 },
                     3 => Shape::Arrow { a, b, color, stroke_width, border, pin: 0, group: 0, tags: Vec::new(), turn: 0.0 },
-                    _ => Shape::Text { pos: a, content: format!("label {i}\nsecond line"), font_size: rng.range(14.0, 48.0), color, rotation, pin: 0, background: None, group: 0, tags: Vec::new(), turn: 0.0, link: 0 },
+                    _ => Shape::Text { pos: a, content: format!("label {i}\nsecond line"), font_size: rng.range(14.0, 48.0), color, rotation, pin: 0, background: None, group: 0, tags: Vec::new(), turn: 0.0, link: 0, page: String::new() },
                 }
             })
             .collect()
@@ -199,6 +199,7 @@ mod tests {
                     turn: 0.0,
                     link: 0,
                     paper: None,
+                    grain: None,
                 }
             })
             .collect()

@@ -258,11 +258,121 @@ impl Obb {
     }
 }
 
-/// Coarse `[width, height]` of a text label. The real layout only
-/// happens at paint time, so this is an estimate: each line is taken as
-/// `0.6 × font_size` per character and `1.25 × font_size` tall. Good
-/// enough for hit-testing and framing.
+/// `[width, height]` of a text label: its widest line measured in the
+/// font labels are drawn in, and `1.25 × font_size` per line, as they
+/// are painted. So the label's frame, the area that picks it and its box
+/// end where its text does.
 pub fn text_extent(content: &str, font_size: f32) -> [f32; 2] {
+    let mut lines = 0usize;
+    let mut widest = 0.0_f32;
+    for l in content.split('\n') {
+        lines += 1;
+        widest = widest.max(line_width_per_size(l));
+    }
+    [
+        (font_size * widest).max(font_size * 0.25),
+        (font_size * 1.25 * lines.max(1) as f32).max(font_size),
+    ]
+}
+
+/// How wide one line of a label is per unit of font size. Labels are
+/// drawn in the "handwritten" family, which is egui's own proportional
+/// chain (`ui::theme::install_fonts`), so the same fonts lay the line out
+/// here, once per line text; it is remembered after that. Width grows
+/// with the size in step, give or take the rounding to pixels.
+fn line_width_per_size(line: &str) -> f32 {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static WIDTHS: OnceLock<Mutex<HashMap<String, f32>>> = OnceLock::new();
+    if line.is_empty() {
+        return 0.0;
+    }
+    let widths = WIDTHS.get_or_init(Default::default);
+    if let Some(&w) = widths.lock().unwrap_or_else(|e| e.into_inner()).get(line) {
+        return w;
+    }
+    let fonts = label_fonts();
+    let w = label_line(line).size().x / LABEL_REF_SIZE;
+    let mut widths = widths.lock().unwrap_or_else(|e| e.into_inner());
+    // Text typed into a label is measured at every step; let the old
+    // ones go now and then, here and in the fonts' own layout cache.
+    if widths.len() >= 4096 {
+        widths.clear();
+        fonts.begin_pass(1.0, LABEL_ATLAS_SIDE);
+        fonts.begin_pass(1.0, LABEL_ATLAS_SIDE);
+    }
+    widths.insert(line.to_owned(), w);
+    w
+}
+
+/// `text` broken at spaces so no line of a label at `font_size` is wider
+/// than `max_width`; its own line breaks stay, and a word longer than
+/// that stays whole on its line.
+pub fn wrap_label_text(text: &str, font_size: f32, max_width: f32) -> String {
+    let fits = |s: &str| line_width_per_size(s) * font_size <= max_width;
+    let wrap = |line: &str| {
+        if fits(line) {
+            return line.to_owned();
+        }
+        let mut out = String::new();
+        let mut row = String::new();
+        for word in line.split(' ') {
+            let longer = if row.is_empty() { word.to_owned() } else { format!("{row} {word}") };
+            if row.is_empty() || fits(&longer) {
+                row = longer;
+            } else {
+                out.push_str(&row);
+                out.push('\n');
+                row = word.to_owned();
+            }
+        }
+        out.push_str(&row);
+        out
+    };
+    text.split('\n').map(wrap).collect::<Vec<_>>().join("\n")
+}
+
+/// The size label lines are laid out at for measuring.
+const LABEL_REF_SIZE: f32 = 64.0;
+const LABEL_ATLAS_SIDE: usize = 8192;
+
+/// egui's own fonts, which labels are painted in, for measuring them
+/// away from any frame.
+fn label_fonts() -> &'static egui::epaint::text::Fonts {
+    static FONTS: std::sync::OnceLock<egui::epaint::text::Fonts> = std::sync::OnceLock::new();
+    FONTS.get_or_init(|| egui::epaint::text::Fonts::new(1.0, LABEL_ATLAS_SIDE, egui::FontDefinitions::default()))
+}
+
+/// One label line laid out at `LABEL_REF_SIZE`.
+fn label_line(line: &str) -> std::sync::Arc<egui::Galley> {
+    label_fonts().layout_no_wrap(line.to_owned(), egui::FontId::proportional(LABEL_REF_SIZE), egui::Color32::WHITE)
+}
+
+/// How far along one line of a label, at `font_size`, the caret sits
+/// before its `chars`-th character.
+pub fn line_caret_x(line: &str, chars: usize, font_size: f32) -> f32 {
+    if chars == 0 || line.is_empty() {
+        return 0.0;
+    }
+    let ccursor = egui::epaint::text::cursor::CCursor::new(chars);
+    label_line(line).pos_from_ccursor(ccursor).min.x / LABEL_REF_SIZE * font_size
+}
+
+/// Which character boundary of one line of a label, at `font_size`, is
+/// nearest `x` along it: the caret goes there on a click.
+pub fn line_char_at(line: &str, x: f32, font_size: f32) -> usize {
+    if line.is_empty() {
+        return 0;
+    }
+    let at = egui::vec2(x / font_size.max(1e-3) * LABEL_REF_SIZE, 0.0);
+    label_line(line).cursor_from_pos(at).ccursor.index.min(line.chars().count())
+}
+
+/// The old coarse `[width, height]` of a text label: `0.6 × font_size`
+/// per character of its longest line, `1.25 × font_size` per line. Kept
+/// for placing PureRef notes, which were imported and are matched up
+/// again on a resync by this measure.
+pub fn estimated_text_extent(content: &str, font_size: f32) -> [f32; 2] {
     let mut lines = 0usize;
     let mut max_chars = 0usize;
     for l in content.split('\n') {
@@ -473,6 +583,10 @@ pub enum Shape {
         /// 0. Copies are not linked. A zero is not written.
         #[serde(default, skip_serializing_if = "is_unlinked")]
         link: u64,
+        /// The web page the text came from (sent from the browser), for
+        /// "Open the page"; empty for none, and then not written.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        page: String,
     },
     /// Raster sticker — a PNG-backed image dropped at `pos` with
     /// canvas-local `size`. Produced by the flood-fill tool (which
@@ -549,6 +663,11 @@ pub enum Shape {
         /// `None` for every other picture, and not written then.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         paper: Option<[u8; 4]>,
+        /// The grain on a drawing pad's paper (`canvas::grain`), drawn
+        /// over the paper and under the pixels. `None` for no grain, and
+        /// for every picture that is not a pad; not written then.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grain: Option<crate::canvas::grain::Grain>,
     },
 }
 
@@ -987,6 +1106,7 @@ mod tests {
             turn: 0.0,
             link: 0,
             paper: None,
+            grain: None,
         };
         let text = ron::to_string(&raster).unwrap();
         assert!(!text.contains("rotation") && !text.contains("kind") && !text.contains("media"), "{text}");
@@ -1005,6 +1125,7 @@ mod tests {
             turn: 0.0,
             link: 0,
             paper: None,
+            grain: None,
         };
         let back: Shape = ron::from_str(&ron::to_string(&raster).unwrap()).unwrap();
         assert!(matches!(back, Shape::Raster { rotation, kind: RasterKind::Image, .. } if (rotation - 0.5).abs() < 1e-6));
@@ -1029,6 +1150,7 @@ mod tests {
             turn: 0.0,
             link: 0,
             paper: None,
+            grain: None,
         }
     }
 
@@ -1082,6 +1204,7 @@ mod tests {
             turn: 0.0,
             link: 0,
             paper: None,
+            grain: None,
         }
     }
 
@@ -1177,7 +1300,7 @@ mod tests {
 
     #[test]
     fn text_turns_about_its_anchor() {
-        let mut t = Shape::Text { pos: [10.0, 10.0], content: "ab".into(), font_size: 20.0, color: [0; 4], rotation: 0.0, pin: 0, background: None, group: 0, tags: Vec::new(), turn: 0.0, link: 0 };
+        let mut t = Shape::Text { pos: [10.0, 10.0], content: "ab".into(), font_size: 20.0, color: [0; 4], rotation: 0.0, pin: 0, background: None, group: 0, tags: Vec::new(), turn: 0.0, link: 0, page: String::new() };
         t.apply_affine(&Affine::rotate_about([10.0, 10.0], 0.3).then(Affine::scale_about([10.0, 10.0], 2.0, 2.0)));
         assert!(matches!(t, Shape::Text { pos, font_size, rotation, .. }
             if (pos[0] - 10.0).abs() < 1e-3 && (font_size - 40.0).abs() < 1e-2 && (rotation - 0.3).abs() < 1e-4));
@@ -1229,7 +1352,7 @@ mod tests {
         assert!((rotation + 0.2).abs() < 1e-4, "mirrored turn, not half a turn off: {rotation}");
         assert!(near(*a, [0.0, 0.0]) && near(*b, [40.0, 20.0]));
 
-        let mut t = Shape::Text { pos: [100.0, 50.0], content: "abc".into(), font_size: 20.0, color: [0; 4], rotation: 0.1, pin: 0, background: None, group: 0, tags: Vec::new(), turn: 0.0, link: 0 };
+        let mut t = Shape::Text { pos: [100.0, 50.0], content: "abc".into(), font_size: 20.0, color: [0; 4], rotation: 0.1, pin: 0, background: None, group: 0, tags: Vec::new(), turn: 0.0, link: 0, page: String::new() };
         let centre = t.obb().center;
         t.apply_affine(&Affine::scale_about([0.0, 0.0], 1.0, -1.0));
         let Shape::Text { rotation, font_size, .. } = &t else { panic!() };
@@ -1239,7 +1362,7 @@ mod tests {
 
     #[test]
     fn a_text_box_widens_the_frame_and_follows_a_recolour() {
-        let plain = Shape::Text { pos: [0.0, 0.0], content: "ab".into(), font_size: 20.0, color: [255; 4], rotation: 0.0, pin: 0, background: None, group: 0, tags: Vec::new(), turn: 0.0, link: 0 };
+        let plain = Shape::Text { pos: [0.0, 0.0], content: "ab".into(), font_size: 20.0, color: [255; 4], rotation: 0.0, pin: 0, background: None, group: 0, tags: Vec::new(), turn: 0.0, link: 0, page: String::new() };
         let mut boxed = plain.clone();
         if let Shape::Text { background, .. } = &mut boxed { *background = Some(auto_text_box([255; 4])); }
         let (a, b) = (plain.obb(), boxed.obb());
@@ -1256,5 +1379,47 @@ mod tests {
         own.restyle(Some([255; 4]), None);
         assert!(matches!(own, Shape::Text { background: Some([1, 2, 3, 200]), .. }));
         assert!(!ron::to_string(&plain).unwrap().contains("background"));
+    }
+
+    /// A label's frame ends where its text does: narrow letters make a
+    /// narrow label (the user's URL label had a long empty tail).
+    #[test]
+    fn a_label_is_as_wide_as_its_text() {
+        assert!(text_extent("WWWWWWWWWW", 20.0)[0] > text_extent("iiiiiiiiii", 20.0)[0] * 2.0);
+        assert!((text_extent("hello", 40.0)[0] - 2.0 * text_extent("hello", 20.0)[0]).abs() < 0.5, "twice the size, twice as wide");
+        assert_eq!(text_extent("hi\nhello", 20.0)[0], text_extent("hello", 20.0)[0], "the widest line counts");
+        assert_eq!(text_extent("hi\nhello", 20.0)[1], 50.0);
+        let url = "https://filmstories.co.uk/news/why-tron-didnt-get-a-vfx-oscar-nomination-in-1982/";
+        assert!(text_extent(url, 17.0)[0] < estimated_text_extent(url, 17.0)[0] * 0.8);
+    }
+
+    /// Pasted text wider than the view breaks at spaces; its own lines,
+    /// short lines and over-long words stay as they are.
+    #[test]
+    fn long_pasted_lines_wrap_at_spaces() {
+        let max = text_extent("one two three", 20.0)[0] + 1.0;
+        let wrapped = wrap_label_text("one two three four five six\nshort", 20.0, max);
+        assert_eq!(wrapped, "one two three\nfour five six\nshort");
+        assert!(wrapped.split('\n').all(|l| text_extent(l, 20.0)[0] <= max));
+        assert_eq!(wrap_label_text("averyveryverylongword x", 20.0, 10.0), "averyveryverylongword\nx");
+        assert_eq!(wrap_label_text("fits", 20.0, 1000.0), "fits");
+    }
+
+    /// The width matches what the slide paints labels with: the
+    /// "handwritten" family of the app's own fonts. Small text is laid
+    /// out with each glyph rounded to whole pixels, a few percent off
+    /// (20 px: 2.5 %); this size is what a label shows at, zoomed in.
+    #[test]
+    fn a_label_is_measured_in_the_font_it_is_painted_in() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let line = "https://filmstories.co.uk/news/why-tron-didnt";
+        let mut painted = 0.0;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let font = egui::FontId::new(48.0, egui::FontFamily::Name("handwritten".into()));
+            painted = ctx.fonts(|f| f.layout_no_wrap(line.to_owned(), font, egui::Color32::WHITE).size().x);
+        });
+        let measured = text_extent(line, 48.0)[0];
+        assert!((measured - painted).abs() < painted * 0.01, "measured {measured}, painted {painted}");
     }
 }

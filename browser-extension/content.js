@@ -1,6 +1,7 @@
 // In every page and frame: finds the picture, GIF or video under a
 // right-click or under the picker, even beneath the covers sites lay
-// over them, reads who posted it, and shows the little notes ("Sent…").
+// over them, reads who posted it, draws the screenshot box, and shows
+// the little notes ("Sent…").
 // The fetching and sending is background.js's.
 "use strict";
 (function () {
@@ -365,30 +366,52 @@
 
   let toastHost = null;
   let toastTimer = 0;
-  function toast(text, kind) {
+  // `actions`: buttons under the text, each `{ label, msg }`; a click
+  // sends `msg` to background.js (as if this script had) and closes it.
+  function toast(text, kind, actions = []) {
     if (!top) return;
     if (!toastHost || !toastHost.isConnected) {
       toastHost = document.createElement("osn-toast");
       toastHost.style.cssText = "all: initial; position: fixed; right: 16px; bottom: 16px; z-index: 2147483647;";
       const root = toastHost.attachShadow({ mode: "open" });
       root.innerHTML =
-        '<style>div{font:13px/1.4 system-ui,sans-serif;color:#f4f4f5;background:#18181b;border:1px solid #3f3f46;' +
+        '<style>.box{font:13px/1.4 system-ui,sans-serif;color:#f4f4f5;background:#18181b;border:1px solid #3f3f46;' +
         "border-radius:8px;padding:8px 12px;max-width:360px;box-shadow:0 4px 16px rgba(0,0,0,.35)}" +
-        "div.error{border-color:#ef4444}div.ok{border-color:#a1a1aa}</style><div></div>";
+        ".box.error{border-color:#ef4444}.box.ok{border-color:#a1a1aa}" +
+        ".acts{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}.acts:empty{display:none}" +
+        "button{font:12px/1.3 system-ui,sans-serif;color:#f4f4f5;background:#27272a;border:1px solid #52525b;border-radius:6px;padding:3px 9px;cursor:pointer}" +
+        'button:hover{background:#3f3f46}</style><div class="box"><div class="text"></div><div class="acts"></div></div>';
       (document.body || document.documentElement).appendChild(toastHost);
     }
-    const box = toastHost.shadowRoot.querySelector("div");
-    box.textContent = text;
-    box.className = kind || "";
+    const root = toastHost.shadowRoot;
+    const box = root.querySelector(".box");
+    root.querySelector(".text").textContent = text;
+    box.className = `box ${kind || ""}`;
+    const acts = root.querySelector(".acts");
+    acts.textContent = "";
+    for (const a of actions || []) {
+      const b = document.createElement("button");
+      b.textContent = a.label;
+      b.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        toastHost.style.display = "none";
+        if (a.run) a.run();
+        else api.runtime.sendMessage(a.msg).catch(() => {});
+      });
+      acts.appendChild(b);
+    }
     toastHost.style.display = "block";
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => (toastHost.style.display = "none"), kind === "error" ? 6000 : 3000);
+    const ms = actions && actions.length ? 9000 : kind === "error" ? 6000 : 3000;
+    toastTimer = setTimeout(() => (toastHost.style.display = "none"), ms);
   }
 
-  // A note in the top frame, wherever this frame is.
-  function note(text, kind) {
-    if (top) toast(text, kind);
-    else api.runtime.sendMessage({ type: "osn-relay-toast", text, kind }).catch(() => {});
+  // A note in the top frame, wherever this frame is. An action that runs
+  // here (`run`) can't go to another frame: those are left out there.
+  function note(text, kind, actions = []) {
+    if (top) toast(text, kind, actions);
+    else api.runtime.sendMessage({ type: "osn-relay-toast", text, kind, actions: actions.filter((a) => a.msg) }).catch(() => {});
   }
 
   // ---- Videos that only stream ----------------------------------------
@@ -613,13 +636,69 @@
 
   // Send one picture, GIF or video; `record` records a video as it plays
   // whatever it is. `links`: posts asked for already in this lot (one
-  // download brings all of a post's videos). `{ ok, message }` or
-  // `{ ok: false, error }`.
-  async function sendOne(m, record = false, links = new Set()) {
-    const d = await describe(m);
-    if (m.kind === "video" && (record || d.stream)) return sendStream(m, d, record, links);
-    if (m.blob) return uploadBlob(m.blob, d);
-    return api.runtime.sendMessage({ type: "osn-send", desc: d });
+  // download brings all of a post's videos). `tagged`: with who posted it
+  // as a tag (the app spells it as the artist's tag it has). `{ ok,
+  // message }` or `{ ok: false, error }`.
+  async function sendOne(m, record = false, links = new Set(), tagged = false) {
+    let d = await describe(m);
+    let after = "";
+    let actions = [];
+    if (tagged) {
+      const t = await taggedBy(m, d);
+      d = t.desc;
+      after = t.note;
+      actions = t.actions;
+    }
+    let r;
+    if (m.kind === "video" && (record || d.stream)) r = await sendStream(m, d, record, links);
+    else if (m.blob) r = await uploadBlob(m.blob, d);
+    else r = await api.runtime.sendMessage({ type: "osn-send", desc: d });
+    if (r && r.ok && (after || actions.length)) r = { ...r, message: `${r.message}${after}`, actions };
+    return r;
+  }
+
+  // What "Send, tagged" puts on `m` (described as `d`): who posted it —
+  // unless the account reposts others' art (`never`, as the app keeps
+  // it): then whoever the post's text credits, else nothing, with Lens
+  // offered once it is sent. `{ desc, note, actions }`.
+  async function taggedBy(m, d) {
+    if (!d.author) return { desc: d, note: " — no poster found on the page to tag it with", actions: [] };
+    const r = await api.runtime.sendMessage({ type: "osn-artists", names: [d.author] }).catch(() => null);
+    const info = r && r.ok ? r.artists[d.author.toLowerCase()] : null;
+    if (info && info.never) {
+      const credit = S.creditIn(postText(m.el), d.author);
+      if (credit) {
+        const desc = { ...d, author: credit, tags: [...(d.tags || []), credit] };
+        return { desc, note: ` (@${d.author} reposts others' art; the post credits @${credit})`, actions: [{ label: `@${credit} isn't the artist`, msg: { type: "osn-never", author: credit, undo: true } }] };
+      }
+      const lens = m.kind === "video" ? [] : [{ label: "Find the artist (Lens)", msg: { type: "osn-lens-browser", desc: d, sent: true } }];
+      return { desc: d, note: ` — untagged: @${d.author} reposts others' art and the post credits no one`, actions: lens };
+    }
+    return { desc: { ...d, tags: [...(d.tags || []), d.author] }, note: "", actions: [{ label: `@${d.author} isn't the artist`, msg: { type: "osn-never", author: d.author, undo: true } }] };
+  }
+
+  // A post's own words (its caption, the tweet's text), where credits go.
+  function postText(el) {
+    const host = location.hostname.replace(/^(www|mobile|m)\./, "");
+    const take = (node, max = 1500) => (node ? String(node.innerText || node.textContent || "").slice(0, max) : "");
+    try {
+      if (host === "x.com" || host === "twitter.com") {
+        const a = el.closest("article");
+        return take(a && a.querySelector('[data-testid="tweetText"]'));
+      }
+      if (host === "instagram.com") {
+        const box = el.closest('article, div[role="dialog"]');
+        // The caption is the post's heading; the rest is comments.
+        return take(box && box.querySelector("h1")) || take(box, 600);
+      }
+      if (host === "bsky.app") {
+        const item = el.closest('[data-testid^="feedItem-by-"], [data-testid^="postThreadItem-by-"]');
+        return take(item && item.querySelector('[data-testid="postText"]')) || take(item, 600);
+      }
+      return take(postAround(el), 1000);
+    } catch {
+      return "";
+    }
   }
 
   async function sendStream(m, d, record, links) {
@@ -655,17 +734,51 @@
     return `${what} ${size}`;
   }
 
-  // Ask the app whether the picture under the picker is on a slide, once
-  // the pointer rests on it.
+  // ---- How many of an artist's pictures the app has ---------------------
+
+  // What the app knows of `names` (`{ folded name: info }`), or null when
+  // it can't say (not running, not connected: never asks here).
+  async function artistsOf(names) {
+    const r = await api.runtime.sendMessage({ type: "osn-artists", names, quiet: true }).catch(() => null);
+    return r && r.ok ? r.artists : null;
+  }
+
+  // An artist as the picker, the grid and the post chip show them.
+  function artistText(info, name) {
+    if (!info) return "";
+    if (info.never) return `@${name} reposts others' art`;
+    if (!info.objects) return `@${name} · new`;
+    return `@${info.tag || name} · ${info.objects}${info.unread ? "+" : ""} on your slides`;
+  }
+
+  // Ask the app whether the picture under the picker is on a slide, and
+  // how many of its poster's it has, once the pointer rests on it.
   function pickerCheck(m) {
-    if (picker.found.has(m.el)) return;
+    if (picker.found.has(m.el) && picker.who.has(m.el)) return;
     clearTimeout(picker.checkTimer);
     picker.checkTimer = setTimeout(() => {
-      checkMedia(m).then((found) => {
-        if (!picker || found === null) return;
-        picker.found.set(m.el, foundText(found));
-        if (picker.list[picker.index] && picker.list[picker.index].el === m.el) drawPicker();
-      });
+      const redraw = () => {
+        if (picker && picker.list[picker.index] && picker.list[picker.index].el === m.el) drawPicker();
+      };
+      if (!picker.found.has(m.el)) {
+        checkMedia(m).then((found) => {
+          if (!picker || found === null) return;
+          picker.found.set(m.el, foundText(found));
+          redraw();
+        });
+      }
+      if (!picker.who.has(m.el)) {
+        picker.who.set(m.el, "");
+        describe(m, true)
+          .then(async (d) => {
+            if (!d.author) return;
+            const a = await artistsOf([d.author]);
+            if (!picker || !a) return;
+            picker.who.set(m.el, artistText(a[d.author.toLowerCase()], d.author));
+            redraw();
+          })
+          .catch(() => {});
+      }
     }, 250);
   }
 
@@ -694,7 +807,8 @@
     place(picker.box, r);
     picker.box.hidden = false;
     const more = list.length > 1 ? ` · ${picker.index + 1} of ${list.length} — wheel for the others` : "";
-    picker.tag.textContent = label(m) + (picker.found.get(m.el) || "") + more;
+    const who = picker.who.get(m.el);
+    picker.tag.textContent = label(m) + (picker.found.get(m.el) || "") + (who ? ` · ${who}` : "") + (picker.tagged ? " · sent tagged" : "") + more;
     pickerCheck(m);
     picker.tag.style.left = `${Math.max(4, r.left)}px`;
     picker.tag.style.top = `${r.top > 28 ? r.top - 26 : r.bottom + 4}px`;
@@ -749,15 +863,14 @@
         place(div, m.el.getBoundingClientRect());
         picker.marks.push({ m, div });
       }
-      picker.help.textContent = picker.marks.length
-        ? `${picker.marks.length} picked — Enter sends them · Shift+click picks more · Esc stops`
-        : HELP;
+      pickerHelp();
       return;
     }
     const all = picker.marks.map((k) => k.m);
     if (!all.some((k) => k.el === m.el)) all.push(m);
+    const send = picker.tagged ? "tagged" : "send";
     stopPicker();
-    sendAll(all, e.altKey ? "record" : e.ctrlKey ? "frame" : "send");
+    sendAll(all, e.altKey ? "record" : e.ctrlKey ? "frame" : send);
   }
 
   function onKey(e) {
@@ -767,9 +880,21 @@
     } else if (e.key === "Enter" && picker.marks.length) {
       swallow(e);
       const all = picker.marks.map((k) => k.m);
+      const send = picker.tagged ? "tagged" : "send";
       stopPicker();
-      sendAll(all);
+      sendAll(all, send);
+    } else if (e.code === "KeyT" && e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey) {
+      // Alt+T (a plain T is other extensions' — Vimium's).
+      swallow(e);
+      picker.tagged = !picker.tagged;
+      pickerHelp();
+      drawPicker();
     }
+  }
+
+  function pickerHelp() {
+    const tag = picker.tagged ? " · TAGGING with who posted it — Alt+T stops" : " · Alt+T: tag with who posted it";
+    picker.help.textContent = (picker.marks.length ? `${picker.marks.length} picked — Enter sends them · Shift+click picks more · Esc stops` : HELP) + tag;
   }
 
   const HELP = "Click a picture, GIF or video to send it · wheel: the one beneath · Shift+click: pick several, Enter sends · Ctrl+click: a video's frame · Alt+click: record a video · Esc: stop";
@@ -788,8 +913,8 @@
       ".help{left:50%;top:12px;transform:translateX(-50%);padding:6px 10px}" +
       '</style><div class="box" hidden></div><div class="tag" hidden></div><div class="help"></div>';
     (document.body || document.documentElement).appendChild(host);
-    picker = { host, root, box: root.querySelector(".box"), tag: root.querySelector(".tag"), help: root.querySelector(".help"), list: [], index: 0, x: -1, y: -1, frame: 0, marks: [], found: new Map(), checkTimer: 0 };
-    picker.help.textContent = HELP;
+    picker = { host, root, box: root.querySelector(".box"), tag: root.querySelector(".tag"), help: root.querySelector(".help"), list: [], index: 0, x: -1, y: -1, frame: 0, marks: [], found: new Map(), who: new Map(), tagged: false, checkTimer: 0 };
+    pickerHelp();
     window.addEventListener("mousemove", onMove, true);
     window.addEventListener("wheel", onWheel, { capture: true, passive: false });
     window.addEventListener("click", onClick, true);
@@ -812,13 +937,22 @@
     picker = null;
   }
 
-  // Send each of `list`: `mode` is "send", "record" (a video as it
-  // plays), "frame" (a video's frame now), "look" (look for it in the
-  // app) or "artist" (find the artist on Lens, then send).
-  async function sendAll(list, mode = "send") {
+  // Send each of `list`: `mode` is "send", "tagged" (with who posted it
+  // as a tag), "record" (a video as it plays), "frame" (a video's frame
+  // now), "look" (look for it in the app) or "artist" (find the artist on
+  // Lens, then send).
+  async function sendAll(list, mode = "send", force = false) {
     // The picker's frame must be gone from the screen before a screen
     // grab could be taken.
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    let skipped = [];
+    if ((mode === "send" || mode === "tagged") && !force && dupMode !== "send") {
+      const kept = await leaveCopiesOut(list, mode);
+      if (!kept) return;
+      skipped = list.filter((m) => !kept.includes(m));
+      list = kept;
+    }
+    if (!list.length) return;
     let sent = 0;
     let last = null;
     const links = new Set();
@@ -826,22 +960,73 @@
       if (mode === "frame") return sendFrame(m);
       if (mode === "look") return lookFor(m);
       if (mode === "artist") return findArtist(m);
-      return sendOne(m, mode === "record" && m.kind === "video", links);
+      return sendOne(m, mode === "record" && m.kind === "video", links, mode === "tagged");
     };
     for (const m of list) {
       if (list.length > 1) note(`Sending ${sent + 1} of ${list.length}…`, "");
       const r = await one(m).catch((e) => ({ ok: false, error: String(e?.message || e) }));
       last = r;
-      if (r && r.ok) sent++;
+      if (r && r.ok) {
+        sent++;
+        // On a slide now: asked again next time.
+        checked.delete(keyOf(m));
+      }
       else note((r && r.error) || "Couldn't send it", "error");
     }
-    if (list.length === 1 && last && last.ok) note(last.message, "ok");
-    else if (list.length > 1) note(`Sent ${sent} of ${list.length} to On-Screen Notes`, sent === list.length ? "ok" : "error");
+    const left = skipped.length ? ` · left out ${skipped.length} already on your slides` : "";
+    const again = skipped.length ? [{ label: "Send those anyway", run: () => sendAll(skipped, mode, true) }] : [];
+    if (list.length === 1 && last && last.ok) note(`${last.message}${left}`, "ok", [...(last.actions || []), ...again]);
+    else if (list.length > 1) note(`Sent ${sent} of ${list.length} to On-Screen Notes${left}`, sent === list.length ? "ok" : "error", again);
+  }
+
+  // ---- Already on a slide? (before sending) ------------------------------
+
+  let dupMode = "ask"; // "ask" | "skip" | "send": options' "Already on a slide"
+  api.storage.local.get({ dupMode: "ask" }).then((s) => (dupMode = s.dupMode || "ask"), () => {});
+  api.storage.onChanged.addListener((changes, area) => {
+    if (area === "local" && changes.dupMode) dupMode = changes.dupMode.newValue || "ask";
+  });
+  // "Press again to send it anyway": the picture asked about, until when.
+  let sendAnyway = null;
+
+  // Which slides hold `m`, if the app says within a moment (the first
+  // question after it starts reads every picture: then it is sent, and
+  // the app's own copy check rings it there).
+  function onSlides(m) {
+    if (m.kind === "video" && !m.el.poster) return Promise.resolve(null);
+    return Promise.race([checkMedia(m).catch(() => null), new Promise((r) => setTimeout(() => r(null), 1500))]);
+  }
+
+  // `list` without what is on a slide already, as "Already on a slide"
+  // asks; null when nothing is to be sent now (one picture, asked about).
+  async function leaveCopiesOut(list, mode) {
+    const found = await Promise.all(list.map(onSlides));
+    const kept = list.filter((_, i) => !(found[i] && found[i].length));
+    if (list.length > 1 || kept.length === 1) return kept;
+    // One picture, on a slide already.
+    const m = list[0];
+    const key = keyOf(m);
+    if (sendAnyway && sendAnyway.key === key && Date.now() < sendAnyway.until) {
+      sendAnyway = null;
+      return list;
+    }
+    const where = foundText(found[0]).replace(/^ · /, "");
+    const actions = [{ label: "Send it anyway", run: () => sendAll([m], mode, true) }];
+    const d = await describe(m, true).catch(() => null);
+    if (d) actions.push({ label: "Show it", msg: { type: "osn-look", desc: d } });
+    if (dupMode === "ask") {
+      sendAnyway = { key, until: Date.now() + 3000 };
+      note(`Already ${where} — press again to send it anyway`, "error", actions);
+    } else {
+      note(`Not sent: it's ${where}`, "error", actions);
+    }
+    return null;
   }
 
   // Act on what is at `at`: send it (or record it…) from here, where the
   // video plays. `mode` as `sendAll` takes it, or "post" for every
-  // picture and video in the post around it. `srcUrl`: what the browser
+  // picture and video in the post around it ("post-tagged": each tagged
+  // with who posted it). `srcUrl`: what the browser
   // saw under a right-click, preferred when it is there. `{ started }`, or
   // `{ none, frame }` (`frame`: the point is over an embedded player).
   function actAt(at, mode, srcUrl = "") {
@@ -860,11 +1045,11 @@
       const under = at && document.elementFromPoint(at.x, at.y);
       return { none: true, frame: !!(under && under.tagName === "IFRAME") };
     }
-    if (mode === "post") {
+    if (mode === "post" || mode === "post-tagged") {
       note("Gathering the post's pictures…", "");
       mediaInPost(m.el).then((all) => {
         if (!all.length) note("No post around it — try All media on this page", "error");
-        else sendAll(all, "send");
+        else sendAll(all, mode === "post" ? "send" : "tagged");
       });
     } else {
       sendAll([m], mode);
@@ -889,6 +1074,361 @@
     return { selection, href, text, page: location.href };
   }
 
+  // ---- Is this artist on my slides? -----------------------------------
+
+  // Whose art is at `at`: a highlighted name (picked on purpose), else
+  // the link under the pointer when it names someone, else who posted
+  // the post under it, else whose page this is. `clicked`: a link
+  // right-clicked on purpose names someone by its text too, when its
+  // address doesn't ("Kaizin Art" on a blog). `{ author, site }` or null.
+  function artistAt(at, clicked = false) {
+    const sel = S.selectionText(document).slice(0, 200);
+    if (sel) {
+      const h = S.handleFromText(sel);
+      if (h) return { author: h, site: "" };
+    }
+    if (at) {
+      const l = linkAt(at);
+      const fromLink = l.href ? S.authorFromLink(l.href, l.text) : null;
+      if (fromLink && fromLink.author) return fromLink;
+      const words = l.text.trim().split(/\s+/).filter(Boolean);
+      if (clicked && l.href && words.length && words.length <= 4 && l.text.length <= 60) {
+        const h = S.handleFromText(l.text);
+        if (h) return { author: h, site: "" };
+      }
+      const el = stackAt(at.x, at.y).find((e) => e !== document.documentElement && e !== document.body && !(e.tagName || "").startsWith("OSN-"));
+      if (el) {
+        try {
+          const w = whoPosted(el);
+          if (w && w.author) return w;
+        } catch {
+          /* a page laid out unlike the one this was written for */
+        }
+      }
+    }
+    return S.authorFromLink(location.href, "");
+  }
+
+  // Ask the app whether it has the artist at `at`; it opens its find on
+  // their tag if so.
+  async function checkArtistAt(at, clicked = false) {
+    const who = artistAt(at, clicked);
+    if (!who || !who.author) {
+      note("No artist to look for there — point at a post, an artist's link or their page, or highlight their name", "error");
+      return;
+    }
+    const r = await api.runtime.sendMessage({ type: "osn-check-artist", author: who.author }).catch((e) => ({ ok: false, error: String(e?.message || e) }));
+    note(r && r.ok ? r.message : (r && r.error) || "Couldn't ask On-Screen Notes", r && r.ok ? "ok" : "error");
+  }
+
+  // ---- Highlighted text -----------------------------------------------
+
+  async function sendSelection() {
+    const text = S.selectionText(document);
+    if (!text) {
+      note("Highlight some text first", "error");
+      return;
+    }
+    const r = await api.runtime.sendMessage({ type: "osn-send-text", text, page: location.href }).catch((e) => ({ ok: false, error: String(e?.message || e) }));
+    note(r && r.ok ? r.message : (r && r.error) || "Couldn't send the text", r && r.ok ? "ok" : "error");
+  }
+
+  // ---- Screenshot of an area ------------------------------------------
+  // Over the page, the part under the pointer is outlined (the wheel
+  // picks a bigger or smaller one around it) and a click takes it; or
+  // drag a box of your own (Space held moves it). Shift as the button
+  // comes up keeps the box to adjust: drag a corner or the box, Enter
+  // takes it. What the screen shows in it is sent as a picture
+  // (background.js takes the tab's picture and cuts the box out). The
+  // last box can be taken again ("Screenshot the same area again").
+
+  let shot = null;
+  let lastShot = null; // the last box taken on this page
+  const SHOT_HELP = "Click: the outlined part · wheel: bigger or smaller · drag: your own box (hold Space to move it) · Shift as you let go: adjust · Enter: the whole visible page · Esc: stop";
+  const ADJUST_HELP = "Drag a corner, or the box to move it · drag outside: a new box · Enter takes it · Esc: stop";
+  // Pointer events draw the box; the mouse events they bring stay off the page.
+  const SHOT_BLOCK = ["mousedown", "mouseup", "click", "dblclick", "contextmenu", "auxclick"];
+  // How far a press moves before it is a drag, and how near a corner grabs it.
+  const DRAG_PX = 4;
+  const CORNER_PX = 12;
+
+  function shotBox(a, b) {
+    const x = Math.max(0, Math.min(a.x, b.x));
+    const y = Math.max(0, Math.min(a.y, b.y));
+    return { x, y, w: Math.min(window.innerWidth, Math.max(a.x, b.x)) - x, h: Math.min(window.innerHeight, Math.max(a.y, b.y)) - y };
+  }
+
+  function clipped(r) {
+    const x = Math.max(0, r.left);
+    const y = Math.max(0, r.top);
+    return { x, y, w: Math.min(window.innerWidth, r.right) - x, h: Math.min(window.innerHeight, r.bottom) - y };
+  }
+
+  // The parts of the page around (x, y) a click can take: the element
+  // there and those it sits in, smallest first, each box once, none tiny.
+  function snapBoxes(x, y) {
+    const el = stackAt(x, y).find((e) => e !== document.documentElement && !(e.tagName || "").startsWith("OSN-"));
+    const out = [];
+    for (let a = el; a && a !== document.documentElement; a = a.parentElement || (a.getRootNode && a.getRootNode().host) || null) {
+      const r = clipped(a.getBoundingClientRect());
+      if (r.w < 24 || r.h < 24) continue;
+      if (out.some((o) => Math.abs(o.x - r.x) < 2 && Math.abs(o.y - r.y) < 2 && Math.abs(o.w - r.w) < 2 && Math.abs(o.h - r.h) < 2)) continue;
+      out.push(r);
+    }
+    return out;
+  }
+
+  // The box shown: the one being drawn or adjusted, else the outlined part.
+  function shotShown() {
+    if (shot.rect && (shot.dragging || shot.adjust)) return shot.rect;
+    return shot.snaps[shot.level] || null;
+  }
+
+  function drawShot() {
+    const r = shotShown();
+    shot.veil.hidden = !!r;
+    shot.box.hidden = !r;
+    shot.size.hidden = !r;
+    for (const h of shot.handles) h.hidden = !(r && shot.adjust);
+    if (!r) return;
+    place(shot.box, { left: r.x, top: r.y, width: r.w, height: r.h });
+    shot.size.textContent = `${Math.round(r.w)}×${Math.round(r.h)}`;
+    shot.size.style.left = `${r.x}px`;
+    shot.size.style.top = `${r.y > 28 ? r.y - 26 : r.y + r.h + 4}px`;
+    const corners = [
+      [r.x, r.y],
+      [r.x + r.w, r.y],
+      [r.x, r.y + r.h],
+      [r.x + r.w, r.y + r.h],
+    ];
+    shot.handles.forEach((h, i) => {
+      h.style.left = `${corners[i][0] - 5}px`;
+      h.style.top = `${corners[i][1] - 5}px`;
+    });
+  }
+
+  // The outlined part under (x, y): the first one at least a small card's
+  // size, unless the wheel picked another around the same element.
+  function snapAt(x, y) {
+    const boxes = snapBoxes(x, y);
+    const same = shot.snaps.length && boxes.length && Math.abs(boxes[0].x - shot.snaps[0].x) < 2 && Math.abs(boxes[0].y - shot.snaps[0].y) < 2 && Math.abs(boxes[0].w - shot.snaps[0].w) < 2;
+    shot.snaps = boxes;
+    if (!same) {
+      const fit = boxes.findIndex((b) => b.w >= 80 && b.h >= 40);
+      shot.level = fit >= 0 ? fit : 0;
+    }
+    shot.level = Math.min(shot.level, Math.max(0, boxes.length - 1));
+  }
+
+  function onShotDown(e) {
+    if (e.button !== 0) return;
+    swallow(e);
+    try {
+      e.target.setPointerCapture(e.pointerId);
+    } catch {
+      /* the box still follows while the pointer is over the page */
+    }
+    const p = { x: e.clientX, y: e.clientY };
+    shot.press = p;
+    shot.last = p;
+    shot.grab = null;
+    const r = shot.adjust && shot.rect;
+    if (!r) return;
+    // Adjusting: a corner resizes it (from the opposite one), inside moves it.
+    const corners = [
+      { x: r.x, y: r.y, o: { x: r.x + r.w, y: r.y + r.h } },
+      { x: r.x + r.w, y: r.y, o: { x: r.x, y: r.y + r.h } },
+      { x: r.x, y: r.y + r.h, o: { x: r.x + r.w, y: r.y } },
+      { x: r.x + r.w, y: r.y + r.h, o: { x: r.x, y: r.y } },
+    ];
+    const c = corners.find((k) => Math.abs(k.x - p.x) <= CORNER_PX && Math.abs(k.y - p.y) <= CORNER_PX);
+    if (c) shot.grab = { fixed: c.o };
+    else if (p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h) shot.grab = { move: { ...r } };
+  }
+
+  function onShotMove(e) {
+    swallow(e);
+    const p = { x: e.clientX, y: e.clientY };
+    const last = shot.last || p;
+    shot.last = p;
+    if (!shot.press) {
+      if (!shot.adjust) {
+        snapAt(p.x, p.y);
+        drawShot();
+      }
+      return;
+    }
+    if (shot.grab && shot.grab.fixed) {
+      shot.rect = shotBox(shot.grab.fixed, p);
+    } else if (shot.grab && shot.grab.move) {
+      const m = shot.grab.move;
+      const x = Math.min(Math.max(0, m.x + p.x - shot.press.x), window.innerWidth - m.w);
+      const y = Math.min(Math.max(0, m.y + p.y - shot.press.y), window.innerHeight - m.h);
+      shot.rect = { x, y, w: m.w, h: m.h };
+    } else {
+      if (!shot.dragging && Math.hypot(p.x - shot.press.x, p.y - shot.press.y) < DRAG_PX) return;
+      if (!shot.dragging) {
+        shot.dragging = true;
+        shot.from = { ...shot.press };
+      }
+      // Space held: the box moves with the pointer instead of growing.
+      if (shot.space) shot.from = { x: shot.from.x + p.x - last.x, y: shot.from.y + p.y - last.y };
+      shot.rect = shotBox(shot.from, p);
+    }
+    drawShot();
+  }
+
+  function onShotUp(e) {
+    if (!shot.press || e.button !== 0) return;
+    swallow(e);
+    const dragged = shot.dragging;
+    shot.press = null;
+    shot.dragging = false;
+    if (shot.adjust) {
+      // Corners and moves stay to adjust further; Enter takes it.
+      shot.grab = null;
+      drawShot();
+      return;
+    }
+    const r = dragged ? shot.rect : shotShown();
+    if (!r || r.w < 8 || r.h < 8) {
+      shot.rect = null;
+      drawShot();
+      return;
+    }
+    if (e.shiftKey) {
+      shot.rect = { ...r };
+      shot.adjust = true;
+      shot.help.textContent = ADJUST_HELP;
+      drawShot();
+      return;
+    }
+    finishShot(r);
+  }
+
+  function onShotWheel(e) {
+    swallow(e);
+    if (shot.adjust || shot.press || !shot.snaps.length) return;
+    // Up: a bigger part, around this one; down: a smaller one.
+    shot.level = Math.min(shot.snaps.length - 1, Math.max(0, shot.level + (e.deltaY < 0 ? 1 : -1)));
+    drawShot();
+  }
+
+  function onShotKey(e) {
+    if (e.key === "Escape") {
+      swallow(e);
+      stopShot();
+    } else if (e.key === "Enter") {
+      swallow(e);
+      const r = shot.adjust ? shot.rect : null;
+      finishShot(r || { x: 0, y: 0, w: window.innerWidth, h: window.innerHeight });
+    } else if (e.code === "Space") {
+      swallow(e);
+      shot.space = e.type === "keydown";
+    }
+  }
+
+  function startShot() {
+    if (!top) return;
+    if (shot) return stopShot();
+    if (picker) stopPicker();
+    hideChip();
+    const host = document.createElement("osn-shot");
+    host.style.cssText = "all: initial; position: fixed; inset: 0; z-index: 2147483647; cursor: crosshair;";
+    const root = host.attachShadow({ mode: "closed" });
+    root.innerHTML =
+      "<style>" +
+      ".veil{position:fixed;inset:0;background:rgba(0,0,0,.28)}" +
+      ".box{position:fixed;border:1px solid #fff;outline:1px solid #000;box-shadow:0 0 0 100vmax rgba(0,0,0,.28);pointer-events:none}" +
+      ".hd{position:fixed;width:8px;height:8px;background:#fff;border:1px solid #000;pointer-events:none}" +
+      ".size,.help{position:fixed;font:12px/1.4 system-ui,sans-serif;color:#f4f4f5;background:#18181b;border:1px solid #3f3f46;border-radius:6px;padding:3px 8px;white-space:nowrap;pointer-events:none}" +
+      ".help{left:50%;top:12px;transform:translateX(-50%);padding:6px 10px;white-space:normal;max-width:min(860px,90vw);text-align:center}" +
+      '</style><div class="veil"></div><div class="box" hidden></div>' +
+      '<div class="hd" hidden></div><div class="hd" hidden></div><div class="hd" hidden></div><div class="hd" hidden></div>' +
+      '<div class="size" hidden></div><div class="help"></div>';
+    (document.body || document.documentElement).appendChild(host);
+    shot = {
+      host,
+      veil: root.querySelector(".veil"),
+      box: root.querySelector(".box"),
+      size: root.querySelector(".size"),
+      help: root.querySelector(".help"),
+      handles: [...root.querySelectorAll(".hd")],
+      snaps: [],
+      level: 0,
+      press: null,
+      last: null,
+      from: null,
+      rect: null,
+      grab: null,
+      dragging: false,
+      adjust: false,
+      space: false,
+    };
+    shot.help.textContent = SHOT_HELP;
+    if (pointer) {
+      snapAt(pointer.x, pointer.y);
+      drawShot();
+    }
+    window.addEventListener("pointerdown", onShotDown, true);
+    window.addEventListener("pointermove", onShotMove, true);
+    window.addEventListener("pointerup", onShotUp, true);
+    window.addEventListener("keydown", onShotKey, true);
+    window.addEventListener("keyup", onShotKey, true);
+    window.addEventListener("wheel", onShotWheel, { capture: true, passive: false });
+    for (const t of SHOT_BLOCK) window.addEventListener(t, swallow, { capture: true, passive: false });
+  }
+
+  function stopShot() {
+    if (!shot) return;
+    window.removeEventListener("pointerdown", onShotDown, true);
+    window.removeEventListener("pointermove", onShotMove, true);
+    window.removeEventListener("pointerup", onShotUp, true);
+    window.removeEventListener("keydown", onShotKey, true);
+    window.removeEventListener("keyup", onShotKey, true);
+    window.removeEventListener("wheel", onShotWheel, { capture: true, passive: false });
+    for (const t of SHOT_BLOCK) window.removeEventListener(t, swallow, { capture: true, passive: false });
+    shot.host.remove();
+    shot = null;
+  }
+
+  // "Screenshot the same area again": the last box taken on this page.
+  function shotAgain() {
+    if (!top) return;
+    if (!lastShot) {
+      note("No area taken on this page yet — take one first (Screenshot an area)", "error");
+      return;
+    }
+    finishShot(lastShot);
+  }
+
+  async function finishShot(rect) {
+    stopShot();
+    lastShot = { ...rect };
+    // Nothing of the extension's own may be in the picture.
+    if (toastHost) toastHost.style.display = "none";
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    await new Promise((r) => setTimeout(r, 30));
+    const who = S.authorFromUrl(location.href) || {};
+    const site = location.hostname.replace(/^www\./, "");
+    const d = {
+      kind: "image",
+      shot: true,
+      urls: [],
+      page: location.href,
+      title: document.title,
+      author: who.author || "",
+      site: who.site || "",
+      post: who.post || "",
+      name: `screenshot-${site || "page"}`,
+      rect,
+      vw: window.innerWidth,
+      topFrame: true,
+    };
+    const r = await api.runtime.sendMessage({ type: "osn-send-shot", desc: d }).catch((e) => ({ ok: false, error: String(e?.message || e) }));
+    note(r && r.ok ? r.message : (r && r.error) || "Couldn't send the screenshot", r && r.ok ? "ok" : "error");
+  }
+
   // ---- Keys ------------------------------------------------------------
   // The keys set in the options (`keys` in storage, over the defaults),
   // pressed on a page. Ones on what is under the pointer act here; the
@@ -898,7 +1438,7 @@
   let keys = null;
   async function loadKeys() {
     const s = await api.storage.local.get({ keys: null }).catch(() => ({ keys: null }));
-    keys = Object.assign(S.defaultKeys(), s.keys || {});
+    keys = S.mergeKeys(s.keys);
   }
   loadKeys();
   api.storage.onChanged.addListener((changes, area) => {
@@ -914,7 +1454,7 @@
   window.addEventListener(
     "keydown",
     (e) => {
-      if (!keys || e.repeat || picker || document.querySelector("osn-grid")) return;
+      if (!keys || e.repeat || picker || shot || document.querySelector("osn-grid")) return;
       const combo = S.keyCombo(e);
       if (!combo) return;
       const action = S.KEY_ACTIONS.find((a) => keys[a.id] === combo);
@@ -928,6 +1468,14 @@
         if (r.none) note(r.frame ? "That's inside an embedded player — right-click it instead" : "Nothing under the pointer — point at a picture, GIF or video", "error");
       } else if (action.where === "link") {
         api.runtime.sendMessage({ type: "osn-tag-artist", ...linkAt(pointer) }).catch(() => {});
+      } else if (action.where === "who") {
+        checkArtistAt(pointer);
+      } else if (action.where === "text") {
+        sendSelection();
+      } else if (action.id === "shot" && top) {
+        startShot();
+      } else if (action.id === "shot-again" && top) {
+        shotAgain();
       } else {
         api.runtime.sendMessage({ type: "osn-key-action", action: action.id }).catch(() => {});
       }
@@ -949,6 +1497,27 @@
     if (msg.type === "osn-hovered-link") {
       // A browser shortcut for "Tag as the artist": what to tag with.
       sendResponse(linkAt(pointer));
+      return;
+    }
+    if (msg.type === "osn-who") {
+      // "Is this artist on my slides?": from the menu (where the click
+      // was) or a browser shortcut (where the pointer is).
+      checkArtistAt(msg.click ? lastClick : pointer, !!msg.click);
+      sendResponse({ ok: true });
+      return;
+    }
+    if (msg.type === "osn-get-text") {
+      sendResponse({ text: S.selectionText(document) });
+      return;
+    }
+    if (msg.type === "osn-shot" && top) {
+      startShot();
+      sendResponse({ ok: true });
+      return;
+    }
+    if (msg.type === "osn-shot-again" && top) {
+      shotAgain();
+      sendResponse({ ok: true });
       return;
     }
     if (msg.type === "osn-ask-tags" && top) {
@@ -992,7 +1561,7 @@
       return;
     }
     if (msg.type === "osn-toast" && top) {
-      toast(msg.text, msg.kind);
+      toast(msg.text, msg.kind, msg.actions || []);
       sendResponse({ ok: true });
       return;
     }
@@ -1003,5 +1572,86 @@
   });
 
   // For grid.js ("All media on this page"), in the same page.
-  globalThis.__osnContent = { asMedia, keyOf, label, describe, sendAll, checkMedia, foundText, note };
+  // ---- The artist chip on posts (opt-in) --------------------------------
+  // With "Show how many of an artist's pictures you have" on: when the
+  // pointer rests on a post, a chip at its corner says how many of its
+  // poster's the app has. A click opens them in the app's find.
+
+  let postChip = false;
+  let chip = null; // { host, box, author }
+  let chipTimer = 0;
+  api.storage.local.get({ postChip: false }).then((s) => (postChip = !!s.postChip), () => {});
+  api.storage.onChanged.addListener((changes, area) => {
+    if (area === "local" && changes.postChip) {
+      postChip = !!changes.postChip.newValue;
+      if (!postChip) hideChip();
+    }
+  });
+
+  function hideChip() {
+    if (chip) chip.host.remove();
+    chip = null;
+  }
+
+  // The post `el` is in, where a chip can sit: X's, Instagram's and
+  // Bluesky's posts, or any `article`.
+  function chipPost(el) {
+    const host = location.hostname.replace(/^(www|mobile|m)\./, "");
+    if (host === "instagram.com") return el.closest('article, div[role="dialog"]');
+    return postAround(el);
+  }
+
+  async function showChip() {
+    if (!postChip || !top || !pointer || picker || shot || document.querySelector("osn-grid")) return;
+    const el = stackAt(pointer.x, pointer.y).find((e) => e !== document.documentElement && e !== document.body && !(e.tagName || "").startsWith("OSN-"));
+    const box = el && chipPost(el);
+    if (!box) return hideChip();
+    if (chip && chip.box === box) return;
+    let who = null;
+    try {
+      who = whoPosted(el);
+    } catch {
+      /* a page laid out unlike the one this was written for */
+    }
+    if (!who || !who.author) return hideChip();
+    const a = await artistsOf([who.author]);
+    const text = a && artistText(a[who.author.toLowerCase()], who.author);
+    if (!text) return hideChip();
+    hideChip();
+    const host = document.createElement("osn-chip");
+    const r = box.getBoundingClientRect();
+    host.style.cssText = `all: initial; position: fixed; z-index: 2147483646; top: ${Math.max(4, r.top + 8)}px; left: ${Math.max(4, r.right - 8)}px; transform: translateX(-100%);`;
+    const root = host.attachShadow({ mode: "closed" });
+    root.innerHTML =
+      "<style>button{font:12px/1.3 system-ui,sans-serif;color:#f4f4f5;background:rgba(24,24,27,.92);border:1px solid #52525b;border-radius:999px;padding:2px 9px;cursor:pointer;white-space:nowrap}" +
+      "button:hover{border-color:#f4f4f5}</style><button></button>";
+    const b = root.querySelector("button");
+    b.textContent = text;
+    b.title = "Open them in On-Screen Notes' find";
+    b.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      api.runtime
+        .sendMessage({ type: "osn-check-artist", author: who.author })
+        .then((res) => note(res && res.ok ? res.message : (res && res.error) || "Couldn't ask On-Screen Notes", res && res.ok ? "ok" : "error"))
+        .catch(() => {});
+    });
+    (document.body || document.documentElement).appendChild(host);
+    chip = { host, box, author: who.author };
+  }
+
+  if (top) {
+    document.addEventListener(
+      "mousemove",
+      () => {
+        if (!postChip) return;
+        clearTimeout(chipTimer);
+        chipTimer = setTimeout(showChip, 350);
+      },
+      { capture: true, passive: true },
+    );
+    window.addEventListener("scroll", () => chip && hideChip(), { capture: true, passive: true });
+  }
+
+  globalThis.__osnContent = { asMedia, keyOf, label, describe, sendAll, checkMedia, foundText, note, artistsOf, artistText };
 })();

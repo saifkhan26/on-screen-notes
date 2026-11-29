@@ -33,6 +33,25 @@ pub fn fingerprint(width: usize, height: usize, rgba: &[u8]) -> Fingerprint {
     (width, height, h.finish())
 }
 
+/// The text to put on the clipboard for these objects when they are
+/// only text labels: their words, in reading order (top to bottom, then
+/// left to right), one label a line. `None` for anything else, which
+/// goes over as a picture (`image_of`).
+pub fn text_of(strokes: &[Stroke], shapes: &[Shape]) -> Option<String> {
+    if !strokes.is_empty() || shapes.is_empty() {
+        return None;
+    }
+    let mut labels = shapes
+        .iter()
+        .map(|s| match s {
+            Shape::Text { pos, content, .. } => Some((*pos, content.as_str())),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    labels.sort_by(|a, b| a.0[1].total_cmp(&b.0[1]).then(a.0[0].total_cmp(&b.0[0])));
+    Some(labels.iter().map(|l| l.1).collect::<Vec<_>>().join("\n"))
+}
+
 /// The picture to put on the clipboard for these objects. `zoom` and
 /// `pixels_per_point` are the view's, so drawn objects come out at their
 /// on-screen sharpness; `frames` holds the videos' and GIFs' current
@@ -79,9 +98,9 @@ fn picture_pixels(shape: &Shape, frames: &MediaFrames, media_dir: Option<&Path>)
     if matches!(shape, Shape::Raster { flip: true, .. }) {
         image::imageops::flip_horizontal_in_place(&mut img);
     }
-    // A drawing pad copies as it shows: on its paper.
-    if let Shape::Raster { paper: Some(p), .. } = shape {
-        crate::canvas::pad::on_paper(&mut img, *p);
+    // A drawing pad copies as it shows: on its paper, with its grain.
+    if let Shape::Raster { paper: Some(p), grain, size, .. } = shape {
+        crate::canvas::pad::on_grained_paper(&mut img, *p, *grain, *size);
     }
     Some(img)
 }
@@ -136,6 +155,7 @@ mod tests {
             turn: 0.0,
             link: 0,
             paper: None,
+            grain: None,
         }
     }
 
@@ -160,6 +180,17 @@ mod tests {
     }
 
     #[test]
+    fn copied_labels_go_over_as_their_words_in_reading_order() {
+        let label = |x: f32, y: f32, text: &str| Shape::Text { pos: [x, y], content: text.into(), font_size: 20.0, color: [255; 4], rotation: 0.0, pin: 0, background: None, group: 0, tags: Vec::new(), turn: 0.0, link: 0, page: String::new() };
+        let shapes = vec![label(0.0, 50.0, "second"), label(300.0, 0.0, "first, right"), label(0.0, 0.0, "first")];
+        assert_eq!(text_of(&[], &shapes).as_deref(), Some("first\nfirst, right\nsecond"));
+        // With anything else in the copy it goes over as a picture.
+        let rect = Shape::Rect { a: [0.0, 0.0], b: [9.0, 9.0], color: [255; 4], stroke_width: 2.0, border: BorderStyle::Solid, filled: false, rotation: 0.0, pin: 0, group: 0, tags: Vec::new(), turn: 0.0 };
+        assert_eq!(text_of(&[], &[label(0.0, 0.0, "a"), rect]), None);
+        assert_eq!(text_of(&[], &[]), None);
+    }
+
+    #[test]
     fn a_lone_inline_picture_goes_over_as_its_pixels() {
         let src = image::RgbaImage::from_pixel(7, 5, image::Rgba([1, 2, 3, 128]));
         let img = image_of(Vec::new(), vec![raster(png_of(&src), None)], 3.0, 2.0, &MediaFrames::new(), None).unwrap();
@@ -169,7 +200,7 @@ mod tests {
     #[test]
     fn drawn_objects_render_cropped_on_transparent_at_screen_resolution() {
         let rect = Shape::Rect { a: [100.0, 100.0], b: [140.0, 120.0], color: [0, 255, 0, 255], stroke_width: 2.0, border: BorderStyle::Solid, filled: false, rotation: 0.0, pin: 0, group: 0, tags: Vec::new(), turn: 0.0 };
-        let label = Shape::Text { pos: [0.0, 0.0], content: "left out".into(), font_size: 20.0, color: [255; 4], rotation: 0.0, pin: 0, background: None, group: 0, tags: Vec::new(), turn: 0.0, link: 0 };
+        let label = Shape::Text { pos: [0.0, 0.0], content: "left out".into(), font_size: 20.0, color: [255; 4], rotation: 0.0, pin: 0, background: None, group: 0, tags: Vec::new(), turn: 0.0, link: 0, page: String::new() };
         let img = image_of(Vec::new(), vec![rect, label], 2.0, 1.5, &MediaFrames::new(), None).unwrap();
         // 44 × 24 canvas units (outline padding included) at 2 × 1.5.
         assert_eq!(img.dimensions(), (132, 72), "the text label does not widen it");

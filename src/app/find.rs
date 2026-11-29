@@ -13,6 +13,15 @@ pub(super) struct FindFlash {
     since: Instant,
 }
 
+/// The tags linked to the one `query` is (`#tag`, alone) as the same
+/// artist, folded; none for any other query.
+fn linked_tags(query: &str, groups: &[Vec<String>]) -> Vec<String> {
+    let q = query.trim();
+    let Some(tag) = q.strip_prefix('#').filter(|t| !t.is_empty() && !t.contains(['#', ' '])) else { return Vec::new() };
+    let k = crate::canvas::units::tag_key(tag);
+    groups.iter().find(|g| g.contains(&k)).map(|g| g.iter().filter(|m| **m != k).cloned().collect()).unwrap_or_default()
+}
+
 /// Where find started: the slide shown then, and each slide's view as it
 /// was before find first moved it, so Esc can put everything back.
 pub(super) struct FindStart {
@@ -53,9 +62,31 @@ impl OnScreenNotesApp {
         let canvases = &self.canvases;
         let unread = (0..canvases.count()).filter(|&i| canvases.slide(i).is_none()).count();
         self.ws.find.artist_tags = self.browser.artist_set();
+        let groups = self.browser.alias_set();
+        self.ws.find.aliases = Some(std::sync::Arc::clone(&groups));
+        // A `#tag` with tags linked to it as the same artist finds theirs too.
+        self.ws.find.alias_note = self.ws.find.tag_query().and_then(|t| {
+            let others = linked_tags(&format!("#{t}"), &groups);
+            (!others.is_empty()).then(|| format!("Also {} — the same artist", others.iter().map(|o| format!("#{o}")).collect::<Vec<_>>().join(" ")))
+        });
+        let only = self.ws.find.only_tag;
         let picked = self.ws.find.show(
             ctx,
-            |q| ui::find_bar::search(q, (0..canvases.count()).filter_map(|i| canvases.slide(i).map(|c| (i, c)))),
+            |q| {
+                let slides = || (0..canvases.count()).filter_map(|i| canvases.slide(i).map(|c| (i, c)));
+                let mut hits = ui::find_bar::search(q, slides());
+                if !only {
+                    for other in linked_tags(q, &groups) {
+                        for h in ui::find_bar::search(&format!("#{other}"), slides()) {
+                            if !hits.contains(&h) {
+                                hits.push(h);
+                            }
+                        }
+                    }
+                    hits.sort_by_key(|h| h.slide);
+                }
+                hits
+            },
             unread,
             canvases.active_index(),
             |i| canvases.name(i).to_string(),
