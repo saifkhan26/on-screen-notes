@@ -313,20 +313,68 @@
     return t.replace(/[^\p{L}\p{N}._\s-]/gu, "").trim().split(/\s+/).filter(Boolean).join("-").slice(0, 64);
   }
 
+  // Who a post's text credits for the art ("art by @x", "🎨: @x",
+  // "credit: @x", "(by @x)"): their handle, or "" — never the poster
+  // (`poster`) itself. For accounts that post others' art.
+  function creditIn(text, poster) {
+    const t = String(text || "");
+    const h = "@([A-Za-z0-9._]{1,30})";
+    const pats = [
+      new RegExp(`(?:art(?:work)?|drawn|drawing|illustrat(?:ion|ed)|illust|paint(?:ed|ing)|sketch(?:ed)?|made|created|artist)\\s*(?:by|:|：|-|–|—)\\s*${h}`, "iu"),
+      new RegExp(`(?:credits?|cr|source|src|🎨|🖌\\uFE0F?|✏\\uFE0F?|✍\\uFE0F?|🖍\\uFE0F?)\\s*[:：\\-–—]?\\s*(?:by\\s*)?${h}`, "iu"),
+      new RegExp(`\\(\\s*by\\s*${h}\\s*\\)`, "iu"),
+      new RegExp(`(?:^|\\s)by\\s+${h}`, "iu"),
+    ];
+    const not = String(poster || "").replace(/^@/, "").toLowerCase();
+    for (const re of pats) {
+      const m = t.match(re);
+      if (!m) continue;
+      const handle = m[1].replace(/\.+$/, "");
+      if (handle && handle.toLowerCase() !== not) return handle;
+    }
+    return "";
+  }
+
+  // The text highlighted in `doc`: in a text box (not a password's) if
+  // one has the keyboard, else on the page. "" for none.
+  function selectionText(doc) {
+    const el = doc.activeElement;
+    if (el && /^(INPUT|TEXTAREA)$/.test(el.tagName) && el.type !== "password") {
+      try {
+        if (typeof el.selectionStart === "number" && el.selectionEnd > el.selectionStart) {
+          return el.value.slice(el.selectionStart, el.selectionEnd).trim();
+        }
+      } catch {
+        /* a box that has no selection to read */
+      }
+    }
+    const sel = doc.defaultView && doc.defaultView.getSelection();
+    return String(sel || "").trim();
+  }
+
   // ---- Keys -----------------------------------------------------------
 
   // What a key can do: on what is under the pointer ("pointer", with the
   // mode content.js's `sendAll` takes), or on the page. `key`: the
   // default, empty for none.
+  // "who": the artist of what is under the pointer (a post, a link to
+  // them, their page); "text": the highlighted text.
   const KEY_ACTIONS = [
     { id: "send", label: "Send what's under the pointer", where: "pointer", mode: "send", key: "Alt+Shift+D" },
+    { id: "send-tagged", label: "Send what's under the pointer, tagged with who posted it", where: "pointer", mode: "tagged", key: "Alt+Shift+F" },
     { id: "post", label: "Send all pictures of the post under the pointer", where: "pointer", mode: "post", key: "" },
+    { id: "post-tagged", label: "Send all pictures of the post under the pointer, tagged with who posted it", where: "pointer", mode: "post-tagged", key: "" },
     { id: "frame", label: "Send the frame of the video under the pointer", where: "pointer", mode: "frame", key: "" },
     { id: "record", label: "Record the video under the pointer as it plays", where: "pointer", mode: "record", key: "" },
     { id: "artist", label: "Find the artist of the picture under the pointer, then send", where: "pointer", mode: "artist", key: "" },
     { id: "look", label: "Look for the picture under the pointer in my slides", where: "pointer", mode: "look", key: "" },
+    { id: "who", label: "Is this artist on my slides? (the post, link or page under the pointer, or a highlighted name)", where: "who", key: "Alt+Shift+W" },
     { id: "pick", label: "Pick media to send", where: "page", key: "Alt+Shift+S" },
     { id: "grid", label: "All media on this page", where: "page", key: "Alt+Shift+A" },
+    { id: "shot", label: "Screenshot an area of the page and send it", where: "page", key: "Alt+Shift+C" },
+    { id: "shot-again", label: "Screenshot the same area again (a paused video's next frame…)", where: "page", key: "" },
+    { id: "text", label: "Send the highlighted text as a label", where: "text", key: "Alt+Shift+X" },
+    { id: "clipboard", label: "Send what's on the clipboard (a picture or text)", where: "page", key: "Alt+Shift+V" },
     { id: "tags", label: "Tags for what you send", where: "page", key: "" },
     // While Find artist looks a picture up: the highlighted name, else the
     // link under the pointer.
@@ -336,6 +384,19 @@
 
   function defaultKeys() {
     return Object.fromEntries(KEY_ACTIONS.map((a) => [a.id, a.key]));
+  }
+
+  // The keys in use: the ones the user saved, and the defaults of actions
+  // they never set (new ones) unless the user gave that key to another.
+  function mergeKeys(saved) {
+    const keys = defaultKeys();
+    if (!saved) return keys;
+    const taken = new Set(Object.values(saved).filter(Boolean));
+    for (const id of Object.keys(keys)) {
+      if (Object.prototype.hasOwnProperty.call(saved, id)) keys[id] = saved[id] || "";
+      else if (taken.has(keys[id])) keys[id] = "";
+    }
+    return keys;
   }
 
   // A key by where it is on the keyboard (so Shift or another layout
@@ -383,8 +444,8 @@
 
   const api = {
     biggerUrls, splitSrcset, largestFromSrcset, authorFromUrl, xPostFromHref, isIgUser, isXUser, bskyHandle, nameFromUrl,
-    isFeedUrl, netscapeCookies, unwrapGoogle, authorFromLink, handleFromText,
-    KEY_ACTIONS, defaultKeys, keyName, keyCombo, keyCheck,
+    isFeedUrl, netscapeCookies, unwrapGoogle, authorFromLink, handleFromText, selectionText, creditIn,
+    KEY_ACTIONS, defaultKeys, mergeKeys, keyName, keyCombo, keyCheck,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.OSNSites = api;

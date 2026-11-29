@@ -1234,6 +1234,28 @@ impl CanvasManager {
         c.set_tags_each(li, &[], &[(shape, tags)])
     }
 
+    /// Take `tag` off these shapes of layer `li` on slide `idx`, in one
+    /// undo step. How many had it (none on a locked or unread slide).
+    pub fn drop_tag_each(&mut self, idx: usize, li: usize, shapes: &[usize], tag: &str) -> usize {
+        if self.is_locked(idx) {
+            return 0;
+        }
+        let Some(c) = self.canvases.get_mut(idx).and_then(|c| c.as_mut()) else { return 0 };
+        let Some(l) = c.layers.get(li) else { return 0 };
+        let list: Vec<(usize, Vec<String>)> = shapes
+            .iter()
+            .filter_map(|&i| l.shapes.get(i).map(|s| (i, s.tags())))
+            .filter(|(_, tags)| tags.iter().any(|t| same_tag(t, tag)))
+            .map(|(i, tags)| (i, tags.iter().filter(|t| !same_tag(t, tag)).cloned().collect()))
+            .collect();
+        let n = list.len();
+        if n > 0 && c.set_tags_each(li, &[], &list) {
+            n
+        } else {
+            0
+        }
+    }
+
     /// Delete the shape at `idx`, `li`, `shape` in one undo step on its
     /// slide, if it is still the picture whose bytes are `png`. False when
     /// its slide is locked or not read, or it is not there any more.

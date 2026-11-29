@@ -181,7 +181,7 @@ mod tests {
 
     #[test]
     fn copied_labels_go_over_as_their_words_in_reading_order() {
-        let label = |x: f32, y: f32, text: &str| Shape::Text { pos: [x, y], content: text.into(), font_size: 20.0, color: [255; 4], rotation: 0.0, pin: 0, background: None, group: 0, tags: Vec::new(), turn: 0.0, link: 0 };
+        let label = |x: f32, y: f32, text: &str| Shape::Text { pos: [x, y], content: text.into(), font_size: 20.0, color: [255; 4], rotation: 0.0, pin: 0, background: None, group: 0, tags: Vec::new(), turn: 0.0, link: 0, page: String::new() };
         let shapes = vec![label(0.0, 50.0, "second"), label(300.0, 0.0, "first, right"), label(0.0, 0.0, "first")];
         assert_eq!(text_of(&[], &shapes).as_deref(), Some("first\nfirst, right\nsecond"));
         // With anything else in the copy it goes over as a picture.
@@ -200,7 +200,7 @@ mod tests {
     #[test]
     fn drawn_objects_render_cropped_on_transparent_at_screen_resolution() {
         let rect = Shape::Rect { a: [100.0, 100.0], b: [140.0, 120.0], color: [0, 255, 0, 255], stroke_width: 2.0, border: BorderStyle::Solid, filled: false, rotation: 0.0, pin: 0, group: 0, tags: Vec::new(), turn: 0.0 };
-        let label = Shape::Text { pos: [0.0, 0.0], content: "left out".into(), font_size: 20.0, color: [255; 4], rotation: 0.0, pin: 0, background: None, group: 0, tags: Vec::new(), turn: 0.0, link: 0 };
+        let label = Shape::Text { pos: [0.0, 0.0], content: "left out".into(), font_size: 20.0, color: [255; 4], rotation: 0.0, pin: 0, background: None, group: 0, tags: Vec::new(), turn: 0.0, link: 0, page: String::new() };
         let img = image_of(Vec::new(), vec![rect, label], 2.0, 1.5, &MediaFrames::new(), None).unwrap();
         // 44 × 24 canvas units (outline padding included) at 2 × 1.5.
         assert_eq!(img.dimensions(), (132, 72), "the text label does not widen it");

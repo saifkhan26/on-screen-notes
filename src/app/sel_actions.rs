@@ -3,6 +3,10 @@
 
 use super::*;
 
+/// More text than this is cut from a pasted label, so a stray paste of a
+/// whole document does not make a label too big to draw.
+pub(super) const LABEL_MAX_CHARS: usize = 20_000;
+
 impl OnScreenNotesApp {
     /// Run one Select-tool command against the current selection.
     pub(super) fn apply_sel_action(&mut self, action: SelAction, canvas_rect: egui::Rect, pixels_per_point: f32) {
@@ -155,24 +159,33 @@ impl OnScreenNotesApp {
     /// A picture on the clipboard as well wins: it pastes as a picture
     /// (`paste_clipboard_image`), as before.
     pub(super) fn paste_text_label(&mut self, text: &str, canvas_rect: egui::Rect) {
-        /// More than this is cut, so a stray paste of a whole document
-        /// does not make a label too big to draw.
-        const MAX_CHARS: usize = 20_000;
         if arboard::Clipboard::new().and_then(|mut cb| cb.get_image()).is_ok() {
             return;
-        }
-        let mut text = crate::interaction::pasted_text(text.trim());
-        if text.is_empty() {
-            return;
-        }
-        let cut = text.chars().count() > MAX_CHARS;
-        if cut {
-            text = text.chars().take(MAX_CHARS).collect();
         }
         let (pan, zoom) = {
             let c = self.canvases.active();
             (c.pan, c.zoom.max(1e-3))
         };
+        let Some((label, cut)) = self.text_label(text, canvas_rect, pan, zoom, Vec::new()) else { return };
+        self.insert_and_select(Vec::new(), vec![label], [0.0, 0.0]);
+        let said = if cut { format!("Text pasted as a label (its first {LABEL_MAX_CHARS} characters)") } else { "Text pasted as a label".to_string() };
+        self.toast = Some((said, std::time::Instant::now()));
+    }
+
+    /// `text` as a new label in the middle of a slide's view (`pan`,
+    /// `zoom`), as `paste_text_label` makes it, tagged `tags`; and whether
+    /// the text was cut (`LABEL_MAX_CHARS`). `None` when nothing is left
+    /// of the text.
+    pub(super) fn text_label(&self, text: &str, canvas_rect: egui::Rect, pan: [f32; 2], zoom: f32, tags: Vec<String>) -> Option<(crate::canvas::shape::Shape, bool)> {
+        let mut text = crate::interaction::pasted_text(text.trim());
+        if text.is_empty() {
+            return None;
+        }
+        let cut = text.chars().count() > LABEL_MAX_CHARS;
+        if cut {
+            text = text.chars().take(LABEL_MAX_CHARS).collect();
+        }
+        let zoom = zoom.max(1e-3);
         let tool = &self.ws.tool;
         let font_size = tool.label_font_size() / zoom;
         let text = crate::canvas::shape::wrap_label_text(&text, font_size, canvas_rect.width() / zoom * 0.6);
@@ -187,13 +200,12 @@ impl OnScreenNotesApp {
             pin: 0,
             background: tool.text_box.then(|| crate::canvas::shape::auto_text_box(tool.color)),
             group: 0,
-            tags: Vec::new(),
+            tags,
             turn: 0.0,
             link: 0,
+            page: String::new(),
         };
-        self.insert_and_select(Vec::new(), vec![label], [0.0, 0.0]);
-        let said = if cut { format!("Text pasted as a label (its first {MAX_CHARS} characters)") } else { "Text pasted as a label".to_string() };
-        self.toast = Some((said, std::time::Instant::now()));
+        Some((label, cut))
     }
 
     /// Paste an image from the OS clipboard onto the active layer as an

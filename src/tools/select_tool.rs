@@ -1223,6 +1223,7 @@ mod tests {
             tags: Vec::new(),
             turn: 0.0,
             link: 0,
+            page: String::new(),
         });
         let mut t = tool(&c);
         t.sel = Selection { strokes: vec![0], shapes: vec![0] };

@@ -21,7 +21,7 @@ pub mod queue;
 mod server;
 pub mod tokens;
 
-pub use server::{Event, Link};
+pub use server::{ArtistInfo, Directory, Event, Link};
 
 use crate::canvas::shape::Shape;
 

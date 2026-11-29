@@ -27,6 +27,12 @@
     button.key.none { color: var(--muted); }
     button.key.rec { border-color: var(--fg); }
     #keys-note { min-height: 1.5em; }
+    select { font: inherit; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: inherit; }
+    .check { display: flex; gap: 8px; align-items: flex-start; font-weight: 400; margin: 10px 0 0; }
+    .check input { width: auto; margin-top: 4px; }
+    #never { list-style: none; padding: 0; margin: 6px 0 10px; }
+    #never li { display: flex; justify-content: space-between; align-items: center; padding: 4px 0; border-top: 1px solid var(--line); }
+    #never-add { width: 200px; }
   </style>
 </head>
 <body>
@@ -60,6 +66,31 @@
       <button id="shortcuts">Browser shortcuts…</button>
     </div>
     <p class="muted">Browser shortcuts are set in the browser instead, and work even while the address bar has the keyboard. Every action is there, with none set.</p>
+  </section>
+
+  <section>
+    <label for="dup">Already on a slide</label>
+    <div class="row">
+      <select id="dup">
+        <option value="ask">Ask — the same key again sends it anyway</option>
+        <option value="skip">Skip it</option>
+        <option value="send">Send it anyway</option>
+      </select>
+    </div>
+    <p class="muted">What sending does with a picture you have on a slide already. Several at once (a post, the grid): copies are left out, and the note says how many.</p>
+    <label class="check"><input id="post-chip" type="checkbox"> <span>Show how many of an artist's pictures you have when the pointer rests on their post</span></label>
+    <p class="muted">The picker and the grid always say it.</p>
+  </section>
+
+  <section>
+    <label>Never the artist</label>
+    <p class="muted">Accounts that post other people's art. <b>Send, tagged</b> doesn't tag their handle (it looks for a credit in the post instead), and the app doesn't offer it. Add one from the note after a tagged send, from the app (right-click a <b>+#handle</b>), or here.</p>
+    <ul id="never"></ul>
+    <div class="row">
+      <input id="never-add" type="text" placeholder="handle, without @">
+      <button id="never-add-btn">Add</button>
+    </div>
+    <p class="muted" id="never-note"></p>
   </section>
 
   <section>

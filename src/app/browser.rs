@@ -5,7 +5,7 @@
 //! offered only, never put on by themselves.
 
 use super::*;
-use crate::browser_link::{Event, Extra, Link, Source};
+use crate::browser_link::{ArtistInfo, Directory, Event, Extra, Link, Source};
 use crate::tools::similar::Print;
 use crate::persistence::artist_tags::ArtistTags;
 use crate::persistence::sources::Sources;
@@ -37,6 +37,9 @@ pub(super) struct BrowserState {
     sent: HashMap<PathBuf, (Source, Extra)>,
     /// Imported files waiting for their slide to be read, since when.
     waiting: Vec<(PathBuf, crate::media::import::Imported, String, Instant)>,
+    /// Text to put on a slide as a label, with the page it came from, and
+    /// since when (it waits for its slide to be read, as files do).
+    texts: Vec<(String, Extra, String, Instant)>,
     /// "Already on a slide?" questions: the picture, where the answer
     /// goes, and when it was asked.
     checks: Vec<(Print, std::sync::mpsc::Sender<Vec<(usize, String)>>, Instant)>,
@@ -46,6 +49,8 @@ pub(super) struct BrowserState {
     artist_tags: Option<ArtistTags>,
     /// The same, shared with the find bar's tag list; made again on change.
     artist_set: Option<Arc<HashSet<String>>>,
+    /// Tags that name the same artist, for find; made again on change.
+    alias_set: Option<Arc<Vec<Vec<String>>>>,
     /// An extension asking to connect: what it calls itself, and where
     /// the answer goes.
     asking: Option<(String, std::sync::mpsc::Sender<bool>)>,
@@ -56,12 +61,32 @@ pub(super) struct BrowserState {
     keys: HashMap<(usize, usize), String>,
     /// The offer last worked out, and a stamp of what it came from.
     offer: Option<(u64, Vec<ui::arrange_bar::FromPost>)>,
+    /// Pictures tagged with who posted them while sending this run
+    /// ("Send, tagged"): their slide, `shape_key`, the tag and the handle,
+    /// so "isn't the artist" can take it off again.
+    auto_tagged: Vec<(usize, String, String, String)>,
+    /// "Take #x off the pictures from @x's posts?" after an account was
+    /// said to repost others' art.
+    never_offer: Option<NeverOffer>,
+    /// Pictures sent from the browser this run, newest last: their slide,
+    /// `shape_key` and file's address (`Source::media`), for tagging one
+    /// after it was sent (`Event::TagSent`).
+    recent_sent: Vec<(usize, String, String)>,
     /// "Install yt-dlp?" is showing (a stream video was sent without it).
     offer_ytdlp: bool,
     /// The user said not now: not asked again this run.
     ytdlp_declined: bool,
     /// `winget install yt-dlp.yt-dlp`, while it runs.
     ytdlp_install: Option<crate::media::ytdlp::Installer>,
+}
+
+/// Pictures carrying the handle of an account that reposts others' art,
+/// put on them because they came from its posts.
+struct NeverOffer {
+    author: String,
+    tag: String,
+    /// (slide, layer, shape) of each.
+    spots: Vec<(usize, usize, usize)>,
 }
 
 /// A picture on the slides and its print (`Print`), for finding copies.
@@ -82,6 +107,15 @@ impl BrowserState {
     /// Something about artists changed: the find bar's copy is made again.
     fn artists_changed(&mut self) {
         self.artist_set = None;
+        self.alias_set = None;
+    }
+
+    /// The groups of tags that name one artist, for find.
+    pub(super) fn alias_set(&mut self) -> Arc<Vec<Vec<String>>> {
+        if self.alias_set.is_none() {
+            self.alias_set = Some(Arc::new(self.artists().alias_groups().to_vec()));
+        }
+        self.alias_set.clone().unwrap_or_default()
     }
 
     /// The artists' tags for the find bar's switches, once known.
@@ -117,6 +151,46 @@ impl BrowserState {
     pub(super) fn sent(&self, path: &Path) -> bool {
         self.sent.contains_key(path)
     }
+}
+
+/// The tag the app has already for `name`: the same but for case, else
+/// the one tag that is the same in letters and digits alone (a handle is
+/// spelled `kaizin.art` on one site and `kaizin_art` on another). `None`
+/// when there is none, or more than one such.
+fn known_tag<'a>(index: &'a [crate::canvas::TagCount], name: &str) -> Option<&'a crate::canvas::TagCount> {
+    use crate::canvas::units::same_tag;
+    if let Some(t) = index.iter().find(|t| same_tag(&t.tag, name)) {
+        return Some(t);
+    }
+    let bare = |s: &str| -> String { s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect() };
+    let want = bare(name);
+    if want.is_empty() {
+        return None;
+    }
+    let mut like = index.iter().filter(|t| bare(&t.tag) == want);
+    let first = like.next()?;
+    like.next().is_none().then_some(first)
+}
+
+/// Whether `s` is a web page's address, safe to hand the browser.
+fn web_address(s: &str) -> bool {
+    (s.starts_with("https://") || s.starts_with("http://")) && s.len() <= 4000 && !s.chars().any(|c| c.is_control() || c == '"' || c.is_whitespace())
+}
+
+/// The one tag spelled like `tag` but for case and anything not a
+/// letter or digit (`kaizin.art` / `kaizin_art`), and not `tag` itself:
+/// another site's handle for the same artist. `None` when there is none,
+/// or more than one.
+fn spelled_alike(index: &[crate::canvas::TagCount], tag: &str) -> Option<String> {
+    use crate::canvas::units::same_tag;
+    let bare = |s: &str| -> String { s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect() };
+    let want = bare(tag);
+    if want.is_empty() {
+        return None;
+    }
+    let mut like = index.iter().filter(|t| !same_tag(&t.tag, tag) && bare(&t.tag) == want);
+    let first = like.next()?;
+    like.next().is_none().then(|| first.tag.clone())
 }
 
 /// What `shape` is known by in the sources (`browser_link::shape_key`),
@@ -179,6 +253,25 @@ impl OnScreenNotesApp {
                 }
                 Event::Note(text) => self.toast = Some((text, Instant::now())),
                 Event::Artist { slide, key, source } => self.tag_found_artist(slide, &key, source),
+                Event::Text { text, extra, page } => self.browser.texts.push((text, extra, page, Instant::now())),
+                Event::Artists { names, open, reply } => {
+                    let d = self.artist_directory(&names);
+                    if open {
+                        self.open_artist(&d);
+                    }
+                    let _ = reply.send(d);
+                }
+                Event::Never { author, never, undo, reply } => {
+                    let n = self.set_never_artist(&author, never, undo);
+                    let _ = reply.send(n);
+                }
+                Event::TagSent { source, reply } => {
+                    let found = self.browser.recent_sent.iter().rev().find(|e| e.2 == source.media).map(|e| (e.0, e.1.clone()));
+                    let _ = reply.send(found.is_some());
+                    if let Some((slide, key)) = found {
+                        self.tag_found_artist(slide, &key, source);
+                    }
+                }
                 Event::NeedYtdlp => {
                     if !self.browser.ytdlp_declined && self.browser.ytdlp_install.is_none() {
                         self.browser.offer_ytdlp = true;
@@ -193,9 +286,13 @@ impl OnScreenNotesApp {
         for (path, imported, name, since) in waiting {
             self.insert_sent(&path, imported, &name, false, canvas_rect, ctx.pixels_per_point(), Some(since));
         }
+        for (text, extra, page, since) in std::mem::take(&mut self.browser.texts) {
+            self.place_sent_text(text, extra, page, since, canvas_rect);
+        }
         self.ask_to_connect(ctx);
         self.offer_ytdlp(ctx);
         self.show_finding(ctx, canvas_rect);
+        self.show_never_offer(ctx);
     }
 
     /// Tell the server which slides to offer the extension.
@@ -297,7 +394,17 @@ impl OnScreenNotesApp {
     /// read since then.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn insert_sent(&mut self, path: &Path, imported: crate::media::import::Imported, name: &str, beside: bool, canvas_rect: egui::Rect, ppp: f32, since: Option<Instant>) {
-        let Some((_, extra)) = self.browser.sent.get(path).cloned() else { return };
+        let Some((source, mut extra)) = self.browser.sent.get(path).cloned() else { return };
+        if !extra.tags.is_empty() {
+            // A reposter's handle is never the artist, whatever came with it.
+            if !source.author.is_empty() && self.browser.artists().is_never(&source.author) {
+                extra.tags.retain(|t| !crate::canvas::units::same_tag(t, &source.author));
+            }
+            extra.tags = self.spell_tags(&extra.tags);
+            if let Some(e) = self.browser.sent.get_mut(path) {
+                e.1.tags = extra.tags.clone();
+            }
+        }
         let mut slide = self.target_slide(&extra);
         let active = self.canvases.active_index();
         if slide != active && self.canvases.slide(slide).is_none() {
@@ -314,22 +421,29 @@ impl OnScreenNotesApp {
             self.browser_import_done(path, None, name, slide);
             return;
         }
-        // Who made it is an artist's tag; what else was given while sending
-        // is about what it shows.
-        if let Some((source, _)) = self.browser.sent.get(path) {
-            let author = source.author.clone();
-            for t in &extra.tags {
-                if crate::canvas::units::same_tag(t, &author) {
-                    self.browser.artists().set(t, true);
-                } else {
-                    self.browser.artists().note_subject(t);
+        // Who made it is an artist's tag (and the same artist as a tag
+        // spelled like it but for dots and dashes: another site's handle);
+        // what else was given while sending is about what it shows.
+        let key = crate::browser_link::imported_key(&imported);
+        let author = source.author.clone();
+        let mut alike: Vec<(String, String)> = Vec::new();
+        for t in &extra.tags {
+            if !author.is_empty() && crate::canvas::units::same_tag(t, &author) {
+                self.browser.artists().set(t, true);
+                let (index, _) = self.canvases.tag_index();
+                if let Some(other) = spelled_alike(&index, t) {
+                    if self.browser.artists().link(t, &other) {
+                        alike.push((t.clone(), other));
+                    }
                 }
-            }
-            if !extra.tags.is_empty() {
-                self.browser.artists_changed();
+                self.browser.auto_tagged.push((slide, key.clone(), t.clone(), author.clone()));
+            } else {
+                self.browser.artists().note_subject(t);
             }
         }
-        let key = crate::browser_link::imported_key(&imported);
+        if !extra.tags.is_empty() {
+            self.browser.artists_changed();
+        }
         if slide == active {
             self.insert_media(imported, None, beside, canvas_rect, ppp, extra.tags.clone());
         } else {
@@ -341,6 +455,243 @@ impl OnScreenNotesApp {
             });
         }
         self.browser_import_done(path, Some(key), name, slide);
+        if let (Some((t, other)), Some((text, _))) = (alike.first(), self.toast.as_mut()) {
+            text.push_str(&format!(" (#{t} and #{other}: the same artist now)"));
+        }
+    }
+
+    /// `tags` spelled as tags the app has already where one is the same
+    /// but for case; the rest as they are.
+    fn spell_tags(&self, tags: &[String]) -> Vec<String> {
+        use crate::canvas::units::same_tag;
+        let (index, _) = self.canvases.tag_index();
+        let mut out: Vec<String> = Vec::new();
+        for t in tags {
+            let t = index.iter().find(|k| same_tag(&k.tag, t)).map_or_else(|| t.clone(), |k| k.tag.clone());
+            if !out.iter().any(|o| same_tag(o, &t)) {
+                out.push(t);
+            }
+        }
+        out
+    }
+
+    /// Text sent from the browser (highlighted, or on the clipboard): a
+    /// new label on the slide it was sent to (waiting for that slide to
+    /// be read, as files do), with the tags the user gave it.
+    fn place_sent_text(&mut self, text: String, mut extra: Extra, page: String, since: Instant, canvas_rect: egui::Rect) {
+        let mut slide = self.target_slide(&extra);
+        let active = self.canvases.active_index();
+        if slide != active && self.canvases.slide(slide).is_none() {
+            if since.elapsed() < SLIDE_WAIT {
+                self.canvases.prefetch(slide);
+                self.browser.texts.push((text, extra, page, since));
+                return;
+            }
+            slide = active;
+        }
+        if self.canvases.is_locked(slide) {
+            self.toast = Some((format!("Text not put on: slide {} is locked — {} unlocks it", slide + 1, self.lock_key()), Instant::now()));
+            return;
+        }
+        extra.tags = self.spell_tags(&extra.tags);
+        let (pan, zoom) = self.canvases.slide(slide).map(|c| (c.pan, c.zoom.max(1e-3))).unwrap_or(([0.0, 0.0], 1.0));
+        let Some((mut label, cut)) = self.text_label(&text, canvas_rect, pan, zoom, extra.tags.clone()) else { return };
+        if let Shape::Text { page: p, .. } = &mut label {
+            *p = page;
+        }
+        for t in &extra.tags {
+            self.browser.artists().note_subject(t);
+        }
+        if !extra.tags.is_empty() {
+            self.browser.artists_changed();
+        }
+        if slide == active {
+            self.insert_and_select(Vec::new(), vec![label], [0.0, 0.0]);
+        } else {
+            self.canvases.edit_slide_in_view(slide, pan, zoom, |c| {
+                let li = c.active_layer;
+                c.insert_objects(li, Vec::new(), vec![label]);
+            });
+        }
+        let mut said = "Text from the browser put on as a label".to_string();
+        if slide != active {
+            let n = self.canvases.name(slide);
+            said.push_str(&format!(" on slide {}{}", slide + 1, if n.is_empty() { String::new() } else { format!(" · {n}") }));
+        }
+        if !extra.tags.is_empty() {
+            said.push_str(&format!(", tagged {}", extra.tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" ")));
+        }
+        if cut {
+            said.push_str(&format!(" (its first {} characters)", super::sel_actions::LABEL_MAX_CHARS));
+        }
+        self.toast = Some((said, Instant::now()));
+    }
+
+    /// What the app knows of each handle in `names`, for the browser: its
+    /// tag (`known_tag`), the tags linked to it as the same artist, how
+    /// many objects carry any of them and on how many slides (one pass
+    /// over the slides for all of them), and whether the account reposts
+    /// others' art.
+    fn artist_directory(&mut self, names: &[String]) -> Directory {
+        use crate::canvas::units::tag_key;
+        let (index, unread) = self.canvases.tag_index();
+        let spelled = |k: &str| index.iter().find(|t| tag_key(&t.tag) == k).map(|t| t.tag.clone());
+        let artists = self.browser.artist_tags.get_or_insert_with(ArtistTags::load);
+        let mut infos: Vec<ArtistInfo> = Vec::with_capacity(names.len());
+        // Folded tag → the names it counts for.
+        let mut counts_for: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, n) in names.iter().enumerate() {
+            let tag = known_tag(&index, n).map(|t| t.tag.clone()).unwrap_or_default();
+            let alias_keys = artists.aliases_of(if tag.is_empty() { n } else { &tag });
+            let mut keys = alias_keys.clone();
+            if !tag.is_empty() {
+                keys.push(tag_key(&tag));
+            }
+            for k in keys {
+                counts_for.entry(k).or_default().push(i);
+            }
+            let aliases = alias_keys.iter().filter_map(|k| spelled(k)).collect();
+            infos.push(ArtistInfo { name: n.clone(), tag, aliases, objects: 0, slides: 0, never: artists.is_never(n) });
+        }
+        if !counts_for.is_empty() {
+            let mut hit: Vec<bool> = vec![false; names.len()];
+            for c in (0..self.canvases.count()).filter_map(|i| self.canvases.slide(i)) {
+                let mut on_slide: Vec<bool> = vec![false; names.len()];
+                for l in &c.layers {
+                    let tag_lists = l.strokes.iter().map(|s| s.tags.as_slice()).chain(l.shapes.iter().map(|s| s.tags()));
+                    for tags in tag_lists {
+                        if tags.is_empty() {
+                            continue;
+                        }
+                        hit.iter_mut().for_each(|h| *h = false);
+                        for t in tags {
+                            for &i in counts_for.get(&tag_key(t)).map_or(&[][..], |v| v.as_slice()) {
+                                hit[i] = true;
+                            }
+                        }
+                        for (i, &h) in hit.iter().enumerate() {
+                            if h {
+                                infos[i].objects += 1;
+                                on_slide[i] = true;
+                            }
+                        }
+                    }
+                }
+                for (i, &on) in on_slide.iter().enumerate() {
+                    infos[i].slides += usize::from(on);
+                }
+            }
+        }
+        Directory { artists: infos, never: artists.never(), unread }
+    }
+
+    /// "Is this artist on my slides?" from the browser: when the app has
+    /// their tag (or one linked to it), find opens on it with the app in
+    /// front.
+    fn open_artist(&mut self, d: &Directory) {
+        let Some(a) = d.artists.first().filter(|a| a.objects > 0) else { return };
+        let tag = if a.tag.is_empty() { a.aliases.first().cloned().unwrap_or_default() } else { a.tag.clone() };
+        crate::platform::reclaim_foreground(self.osn_hwnd);
+        self.ws.commands.close();
+        self.ws.find.find_words(format!("#{tag}"));
+    }
+
+    /// The account `author` posts other people's art (`never`), or not
+    /// after all. `undo`: its handle comes off what "Send, tagged" put it
+    /// on this run. Others from its posts that carry it are offered to
+    /// have it taken off (`show_never_offer`). How many lost it.
+    pub(super) fn set_never_artist(&mut self, author: &str, never: bool, undo: bool) -> usize {
+        use crate::canvas::units::same_tag;
+        self.browser.artists().set_never(author, never);
+        self.browser.offer = None;
+        if never {
+            // Its handle isn't an artist's tag: Find artist looks up the
+            // pictures that keep it.
+            self.browser.artists().set(author, false);
+            self.browser.artists_changed();
+        } else {
+            self.toast = Some((format!("@{author} can be the artist again"), Instant::now()));
+            return 0;
+        }
+        let mut untagged = 0;
+        if undo {
+            let mine: Vec<(usize, String, String, String)> = self.browser.auto_tagged.iter().filter(|e| same_tag(&e.3, author)).cloned().collect();
+            self.browser.auto_tagged.retain(|e| !same_tag(&e.3, author));
+            for (slide, key, tag, _) in mine {
+                let mut by_layer: HashMap<usize, Vec<usize>> = HashMap::new();
+                if let Some(c) = self.canvases.slide(slide) {
+                    for (li, l) in c.layers.iter().enumerate() {
+                        for (si, s) in l.shapes.iter().enumerate() {
+                            if key_of(s, &mut self.browser.keys).as_deref() == Some(key.as_str()) {
+                                by_layer.entry(li).or_default().push(si);
+                            }
+                        }
+                    }
+                }
+                for (li, shapes) in by_layer {
+                    untagged += self.canvases.drop_tag_each(slide, li, &shapes, &tag);
+                }
+            }
+        }
+        // Others put on before: offered, never taken off unasked.
+        let BrowserState { sources, keys, never_offer, .. } = &mut self.browser;
+        let sources = sources.get_or_insert_with(Sources::load);
+        let mut spots: Vec<(usize, usize, usize)> = Vec::new();
+        let mut tag = String::new();
+        for si in 0..self.canvases.count() {
+            let Some(c) = self.canvases.slide(si) else { continue };
+            for (li, l) in c.layers.iter().enumerate() {
+                for (shi, s) in l.shapes.iter().enumerate() {
+                    let Some(t) = s.tags().iter().find(|t| same_tag(t, author)) else { continue };
+                    let from = key_of(s, keys).and_then(|k| sources.get(&k)).is_some_and(|e| same_tag(&e.source.author, author));
+                    if from {
+                        tag = t.clone();
+                        spots.push((si, li, shi));
+                    }
+                }
+            }
+        }
+        *never_offer = (!spots.is_empty()).then(|| NeverOffer { author: author.to_string(), tag, spots });
+        let off = if untagged > 0 { format!(" — taken off the {untagged} just sent") } else { String::new() };
+        self.toast = Some((format!("@{author} is never the artist now: their handle won't be offered or put on{off}"), Instant::now()));
+        untagged
+    }
+
+    /// "Take #x off the N pictures from @x's posts?" after an account was
+    /// said to repost others' art.
+    fn show_never_offer(&mut self, ctx: &egui::Context) {
+        let Some(o) = &self.browser.never_offer else { return };
+        let (author, tag, n) = (o.author.clone(), o.tag.clone(), o.spots.len());
+        let mut answer: Option<bool> = None;
+        egui::Area::new(egui::Id::new("osn_never_offer"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -160.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui::theme::card_frame().inner_margin(egui::Margin::symmetric(14.0, 8.0)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let what = if n == 1 { "1 picture".to_string() } else { format!("{n} pictures") };
+                        ui.label(format!("{what} from @{author}'s posts carry #{tag}"));
+                        let label = egui::RichText::new(format!("Take #{tag} off them")).color(ui::theme::accent_ink());
+                        if ui.add(egui::Button::new(label).fill(ui::theme::accent())).clicked() {
+                            answer = Some(true);
+                        }
+                        if ui.button("Keep it").clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                });
+            });
+        let Some(take) = answer else { return };
+        let Some(o) = self.browser.never_offer.take() else { return };
+        if !take {
+            return;
+        }
+        let mut by_spot: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+        for (s, l, i) in o.spots {
+            by_spot.entry((s, l)).or_default().push(i);
+        }
+        let taken: usize = by_spot.into_iter().map(|((s, l), shapes)| self.canvases.drop_tag_each(s, l, &shapes, &o.tag)).sum();
+        self.toast = Some((format!("#{} taken off {taken} picture{} (undo puts it back, slide by slide)", o.tag, if taken == 1 { "" } else { "s" }), Instant::now()));
     }
 
     /// "Find artist": hand the selected pictures to the browser extension,
@@ -497,6 +848,29 @@ impl OnScreenNotesApp {
     }
 
     /// A tag was renamed everywhere: whether it names an artist carries over.
+    /// Find's tag list linked two tags as the same artist, or unlinked one.
+    pub(super) fn link_artist_tags(&mut self, a: &str, b: Option<&str>) {
+        let said = match b {
+            Some(b) => {
+                self.browser.artists().link(a, b);
+                format!("#{a} and #{b} name the same artist: finding one lists both")
+            }
+            None => {
+                self.browser.artists().unlink(a);
+                format!("#{a} is on its own again")
+            }
+        };
+        self.browser.artists_changed();
+        self.toast = Some((said, Instant::now()));
+    }
+
+    /// A tag removed everywhere: linked to nothing any more.
+    pub(super) fn unlink_artist_tag(&mut self, tag: &str) {
+        if self.browser.artists().unlink(tag) {
+            self.browser.artists_changed();
+        }
+    }
+
     pub(super) fn rename_artist_tag(&mut self, from: &str, to: &[String]) {
         self.browser.artists().rename(from, to);
         self.browser.artists_changed();
@@ -750,10 +1124,23 @@ impl OnScreenNotesApp {
                 text.push_str(&format!(" — posted by @{}{site}", source.author));
             }
             self.toast = Some((text, Instant::now()));
-            self.browser.sources.get_or_insert_with(Sources::load).put(key, source);
+            // A file from the clipboard came from nowhere the app knows.
+            if source != Source::default() {
+                if !source.media.is_empty() {
+                    let recent = &mut self.browser.recent_sent;
+                    if recent.len() >= 64 {
+                        recent.remove(0);
+                    }
+                    recent.push((slide, key.clone(), source.media.clone()));
+                }
+                self.browser.sources.get_or_insert_with(Sources::load).put(key, source);
+            }
         }
         // Its folder goes once empty: a download can bring several files.
-        if let Some(dir) = path.parent().filter(|d| d.parent().is_some_and(|p| p.ends_with("incoming"))) {
+        // Only the app's own `incoming` folder: files copied in Explorer
+        // are imported from where they are, and stay.
+        let incoming = crate::persistence::paths::data_dir().ok().map(|d| d.join("incoming"));
+        if let Some(dir) = path.parent().filter(|d| d.parent().is_some_and(|p| Some(p) == incoming.as_deref())) {
             if let Err(e) = std::fs::remove_file(path) {
                 log::warn!("could not remove {}: {e}", path.display());
             }
@@ -772,11 +1159,12 @@ impl OnScreenNotesApp {
         if sel.shapes.is_empty() {
             return Vec::new();
         }
-        let BrowserState { sources, keys, offer, .. } = &mut self.browser;
+        let BrowserState { sources, keys, offer, artist_tags, .. } = &mut self.browser;
         let sources = sources.get_or_insert_with(Sources::load);
         if sources.is_empty() {
             return Vec::new();
         }
+        let artists = artist_tags.get_or_insert_with(ArtistTags::load);
         let c = self.canvases.active();
         let Some(layer) = c.layers.get(c.active_layer) else { return Vec::new() };
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -795,7 +1183,7 @@ impl OnScreenNotesApp {
             let Some(s) = layer.shapes.get(i) else { continue };
             let Some(e) = key_of(s, keys).and_then(|k| sources.get(&k)) else { continue };
             let author = &e.source.author;
-            if e.not_artist || author.is_empty() || s.tags().iter().any(|t| same_tag(t, author)) {
+            if e.not_artist || author.is_empty() || artists.is_never(author) || s.tags().iter().any(|t| same_tag(t, author)) {
                 continue;
             }
             match out.iter_mut().find(|f| same_tag(&f.tag, author)) {
@@ -836,6 +1224,39 @@ impl OnScreenNotesApp {
         out
     }
 
+    /// The web page the one selected object came from: a label's (sent
+    /// from the browser), or a picture's post (else its page) as the
+    /// sources keep it. `None` for none, or for more than one object.
+    pub(super) fn selection_page(&mut self) -> Option<String> {
+        let sel = &self.ws.tool.select.sel;
+        if sel.shapes.len() != 1 || !sel.strokes.is_empty() {
+            return None;
+        }
+        let c = self.canvases.active();
+        let shape = c.layers.get(c.active_layer)?.shapes.get(sel.shapes[0])?;
+        let page = match shape {
+            Shape::Text { page, .. } => page.clone(),
+            Shape::Raster { .. } => {
+                let BrowserState { sources, keys, .. } = &mut self.browser;
+                let sources = sources.get_or_insert_with(Sources::load);
+                let e = key_of(shape, keys).and_then(|k| sources.get(&k))?;
+                if e.source.post.is_empty() { e.source.page.clone() } else { e.source.post.clone() }
+            }
+            _ => return None,
+        };
+        web_address(&page).then_some(page)
+    }
+
+    /// Open `page` (a web address) in the default browser.
+    pub(super) fn open_page(&mut self, page: &str) {
+        if !web_address(page) {
+            return;
+        }
+        if let Err(e) = std::process::Command::new("explorer").arg(page).spawn() {
+            self.toast = Some((format!("Couldn't open the page: {e}"), Instant::now()));
+        }
+    }
+
     /// Whether the selection holds a picture, GIF or video.
     pub(super) fn selection_has_pictures(&self) -> bool {
         let c = self.canvases.active();
@@ -865,7 +1286,16 @@ impl OnScreenNotesApp {
             self.browser.artists().set(tag, true);
             self.browser.artists_changed();
             let what = if n == 1 { "1 picture".to_string() } else { format!("{n} pictures") };
-            self.toast = Some((format!("Tagged {what} #{tag}"), Instant::now()));
+            let mut said = format!("Tagged {what} #{tag}");
+            // Another site's spelling of a tag the app has: the same artist.
+            let (index, _) = self.canvases.tag_index();
+            if let Some(other) = spelled_alike(&index, tag) {
+                if self.browser.artists().link(tag, &other) {
+                    self.browser.artists_changed();
+                    said.push_str(&format!(" (#{tag} and #{other}: the same artist now)"));
+                }
+            }
+            self.toast = Some((said, Instant::now()));
         }
     }
 
@@ -881,5 +1311,30 @@ impl OnScreenNotesApp {
         }
         let what = if keys.len() == 1 { "this picture" } else { "these pictures" };
         self.toast = Some((format!("#{tag} won't be offered for {what} again"), Instant::now()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::known_tag;
+    use crate::canvas::TagCount;
+
+    fn index(tags: &[&str]) -> Vec<TagCount> {
+        tags.iter().map(|t| TagCount { tag: t.to_string(), slides: 1, objects: 1 }).collect()
+    }
+
+    #[test]
+    fn handles_find_the_tag_the_app_has() {
+        let i = index(&["Antin_Illust", "kaizin_art", "anatomy", "a.b", "ab"]);
+        // The same but for case.
+        assert_eq!(known_tag(&i, "antin_illust").unwrap().tag, "Antin_Illust");
+        // Another site's spelling of the same handle.
+        assert_eq!(known_tag(&i, "Kaizin.Art").unwrap().tag, "kaizin_art");
+        // Two tags spelled like it: neither is picked.
+        assert!(known_tag(&i, "a-b").is_none());
+        // Exact wins over spelled-alike.
+        assert_eq!(known_tag(&i, "AB").unwrap().tag, "ab");
+        assert!(known_tag(&i, "nobody").is_none());
+        assert!(known_tag(&i, "...").is_none());
     }
 }

@@ -841,6 +841,7 @@ mod tests {
             turn: 0.0,
             background: None,
             link,
+            page: String::new(),
         };
         let mut c = Canvas::default();
         c.layers[0].shapes = vec![text(1), text(2), text(0)];

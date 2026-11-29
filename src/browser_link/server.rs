@@ -52,6 +52,48 @@ pub enum Event {
     /// The user picked who made the picture known by `key` on `slide`
     /// ("Find artist"): tag it so.
     Artist { slide: usize, key: String, source: Source },
+    /// Text highlighted on a page, or on the clipboard: a new label, with
+    /// what the user asked for with it, and the page it came from (empty
+    /// for the clipboard's).
+    Text { text: String, extra: Extra, page: String },
+    /// What the app knows of these handles (`ArtistInfo`, in the same
+    /// order), for the browser to show; `open`: "Is this artist on my
+    /// slides?" — find opens on the first one's tag, if there is one.
+    Artists { names: Vec<String>, open: bool, reply: Sender<Directory> },
+    /// The account `author` posts other people's art (`never`), or not
+    /// after all. `undo`: take its handle off the pictures it was put on
+    /// while sending this run. How many lost it goes back on `reply`.
+    Never { author: String, never: bool, undo: bool, reply: Sender<usize> },
+    /// Who made a picture sent earlier this run (known by its file's
+    /// address, `source.media`), picked on Lens after it was sent untagged:
+    /// tag it so. Whether it was found goes back on `reply`.
+    TagSent { source: Source, reply: Sender<bool> },
+}
+
+/// What the app knows of one handle.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ArtistInfo {
+    /// The handle asked about.
+    pub name: String,
+    /// Its tag as the app spells it; empty when it has none.
+    pub tag: String,
+    /// The other tags that name the same artist (as spelled on the slides).
+    pub aliases: Vec<String>,
+    /// Objects carrying the tag or an alias, and the slides they are on.
+    pub objects: usize,
+    pub slides: usize,
+    /// The account posts other people's art: never the artist.
+    pub never: bool,
+}
+
+/// `Event::Artists`' answer.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Directory {
+    pub artists: Vec<ArtistInfo>,
+    /// Every account that is never the artist.
+    pub never: Vec<String>,
+    /// Slides not read yet: the counts may grow.
+    pub unread: usize,
 }
 
 /// "Find artist" under way: how many pictures are answered of how many,
@@ -293,6 +335,12 @@ fn answer(req: &Request, stream: &mut impl Read, shared: &Arc<Shared>, taken: &m
         ("GET", "/v1/slides") => (200, shared.slides.lock().unwrap_or_else(|e| e.into_inner()).clone()).into(),
         ("POST", "/v1/check") => check(req, stream, shared, taken).into(),
         ("POST", "/v1/find") => find(req, stream, shared, taken).into(),
+        ("POST", "/v1/paste") => paste(req, shared).into(),
+        ("POST", "/v1/text") => text(req, stream, shared, taken).into(),
+        ("POST", "/v1/artist") => check_artist(req, shared).into(),
+        ("POST", "/v1/artists") => artists(req, shared).into(),
+        ("POST", "/v1/never") => never(req, shared).into(),
+        ("POST", "/v1/tag-sent") => tag_sent(req, shared).into(),
         (method, path) if path.starts_with("/v1/queue/") => finding(method, &path["/v1/queue/".len()..], req, shared),
         _ => (404, http::error_json("not found")).into(),
     }
@@ -510,6 +558,190 @@ fn find(req: &Request, stream: &mut impl Read, shared: &Shared, taken: &mut bool
         return (503, http::error_json("app closing"));
     }
     (200, "{\"ok\":true}".to_string())
+}
+
+/// Text past this is cut (a label caps it lower still).
+const MAX_TEXT: usize = 100_000;
+
+/// What the clipboard held, for `/v1/paste`.
+#[derive(Debug, PartialEq)]
+enum Clip {
+    /// A picture (a screenshot, a picture copied in the browser), as
+    /// RGBA rows.
+    Picture { width: usize, height: usize, rgba: Vec<u8> },
+    Text(String),
+    Nothing,
+}
+
+/// The OS clipboard now: a picture first, else text.
+fn read_clipboard() -> Clip {
+    let Ok(mut cb) = arboard::Clipboard::new() else { return Clip::Nothing };
+    if let Ok(img) = cb.get_image() {
+        if img.width > 0 && img.height > 0 {
+            return Clip::Picture { width: img.width, height: img.height, rgba: img.bytes.into_owned() };
+        }
+    }
+    match cb.get_text() {
+        Ok(t) if !t.trim().is_empty() => Clip::Text(t),
+        _ => Clip::Nothing,
+    }
+}
+
+/// "Send what's on the clipboard": the app reads it (the extension would
+/// need a permission to), and it lands as a sent file does — on the
+/// slide asked for, with the tags asked for. Answers what it was:
+/// `{"what":"picture"}`, `"text"`, `"objects"` (a copy made in the app:
+/// pasted there, not here) or `"none"`.
+fn paste(req: &Request, shared: &Shared) -> (u16, String) {
+    deliver(read_clipboard(), extra_of(req), shared)
+}
+
+fn deliver(clip: Clip, extra: Extra, shared: &Shared) -> (u16, String) {
+    let what = |w: &str| (200, format!("{{\"what\":\"{w}\"}}"));
+    match clip {
+        Clip::Picture { width, height, rgba } => {
+            let Some(img) = image::RgbaImage::from_raw(width as u32, height as u32, rgba) else { return what("none") };
+            let n = shared.count.fetch_add(1, Ordering::Relaxed);
+            let dir = shared.incoming.join(n.to_string());
+            let path = dir.join("clipboard.png");
+            let saved = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|_| img.save_with_format(&path, image::ImageFormat::Png).map_err(|e| e.to_string()));
+            if let Err(e) = saved {
+                let _ = std::fs::remove_dir_all(&dir);
+                return (500, http::error_json(&e));
+            }
+            if !tell(shared, Event::Media { path, source: Source::default(), extra }) {
+                let _ = std::fs::remove_dir_all(&dir);
+                return (503, http::error_json("app closing"));
+            }
+            what("picture")
+        }
+        Clip::Text(t) if t == crate::app::CLIP_MARKER => what("objects"),
+        Clip::Text(t) => {
+            let text = t.chars().take(MAX_TEXT).collect();
+            if !tell(shared, Event::Text { text, extra, page: String::new() }) {
+                return (503, http::error_json("app closing"));
+            }
+            what("text")
+        }
+        Clip::Nothing => what("none"),
+    }
+}
+
+/// Text highlighted on a page (the body, UTF-8): a new label, with what
+/// the user asked for with it.
+fn text(req: &Request, stream: &mut impl Read, shared: &Shared, taken: &mut bool) -> (u16, String) {
+    let Some(len) = req.content_length() else { return (411, http::error_json("length")) };
+    // UTF-8 takes up to four bytes a character.
+    if len > (MAX_TEXT * 4) as u64 {
+        return (413, http::error_json("too big"));
+    }
+    *taken = true;
+    let mut body = req.body_start[..req.body_start.len().min(len as usize)].to_vec();
+    let rest = len - body.len() as u64;
+    if stream.take(rest).read_to_end(&mut body).map_or(true, |n| n as u64 != rest) {
+        return (400, http::error_json("cut short"));
+    }
+    let text: String = String::from_utf8_lossy(&body).chars().take(MAX_TEXT).collect();
+    if text.trim().is_empty() {
+        return (400, http::error_json("no text"));
+    }
+    // Only a web page's address: it is opened in the browser later.
+    let page = req.text("x-osn-page");
+    let page = if (page.starts_with("https://") || page.starts_with("http://")) && page.len() <= 4000 && !page.chars().any(char::is_control) { page } else { String::new() };
+    if !tell(shared, Event::Text { text, extra: extra_of(req), page }) {
+        return (503, http::error_json("app closing"));
+    }
+    (200, "{\"ok\":true}".to_string())
+}
+
+/// Ask the UI about `names`; `None` when it is closing or does not answer.
+fn directory(shared: &Shared, names: Vec<String>, open: bool) -> Option<Directory> {
+    let (tx, rx) = mpsc::channel();
+    if !tell(shared, Event::Artists { names, open, reply: tx }) {
+        return None;
+    }
+    rx.recv_timeout(CHECK_WAIT).ok()
+}
+
+/// "Is this artist on my slides?" (`X-OSN-Author`): find opens on their
+/// tag when the app has one. `{"found":true,"name":"…","tag":"…",
+/// "aliases":[…],"objects":12,"slides":3,"never":false,"unread":0}`;
+/// `found` false when no tag of theirs is on a slide.
+fn check_artist(req: &Request, shared: &Shared) -> (u16, String) {
+    let author = super::clean_handle(&req.text("x-osn-author"));
+    if author.is_empty() {
+        return (400, http::error_json("no name"));
+    }
+    match directory(shared, vec![author], true) {
+        Some(d) => (200, info_json(d.artists.first().unwrap_or(&ArtistInfo::default()), Some(d.unread))),
+        None => (503, http::error_json("no answer")),
+    }
+}
+
+/// What the app knows of the handles in `X-OSN-Names` (comma
+/// separated, at most 64), each as `/v1/artist` answers, and every
+/// account that is never the artist:
+/// `{"artists":[…],"never":[…],"unread":0}`.
+fn artists(req: &Request, shared: &Shared) -> (u16, String) {
+    let names: Vec<String> = req.text("x-osn-names").split(',').map(super::clean_handle).filter(|n| !n.is_empty()).take(64).collect();
+    let Some(d) = directory(shared, names, false) else { return (503, http::error_json("no answer")) };
+    let list: Vec<String> = d.artists.iter().map(|a| info_json(a, None)).collect();
+    let never: Vec<String> = d.never.iter().map(|n| http::json_str(n)).collect();
+    (200, format!("{{\"artists\":[{}],\"never\":[{}],\"unread\":{}}}", list.join(","), never.join(","), d.unread))
+}
+
+/// The account `X-OSN-Author` posts other people's art (`X-OSN-Never: 0`
+/// takes it back); `X-OSN-Undo: 1` takes its handle off what was tagged
+/// with it while sending this run. `{"ok":true,"untagged":1}`.
+fn never(req: &Request, shared: &Shared) -> (u16, String) {
+    let author = super::clean_handle(&req.text("x-osn-author"));
+    if author.is_empty() {
+        return (400, http::error_json("no name"));
+    }
+    let never = !req.header("x-osn-never").is_some_and(|v| v.trim() == "0");
+    let undo = req.header("x-osn-undo").is_some_and(|v| v.trim() == "1");
+    let (tx, rx) = mpsc::channel();
+    if !tell(shared, Event::Never { author, never, undo, reply: tx }) {
+        return (503, http::error_json("app closing"));
+    }
+    match rx.recv_timeout(CHECK_WAIT) {
+        Ok(n) => (200, format!("{{\"ok\":true,\"untagged\":{n}}}")),
+        Err(_) => (503, http::error_json("no answer")),
+    }
+}
+
+/// Who made a picture sent earlier (`X-OSN-Media`, its file's address as
+/// it was sent): `X-OSN-Author` (and `-Site`, `-Post`). `{"ok":true}`, or
+/// 404 when no picture sent this run had that address.
+fn tag_sent(req: &Request, shared: &Shared) -> (u16, String) {
+    let source = source_of(req);
+    if source.author.is_empty() || source.media.is_empty() {
+        return (400, http::error_json("no name or picture"));
+    }
+    let (tx, rx) = mpsc::channel();
+    if !tell(shared, Event::TagSent { source, reply: tx }) {
+        return (503, http::error_json("app closing"));
+    }
+    match rx.recv_timeout(CHECK_WAIT) {
+        Ok(true) => (200, "{\"ok\":true}".to_string()),
+        Ok(false) => (404, http::error_json("not sent this run")),
+        Err(_) => (503, http::error_json("no answer")),
+    }
+}
+
+fn info_json(a: &ArtistInfo, unread: Option<usize>) -> String {
+    let aliases: Vec<String> = a.aliases.iter().map(|t| http::json_str(t)).collect();
+    let unread = unread.map(|u| format!(",\"unread\":{u}")).unwrap_or_default();
+    format!(
+        "{{\"found\":{},\"name\":{},\"tag\":{},\"aliases\":[{}],\"objects\":{},\"slides\":{},\"never\":{}{unread}}}",
+        a.objects > 0,
+        http::json_str(&a.name),
+        http::json_str(&a.tag),
+        aliases.join(","),
+        a.objects,
+        a.slides,
+        a.never
+    )
 }
 
 fn tell(shared: &Shared, event: Event) -> bool {
@@ -839,6 +1071,138 @@ mod tests {
             _ => panic!("no media"),
         }
         assert!(link.status().contains("connected: Firefox"), "{}", link.status());
+        drop(link);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn next_event(link: &Link) -> Option<Event> {
+        (0..300).find_map(|_| link.try_event().or_else(|| { std::thread::sleep(Duration::from_millis(10)); None }))
+    }
+
+    /// Highlighted text and "is this artist on my slides?" through a real
+    /// socket; the clipboard's picture, text and nothing as the app reads
+    /// them (the real clipboard is the user's: not touched by tests).
+    #[test]
+    fn text_artists_and_the_clipboard_reach_the_app() {
+        let dir = std::env::temp_dir().join(format!("osn-text-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut tokens = Tokens::load_from(dir.join("browser-link.ron"));
+        let token = tokens.add("Test", "");
+        let port = {
+            let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let link = Link::start(port, egui::Context::default(), dir.join("incoming"), tokens);
+        let post = move |path: &str, extra: &str, body: &[u8]| -> String {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let head = format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-OSN: 1\r\nX-OSN-Token: {token}\r\n{extra}Content-Length: {}\r\n\r\n", body.len());
+            s.write_all(head.as_bytes()).unwrap();
+            s.write_all(body).unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        };
+
+        let ok = post("/v1/text", "X-OSN-Tags: quote%20anatomy\r\nX-OSN-Slide: 3\r\nX-OSN-Slide-Name: refs\r\nX-OSN-Page: https%3A%2F%2Fx.com%2Fa%2Fstatus%2F1\r\n", "Hands — ½ the work\nline two".as_bytes());
+        assert!(ok.contains("{\"ok\":true}"), "{ok}");
+        match next_event(&link) {
+            Some(Event::Text { text, extra, page }) => {
+                assert_eq!(page, "https://x.com/a/status/1");
+                assert_eq!(text, "Hands — ½ the work\nline two");
+                assert_eq!(extra.tags, vec!["quote".to_string(), "anatomy".to_string()]);
+                assert_eq!(extra.slide, Some((3, "refs".to_string())));
+            }
+            _ => panic!("no text"),
+        }
+        assert!(post("/v1/text", "", b"  \n ").contains("400"), "nothing to put on");
+        assert!(post("/v1/text", "X-OSN-Page: javascript%3Aalert(1)\r\n", b"x").contains("{\"ok\":true}"));
+        assert!(matches!(next_event(&link), Some(Event::Text { page, .. }) if page.is_empty()), "only web pages are kept");
+
+        // The UI answers from its own thread: here, a stand-in.
+        let ask = post.clone();
+        let asker = std::thread::spawn(move || ask("/v1/artist", "X-OSN-Author: %40Kaizin.Art\r\n", b""));
+        let kaizin = ArtistInfo { name: "Kaizin.Art".into(), tag: "kaizin_art".into(), aliases: vec!["kzn".into()], objects: 12, slides: 3, never: false };
+        match next_event(&link) {
+            Some(Event::Artists { names, open, reply }) => {
+                assert_eq!((names, open), (vec!["Kaizin.Art".to_string()], true));
+                reply.send(Directory { artists: vec![kaizin.clone()], never: vec![], unread: 0 }).unwrap();
+            }
+            _ => panic!("no artist check"),
+        }
+        let answer = asker.join().unwrap();
+        assert!(
+            answer.ends_with("{\"found\":true,\"name\":\"Kaizin.Art\",\"tag\":\"kaizin_art\",\"aliases\":[\"kzn\"],\"objects\":12,\"slides\":3,\"never\":false,\"unread\":0}"),
+            "{answer}"
+        );
+        assert!(post("/v1/artist", "", b"").contains("400"), "no name");
+        // Many at once, for the browser to show; nothing opens.
+        let ask = post.clone();
+        let asker = std::thread::spawn(move || ask("/v1/artists", "X-OSN-Names: Kaizin.Art,%40artdaily,%20,bad%2Fname\r\n", b""));
+        match next_event(&link) {
+            Some(Event::Artists { names, open, reply }) => {
+                assert_eq!(names, ["Kaizin.Art", "artdaily", "badname"]);
+                assert!(!open);
+                let daily = ArtistInfo { name: "artdaily".into(), never: true, ..Default::default() };
+                reply.send(Directory { artists: vec![kaizin, daily], never: vec!["artdaily".into()], unread: 2 }).unwrap();
+            }
+            _ => panic!("no artists question"),
+        }
+        let answer = asker.join().unwrap();
+        assert!(answer.contains("{\"found\":false,\"name\":\"artdaily\",\"tag\":\"\",\"aliases\":[],\"objects\":0,\"slides\":0,\"never\":true}],\"never\":[\"artdaily\"],\"unread\":2}"), "{answer}");
+        // A reposter, and taking it back.
+        let ask = post.clone();
+        let asker = std::thread::spawn(move || ask("/v1/never", "X-OSN-Author: artdaily\r\nX-OSN-Undo: 1\r\n", b""));
+        match next_event(&link) {
+            Some(Event::Never { author, never, undo, reply }) => {
+                assert_eq!((author.as_str(), never, undo), ("artdaily", true, true));
+                reply.send(1).unwrap();
+            }
+            _ => panic!("no never"),
+        }
+        assert!(asker.join().unwrap().ends_with("{\"ok\":true,\"untagged\":1}"));
+        let ask = post.clone();
+        let asker = std::thread::spawn(move || ask("/v1/never", "X-OSN-Author: artdaily\r\nX-OSN-Never: 0\r\n", b""));
+        match next_event(&link) {
+            Some(Event::Never { never, undo, reply, .. }) => {
+                assert!(!never && !undo);
+                reply.send(0).unwrap();
+            }
+            _ => panic!("no never"),
+        }
+        asker.join().unwrap();
+        // Who made a picture sent untagged, picked on Lens afterwards.
+        let ask = post.clone();
+        let asker = std::thread::spawn(move || ask("/v1/tag-sent", "X-OSN-Author: kaizin.art\r\nX-OSN-Site: Instagram\r\nX-OSN-Media: https%3A%2F%2Fcdn.example%2Fa.jpg\r\n", b""));
+        match next_event(&link) {
+            Some(Event::TagSent { source, reply }) => {
+                assert_eq!((source.author.as_str(), source.media.as_str()), ("kaizin.art", "https://cdn.example/a.jpg"));
+                reply.send(false).unwrap();
+            }
+            _ => panic!("no tag-sent"),
+        }
+        assert!(asker.join().unwrap().contains("404"));
+        assert!(post("/v1/tag-sent", "X-OSN-Author: x\r\n", b"").contains("400"), "which picture?");
+
+        let extra = Extra { tags: vec!["shot".into()], slide: None };
+        let rgba = [255u8, 0, 0, 255].repeat(6);
+        assert_eq!(deliver(Clip::Picture { width: 3, height: 2, rgba }, extra.clone(), &link.shared), (200, "{\"what\":\"picture\"}".to_string()));
+        match next_event(&link) {
+            Some(Event::Media { path, source, extra: got }) => {
+                assert_eq!(path.file_name().unwrap(), "clipboard.png");
+                assert!(path.starts_with(dir.join("incoming")));
+                let img = image::open(&path).unwrap().to_rgba8();
+                assert_eq!((img.width(), img.height(), img.get_pixel(2, 1).0), (3, 2, [255, 0, 0, 255]));
+                assert_eq!(source, Source::default(), "from nowhere the app knows");
+                assert_eq!(got, extra);
+            }
+            _ => panic!("no clipboard picture"),
+        }
+        assert_eq!(deliver(Clip::Text("note".into()), extra.clone(), &link.shared).1, "{\"what\":\"text\"}");
+        assert!(matches!(next_event(&link), Some(Event::Text { text, page, .. }) if text == "note" && page.is_empty()));
+        assert_eq!(deliver(Clip::Text(crate::app::CLIP_MARKER.into()), extra.clone(), &link.shared).1, "{\"what\":\"objects\"}");
+        assert_eq!(deliver(Clip::Nothing, extra, &link.shared).1, "{\"what\":\"none\"}");
+        assert!(link.try_event().is_none(), "nothing more for the app");
         drop(link);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -183,6 +183,7 @@ impl TextEdit {
             tags: Vec::new(),
             turn: 0.0,
             link: 0,
+            page: String::new(),
         };
         Some((e.layer, e.index, label))
     }
@@ -419,6 +420,7 @@ impl ActiveTool {
                     tags: Vec::new(),
                     turn: 0.0,
                     link: 0,
+                    page: String::new(),
                 });
             }
             return;
@@ -1034,6 +1036,7 @@ mod tests {
             tags: Vec::new(),
             turn: 0.0,
             link: 0,
+            page: String::new(),
         });
         (tool, canvas)
     }
@@ -1166,6 +1169,7 @@ mod tests {
         canvas.layers[0].shapes[0] = Shape::Text {
             pos: [100.0, 100.0], content: "hello world".into(), font_size: 20.0, color: [255; 4], rotation: 0.0, pin: 0,
             background: None, group: 0, tags: Vec::new(), turn: 0.0, link: 0,
+            page: String::new(),
         };
         tool.edit_label(&canvas, 0, 0, None);
         // A point in the text just after "hel", on the first line.

@@ -68,10 +68,15 @@ pub enum BarAction {
     /// on a `FromPost` chip).
     TagFromPost(String),
     /// Whoever posted the selected pictures under this handle is not who
-    /// made them: stop offering it (a right-click on the chip).
+    /// made them: stop offering it (the chip's right-click menu).
     NotFromPost(String),
+    /// This account posts other people's art: never take its handle as
+    /// the artist, for any picture (the chip's right-click menu).
+    NeverFromPost(String),
     /// Find who made the selected pictures, in the browser.
     FindArtist,
+    /// Open the page the selected label or picture came from.
+    OpenPage(String),
 }
 
 /// A tag offered for the selection because the pictures were sent from
@@ -95,6 +100,7 @@ impl FromPost {
         let site = if self.site.is_empty() { String::new() } else { format!(" on {}", self.site) };
         let what = if self.count == 1 { "it".to_string() } else { format!("these {}", self.count) };
         let mut tip = format!("Posted by @{}{site} — click to tag {what} #{}. Right-click if the poster is not the artist", self.tag, self.tag);
+        tip.push_str(" (of these, or of anything: an account that reposts others' art)");
         if self.new {
             tip.push_str("
 A new tag: nothing has it yet");
@@ -242,6 +248,8 @@ pub fn show(
     from_post: &[FromPost],
     // Some of the selection is a picture, GIF or video: "Find artist" shows.
     pictures: bool,
+    // The web page the one selected label or picture came from.
+    page: Option<&str>,
     tag_edit: &mut Option<TagEdit>,
 ) -> Option<BarAction> {
     let pos = bar_pos(ctx);
@@ -323,6 +331,13 @@ pub fn show(
                         let tip = "Find the artist — the browser extension looks the picture up with Google Lens, and you pick who made it there";
                         if icon_btn(ui, egui::include_image!("../../assets/icons/find-artist.svg"), true, tip) {
                             picked = Some(BarAction::FindArtist);
+                        }
+                    }
+                    if let Some(page) = page {
+                        let shown: String = page.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.").chars().take(60).collect();
+                        let tip = format!("Open the page it came from, in the browser — {shown}");
+                        if icon_btn(ui, egui::include_image!("../../assets/icons/open-page.svg"), true, &tip) {
+                            picked = Some(BarAction::OpenPage(page.to_string()));
                         }
                     }
                     divider(ui);
@@ -483,9 +498,19 @@ fn from_post_chips(ui: &mut egui::Ui, from_post: &[FromPost]) -> Option<BarActio
                 .on_hover_text(fp.tip());
             if r.clicked() {
                 out = Some(BarAction::TagFromPost(fp.tag.clone()));
-            } else if r.secondary_clicked() {
-                out = Some(BarAction::NotFromPost(fp.tag.clone()));
             }
+            r.context_menu(|ui| {
+                let these = if fp.count == 1 { "this picture" } else { "these pictures" };
+                if ui.button(format!("@{} didn't make {these}", fp.tag)).clicked() {
+                    out = Some(BarAction::NotFromPost(fp.tag.clone()));
+                    ui.close_menu();
+                }
+                let never = ui.button(format!("@{} is never the artist", fp.tag)).on_hover_text("An account that posts other people's art: its handle is never offered, nor put on by \"Send, tagged\"");
+                if never.clicked() {
+                    out = Some(BarAction::NeverFromPost(fp.tag.clone()));
+                    ui.close_menu();
+                }
+            });
         }
     });
     out

@@ -290,6 +290,7 @@ impl BoardItem {
                 tags: tags.clone(),
                 turn: 0.0,
                 link: link_id,
+                page: String::new(),
             },
         })
     }

@@ -46,7 +46,7 @@ let recording = null; // the action id whose key is being pressed
 
 async function loadKeys() {
   const s = await api.storage.local.get({ keys: null });
-  keys = Object.assign(S.defaultKeys(), s.keys || {});
+  keys = S.mergeKeys(s.keys);
 }
 
 async function saveKeys() {
@@ -141,10 +141,53 @@ $("shortcuts").addEventListener("click", async () => {
   if (!r || !r.ok) $("keys-note").textContent = `Open ${r && r.where ? r.where : "the browser's extension shortcuts"}.`;
 });
 
+// ---- While sending ------------------------------------------------------
+
+$("dup").addEventListener("change", () => api.storage.local.set({ dupMode: $("dup").value }));
+$("post-chip").addEventListener("change", () => api.storage.local.set({ postChip: $("post-chip").checked }));
+
+// ---- Never the artist (kept by the app) ----------------------------------
+
+async function drawNever() {
+  const list = $("never");
+  const r = await api.runtime.sendMessage({ type: "osn-never-list" }).catch(() => null);
+  list.textContent = "";
+  if (!r || !r.ok) {
+    $("never-note").textContent = "The list lives in On-Screen Notes: start it (and connect) to see it.";
+    return;
+  }
+  $("never-note").textContent = r.never.length ? "" : "None yet.";
+  for (const handle of r.never) {
+    const li = document.createElement("li");
+    const name = document.createElement("span");
+    name.textContent = `@${handle}`;
+    const b = document.createElement("button");
+    b.textContent = "Can be the artist";
+    b.addEventListener("click", async () => {
+      await api.runtime.sendMessage({ type: "osn-never", author: handle, never: false, quiet: true }).catch(() => null);
+      drawNever();
+    });
+    li.append(name, b);
+    list.appendChild(li);
+  }
+}
+
+$("never-add-btn").addEventListener("click", async () => {
+  const handle = $("never-add").value.trim().replace(/^@/, "");
+  if (!handle) return;
+  const r = await api.runtime.sendMessage({ type: "osn-never", author: handle, never: true, quiet: true }).catch(() => null);
+  if (r && r.ok) $("never-add").value = "";
+  else $("never-note").textContent = (r && r.error) || "Couldn't reach On-Screen Notes";
+  drawNever();
+});
+
 (async () => {
-  const s = await api.storage.local.get({ port: DEFAULT_PORT });
+  const s = await api.storage.local.get({ port: DEFAULT_PORT, dupMode: "ask", postChip: false });
   $("port").value = s.port;
+  $("dup").value = s.dupMode;
+  $("post-chip").checked = !!s.postChip;
   await loadKeys();
   drawKeys();
   refresh();
+  drawNever();
 })();

@@ -302,8 +302,17 @@ impl OnScreenNotesApp {
                 self.mark_artist_tag(tag, *on);
                 return;
             }
+            ui::find_bar::TagAction::Link(a, b) => {
+                self.link_artist_tags(a, Some(b));
+                return;
+            }
+            ui::find_bar::TagAction::Unlink(a) => {
+                self.link_artist_tags(a, None);
+                return;
+            }
             ui::find_bar::TagAction::Rename(from, to) => self.rename_artist_tag(from, to),
-            ui::find_bar::TagAction::Remove(_) => {}
+            // Gone everywhere: no longer the same artist as anything.
+            ui::find_bar::TagAction::Remove(tag) => self.unlink_artist_tag(tag),
         }
         let tags_text = |tags: &[String]| tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" ");
         let (what, (n, locked)) = match &a {
@@ -311,7 +320,7 @@ impl OnScreenNotesApp {
                 (format!("#{from} is now {}", tags_text(to)), self.canvases.rename_tag(from, to))
             }
             ui::find_bar::TagAction::Remove(tag) => (format!("#{tag} removed"), self.canvases.remove_tag(tag)),
-            ui::find_bar::TagAction::Artist(..) => return,
+            ui::find_bar::TagAction::Artist(..) | ui::find_bar::TagAction::Link(..) | ui::find_bar::TagAction::Unlink(_) => return,
         };
         let picked = &mut self.media_filter.tags;
         match a {

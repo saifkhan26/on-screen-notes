@@ -177,6 +177,7 @@ impl OnScreenNotesApp {
                 self.fill_likely_tags(ctx);
                 let from_post = self.post_tag_offers();
                 let pictures = self.selection_has_pictures();
+                let page = self.selection_page();
                 let keys = &self.hotkeys_cfg;
                 let row = picture.map(|_| ui::arrange_bar::ColourRow {
                     shown: self.ws.picture_colours.as_ref().map(|p| p.colours.as_slice()),
@@ -204,8 +205,10 @@ impl OnScreenNotesApp {
                     &tags,
                     &from_post,
                     pictures,
+                    page.as_deref(),
                     &mut self.ws.tag_edit,
                 ) {
+                    Some(BarAction::OpenPage(page)) => self.open_page(&page),
                     Some(BarAction::Group(on)) => self.group_selection(on),
                     Some(BarAction::Arrange(op)) => self.arrange_selection(op, ctx),
                     Some(BarAction::Match(m)) => self.match_selection_size(m),
@@ -232,6 +235,9 @@ impl OnScreenNotesApp {
                     }
                     Some(BarAction::TagFromPost(tag)) => self.tag_from_post(&tag),
                     Some(BarAction::NotFromPost(tag)) => self.not_from_post(&tag),
+                    Some(BarAction::NeverFromPost(tag)) => {
+                        self.set_never_artist(&tag, true, false);
+                    }
                     Some(BarAction::FindArtist) => self.find_artists(),
                     None => {}
                 }

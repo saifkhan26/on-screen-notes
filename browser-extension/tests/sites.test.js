@@ -162,6 +162,44 @@ test("every action has a default (maybe none) and the defaults don't clash", () 
   for (const k of bound) assert.equal(S.keyCheck(k).ok, true, k);
 });
 
+test("saved keys win; a new action's default gives way to a key the user took", () => {
+  assert.deepEqual(S.mergeKeys(null), S.defaultKeys());
+  // Saved before "send-tagged" existed: the user had put Alt+Shift+F on "post".
+  const keys = S.mergeKeys({ send: "Alt+Shift+D", post: "Alt+Shift+F", pick: "" });
+  assert.equal(keys.post, "Alt+Shift+F");
+  assert.equal(keys["send-tagged"], "", "not a second action on the same key");
+  assert.equal(keys.pick, "", "taken off by the user, stays off");
+  assert.equal(keys.who, "Alt+Shift+W", "new and free: its default");
+});
+
+test("every key action is a browser shortcut too, and only those", () => {
+  const manifest = JSON.parse(require("node:fs").readFileSync(require("node:path").join(__dirname, "..", "manifest.json"), "utf8"));
+  assert.deepEqual(Object.keys(manifest.commands).sort(), S.KEY_ACTIONS.map((a) => a.id).sort());
+});
+
+test("highlighted text: a text box's (not a password's), else the page's", () => {
+  const page = (sel, active) => ({ activeElement: active, defaultView: { getSelection: () => sel } });
+  assert.equal(S.selectionText(page("  Some words\nmore  ", null)), "Some words\nmore");
+  const box = { tagName: "TEXTAREA", type: "textarea", value: "hello there world", selectionStart: 6, selectionEnd: 11 };
+  assert.equal(S.selectionText(page("page text", box)), "there");
+  const empty = { ...box, selectionStart: 3, selectionEnd: 3 };
+  assert.equal(S.selectionText(page("page text", empty)), "page text");
+  const secret = { tagName: "INPUT", type: "password", value: "hunter2", selectionStart: 0, selectionEnd: 7 };
+  assert.equal(S.selectionText(page("", secret)), "");
+});
+
+test("a repost's text names who made the art", () => {
+  assert.equal(S.creditIn("Beautiful piece! Art by @kaizin.art", "artdaily"), "kaizin.art");
+  assert.equal(S.creditIn("🎨: @Antin_Illust\n#art #anime", "artdaily"), "Antin_Illust");
+  assert.equal(S.creditIn("🖌️ @inkyfox", "artdaily"), "inkyfox");
+  assert.equal(S.creditIn("Credit — @someone_draws.", "x"), "someone_draws");
+  assert.equal(S.creditIn("wow (by @punipaws)", "x"), "punipaws");
+  assert.equal(S.creditIn("illustration: @a.b.c", "x"), "a.b.c");
+  assert.equal(S.creditIn("Follow @artdaily for more", "artdaily"), "", "no credit words");
+  assert.equal(S.creditIn("art by @artdaily", "ArtDaily"), "", "never the poster");
+  assert.equal(S.creditIn("", "x"), "");
+});
+
 test("file names from addresses", () => {
   assert.equal(S.nameFromUrl("https://pbs.twimg.com/media/GxY12ab.jpg:orig"), "GxY12ab.jpg");
   assert.equal(S.nameFromUrl("https://e.com/a/My%20Pic.png?x=1"), "My Pic.png");
