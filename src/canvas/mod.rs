@@ -1063,23 +1063,24 @@ impl CanvasManager {
     /// `to`, onto its active layer, where they show now: through `to`'s
     /// own pan and zoom they land on the same spot of the screen, at the
     /// same size. One undo step on each slide. Moved objects leave their
-    /// pin, like copies (a pin shows objects of one slide). Returns how
-    /// many moved: none to the slide itself, a slide that does not
-    /// exist, or a locked one, and none from a locked slide.
-    pub fn move_objects_to(&mut self, to: usize, li: usize, strokes: &[usize], shapes: &[usize]) -> usize {
+    /// pin, like copies (a pin shows objects of one slide). Returns where
+    /// they landed on `to`'s active layer, ready to select; `None` (and
+    /// nothing moved) to the slide itself, a slide that does not exist,
+    /// or a locked one, and from a locked slide.
+    pub fn move_objects_to(&mut self, to: usize, li: usize, strokes: &[usize], shapes: &[usize]) -> Option<hit::Selection> {
         let from = self.active;
         if to >= self.canvases.len() {
-            return 0;
+            return None;
         }
         self.ensure_loaded(from);
         self.ensure_loaded(to);
-        let (Some(src), Some(dst)) = (self.canvases[from].as_ref(), self.canvases[to].as_ref()) else { return 0 };
+        let (src, dst) = (self.canvases[from].as_ref()?, self.canvases[to].as_ref()?);
         // Slide `from` point p shows at pan_f + p·zoom_f; slide `to`
         // shows the point (pan_f − pan_t + p·zoom_f) / zoom_t there.
         let k = src.zoom / dst.zoom.max(1e-6);
         let d = [(src.pan[0] - dst.pan[0]) / dst.zoom.max(1e-6), (src.pan[1] - dst.pan[1]) / dst.zoom.max(1e-6)];
         let m = affine::Affine::scale_about([0.0, 0.0], k, k).then(affine::Affine::translate(d));
-        self.transfer_objects(from, to, li, strokes, shapes, &m).map_or(0, |placed| placed.strokes.len() + placed.shapes.len())
+        self.transfer_objects(from, to, li, strokes, shapes, &m)
     }
 
     /// Objects dragged from one window and let go over the other:
@@ -2873,7 +2874,8 @@ mod pin_tests {
         let before = screen(m.active(), start);
         let undo_a = m.active().edit_stamp().0;
 
-        assert_eq!(m.move_objects_to(1, 0, &[0], &[1]), 2);
+        let placed = m.move_objects_to(1, 0, &[0], &[1]).expect("moved");
+        assert_eq!((placed.strokes, placed.shapes), (vec![1], vec![2]), "where they landed, to select");
         let a = m.slide(0).unwrap();
         assert_eq!((a.layers[0].strokes.len(), a.layers[0].shapes.len()), (0, 1), "gone from slide 1");
         assert_eq!(a.edit_stamp().0, undo_a + 1, "one undo step there");
@@ -2887,9 +2889,9 @@ mod pin_tests {
         assert!(b.dirty);
 
         // Not onto itself, nor to or from a locked slide.
-        assert_eq!(m.move_objects_to(0, 0, &[], &[0]), 0);
+        assert!(m.move_objects_to(0, 0, &[], &[0]).is_none());
         m.set_locked(1, true);
-        assert_eq!(m.move_objects_to(1, 0, &[], &[0]), 0);
+        assert!(m.move_objects_to(1, 0, &[], &[0]).is_none());
     }
 
     #[test]

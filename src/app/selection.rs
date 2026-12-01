@@ -289,8 +289,8 @@ impl OnScreenNotesApp {
     }
 
     /// Move the selected objects to slide `to`, where they show now (see
-    /// `CanvasManager::move_objects_to`), and say so. The selection goes
-    /// with them: nothing is left here to select.
+    /// `CanvasManager::move_objects_to`), go there with them selected, so
+    /// they can be placed straight away, and say so.
     pub(super) fn move_selection_to(&mut self, to: usize) {
         if !self.may_edit() {
             return;
@@ -302,10 +302,18 @@ impl OnScreenNotesApp {
         let li = self.canvases.active().active_layer;
         let sel = std::mem::take(&mut self.ws.tool.select.sel);
         self.ws.tool.select.gesture = None;
-        let count = self.canvases.move_objects_to(to, li, &sel.strokes, &sel.shapes);
-        if count == 0 {
+        let Some(placed) = self.canvases.move_objects_to(to, li, &sel.strokes, &sel.shapes) else {
             self.ws.tool.select.sel = sel;
             return;
+        };
+        let count = placed.strokes.len() + placed.shapes.len();
+        // They land on `to`'s view where they showed on this one, so the
+        // switch leaves them under the pointer, still selected.
+        self.canvases.go_to(to);
+        if self.canvases.active_index() == to {
+            self.ws.tool.kind = crate::tools::ToolKind::Select;
+            self.ws.tool.select.sel = placed;
+            self.ws.tool.select.rebind(to, self.canvases.active());
         }
         let what = if count == 1 { "1 object".to_string() } else { format!("{count} objects") };
         self.toast = Some((format!("Moved {what} to slide {}", to + 1), Instant::now()));

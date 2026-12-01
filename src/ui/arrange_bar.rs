@@ -721,7 +721,7 @@ fn move_btn(ui: &mut egui::Ui, slides: &CanvasManager, key: Option<Binding>, ope
         .fit_to_exact_size(icon.size())
         .paint_at(ui, icon);
     let tip = if others {
-        with_key("Move to slide… — the objects leave this slide and land on the one you pick, where they show now", key)
+        with_key("Move to slide… — the objects leave this slide for the one you pick, where they show now; you go there with them selected", key)
     } else {
         "Move to slide… — there is no other slide yet".to_string()
     };
