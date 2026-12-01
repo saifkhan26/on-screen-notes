@@ -212,6 +212,9 @@ pub struct OnScreenNotesApp {
     window_cycle: Option<(Option<WindowKind>, bool)>,
     /// Waiting for a click on the slide window this should show in.
     window_pick: Option<second::OpenTarget>,
+    /// The toolbar filter's counts, and the slide state they were counted
+    /// for (`media_counts`).
+    media_counts: Option<(MediaCountsKey, ui::media_filter::Counts)>,
     /// Where the main window's canvas is, for the slide window's frame:
     /// a selection dragged out of the window lands there.
     main_canvas: Option<MainCanvas>,
@@ -370,6 +373,15 @@ struct RegionSelect {
     ui_visible_before: bool,
     /// What the box is for.
     purpose: BoxFor,
+}
+
+/// The slide state the toolbar filter's counts were made for: the slide,
+/// its edit stamp (`Canvas::edit_stamp`) and which of its layers show.
+#[derive(PartialEq)]
+struct MediaCountsKey {
+    slide: usize,
+    stamp: (usize, usize, usize, Vec<(usize, usize, u64)>),
+    shown: Vec<bool>,
 }
 
 /// The app's second windows.
@@ -620,6 +632,7 @@ impl OnScreenNotesApp {
             window_close: false,
             window_cycle: None,
             window_pick: None,
+            media_counts: None,
             main_canvas: None,
             main_select: None,
             pin_to_open: None,

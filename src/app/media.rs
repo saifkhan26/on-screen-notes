@@ -4,6 +4,26 @@
 use super::*;
 
 impl OnScreenNotesApp {
+    /// What the active slide's shown layers hold, for the toolbar's
+    /// filter: counted again only once the slide, an object on it or a
+    /// layer's showing changed, since counting goes over every object.
+    pub(super) fn media_counts(&mut self) -> ui::media_filter::Counts {
+        let c = self.canvases.active();
+        let key = MediaCountsKey {
+            slide: self.canvases.active_index(),
+            stamp: c.edit_stamp(),
+            shown: c.layers.iter().map(|l| l.visible && l.opacity > 0.0).collect(),
+        };
+        match &self.media_counts {
+            Some((k, counts)) if *k == key => counts.clone(),
+            _ => {
+                let counts = ui::media_filter::counts(c);
+                self.media_counts = Some((key, counts.clone()));
+                counts
+            }
+        }
+    }
+
     /// The Open dialog for pictures, videos, GIFs and PureRef boards,
     /// unless it is open already.
     pub(super) fn open_media_dialog(&mut self) {
