@@ -241,6 +241,11 @@ pub struct AppConfig {
     #[serde(default)]
     pub pad_grain_on: bool,
 
+    /// How much of the paper's grain each pad brush's strokes take
+    /// (`canvas::pad::BrushGrain`); none to start.
+    #[serde(default)]
+    pub pad_brush_grain: crate::canvas::pad::BrushGrain,
+
     /// How big the UI is drawn — toolbar, panels, bars, popups — as a
     /// multiple of the system's own scaling (1.0 = 100 %). The slides
     /// keep their size on screen: the views are rescaled with it. One of
@@ -400,6 +405,7 @@ impl Default for AppConfig {
             pad_paper: default_pad_paper(),
             pad_grain: crate::canvas::grain::Grain::DEFAULT,
             pad_grain_on: false,
+            pad_brush_grain: crate::canvas::pad::BrushGrain::default(),
         }
     }
 }

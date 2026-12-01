@@ -230,6 +230,14 @@ impl Level {
         if self.rgba[i] > 0 { a } else { -a }
     }
 
+    /// Every texel's shade as one byte, row by row: −1..=1 to 0..=255, 0
+    /// at 127.5. How a drawing pad's stroke grain reads the tile
+    /// (`pad_gpu`).
+    pub fn shade_bytes(&self) -> Vec<u8> {
+        let n = self.size as i64;
+        (0..n * n).map(|i| (127.5 + 127.5 * self.shade(i % n, i / n)).round().clamp(0.0, 255.0) as u8).collect()
+    }
+
     /// The shade at `(u, v)` texels (texel centres at +0.5), blended
     /// between the four nearest as a GPU samples it.
     pub fn sample(&self, u: f32, v: f32) -> f32 {

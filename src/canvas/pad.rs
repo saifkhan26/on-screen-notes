@@ -22,13 +22,31 @@
 //! width; the airbrush a very soft spray whose pressure sets how much it
 //! lays, and which keeps spraying while the pen is held still.
 
+use crate::canvas::grain::{self, Grain, Tile};
 use crate::canvas::shape::{Obb, Shape};
+use crate::canvas::stroke::StrokeStyle;
+use serde::{Deserialize, Serialize};
 
 /// Longest side of a picture that can be drawn on, in pixels.
 pub const MAX_SIDE: u32 = 4096;
 
 /// A new pad's size in pixels.
 pub const NEW_SIZE: [u32; 2] = [2048, 1536];
+
+/// Pixels for a new pad `size` slide units big, where a slide unit shows
+/// as `screen_px` pixels now: as many as a new pad has (`NEW_SIZE`), or as
+/// the screen shows it with if that is more, in its shape, never more than
+/// `max_side` a side. `None` for no area.
+pub fn px_for(size: [f32; 2], screen_px: f32, max_side: u32) -> Option<[u32; 2]> {
+    let [w, h] = size;
+    if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) || max_side == 0 {
+        return None;
+    }
+    let area = (NEW_SIZE[0] * NEW_SIZE[1]) as f32;
+    let s = (area / (w * h)).sqrt().max(screen_px).min(max_side as f32 / w.max(h));
+    let side = |v: f32| ((v * s).round() as u32).clamp(1, max_side);
+    Some([side(w), side(h)])
+}
 
 /// Share of its colour one pass of the pencil lays down pressed firmly.
 /// Light enough that passes build up: two give 75 %, three 88 %.
@@ -90,6 +108,16 @@ pub struct Look {
 }
 
 impl Brush {
+    /// The brush the pen draws with in `style` on a pad.
+    pub fn of_style(style: StrokeStyle) -> Self {
+        match style {
+            StrokeStyle::Pencil => Brush::Pencil,
+            StrokeStyle::Marker => Brush::Marker,
+            StrokeStyle::Airbrush => Brush::Airbrush,
+            StrokeStyle::Default => Brush::Pen,
+        }
+    }
+
     pub fn look(self) -> Look {
         match self {
             Brush::Pen => Look { hard: 0.8, spacing: 0.12, soft: false },
@@ -235,6 +263,162 @@ impl PadFrame {
     pub fn contains(self, p: [f32; 2]) -> bool {
         let l = self.obb.to_local(p);
         l[0].abs() <= self.obb.half[0] && l[1].abs() <= self.obb.half[1]
+    }
+}
+
+/// How much paper grain each brush's strokes take (`StrokeGrain`), 0..=1;
+/// 0, where each starts, is none. The toolbar's grain slider sets the one
+/// in hand. A setting, not a pad's: nothing of it is saved with a pad but
+/// the pixels it laid.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrushGrain {
+    pub pen: f32,
+    pub pencil: f32,
+    pub marker: f32,
+    pub airbrush: f32,
+    pub eraser: f32,
+}
+
+impl BrushGrain {
+    pub fn get(&self, b: Brush) -> f32 {
+        match b {
+            Brush::Pen => self.pen,
+            Brush::Pencil => self.pencil,
+            Brush::Marker => self.marker,
+            Brush::Airbrush => self.airbrush,
+            Brush::Eraser => self.eraser,
+        }
+    }
+
+    pub fn get_mut(&mut self, b: Brush) -> &mut f32 {
+        match b {
+            Brush::Pen => &mut self.pen,
+            Brush::Pencil => &mut self.pencil,
+            Brush::Marker => &mut self.marker,
+            Brush::Airbrush => &mut self.airbrush,
+            Brush::Eraser => &mut self.eraser,
+        }
+    }
+}
+
+/// At grain 1, the share of a stamp's fading edge a full dip eats: a soft
+/// edge (the pencil's, the airbrush's) breaks up across its width.
+pub const GRAIN_EDGE: f32 = 0.6;
+
+/// At grain 1, how far a full dip pushes the edge in besides, in the
+/// grain's texels: about one of the paper's bumps, so a hard edge (the
+/// pen's, the marker's) breaks up too.
+pub const GRAIN_BITE: f32 = 2.0;
+
+/// At grain 1, the share of the ink a full dip keeps off inside a stroke.
+/// Brushes that pile up fill the dips pass by pass, as on paper.
+pub const GRAIN_TOOTH: f32 = 0.7;
+
+/// How deep a dip the paper's shade makes: below 0 it is a dip, and a
+/// shade of −1 / `GRAIN_CONTRAST` is the deepest (ridges are none).
+pub const GRAIN_CONTRAST: f32 = 1.6;
+
+/// The furthest a dip pushes a stamp's edge in, as a share of its radius:
+/// a fine line thins in the dips but goes on.
+pub const GRAIN_CAP: f32 = 0.8;
+
+/// Paper grain in a stroke: ink skips the paper's dips. Where a stroke's
+/// edge crosses a dip the edge gives way, so it breaks up there first
+/// (most where it fades, as a soft brush's does); inside, a dip takes less
+/// ink (`GRAIN_TOOTH`). Ridges take it all, and the edge never goes out
+/// past where it is without grain. The grain is the pad's own paper grain
+/// (or the last one picked, on a pad with none), read where the paper's
+/// bumps are drawn, so ink catches on the bumps that show. It is laid into
+/// the pixels: changing the paper grain later leaves strokes as they are.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StrokeGrain {
+    /// The brush's grain, 0..=1 (`BrushGrain`).
+    pub amount: f32,
+    /// How far a full dip pushes an edge in at grain 1, besides its
+    /// fading part (`GRAIN_BITE`), in pixels.
+    pub bite_px: f32,
+    /// The grain's layers, as `grain::plan` draws them on the paper.
+    pub layers: [Option<GrainLayer>; 2],
+}
+
+/// One layer of a stroke's grain: where pixel `(x, y)` reads it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GrainLayer {
+    pub tile: Tile,
+    /// The tile's level read.
+    pub level: usize,
+    /// Tile coordinates (a tile is 1) per pixel, across and down;
+    /// negative across on a picture shown mirrored.
+    pub scale: [f32; 2],
+    /// Tile coordinates at pixel (0, 0)'s corner.
+    pub offset: [f32; 2],
+    /// Its share of the grain (`grain::Layer::weight`, faded as the paper's).
+    pub weight: f32,
+}
+
+impl StrokeGrain {
+    /// The grain in a stroke on the picture `frame` with paper grain `g`,
+    /// for a brush whose grain is `amount`. `None` with none to lay: no
+    /// grain, or one finer than the picture's pixels.
+    pub fn new(g: &Grain, frame: &PadFrame, amount: f32) -> Option<Self> {
+        // Pixels per slide unit, each way.
+        let sx = frame.px[0] as f32 / (2.0 * frame.obb.half[0]);
+        let sy = frame.px[1] as f32 / (2.0 * frame.obb.half[1]);
+        Self::on_pixels(g, [sx, sy], frame.flip.then_some(frame.px[0] as f32), amount)
+    }
+
+    /// The same for pixels `px_per_unit` to a slide unit each way, the
+    /// paper's corner at pixel (0, 0), or (mirrored) at the right edge of
+    /// a picture `mirror_width` pixels wide.
+    pub fn on_pixels(g: &Grain, px_per_unit: [f32; 2], mirror_width: Option<f32>, amount: f32) -> Option<Self> {
+        if !(amount > 0.0) {
+            return None;
+        }
+        let [sx, sy] = px_per_unit;
+        let ppu = (sx * sy).sqrt();
+        let plans = grain::plan(&Grain { strength: 1.0, ..*g }, ppu);
+        let first = plans.first()?;
+        let bite_px = GRAIN_BITE * first.level_texel() * ppu;
+        let tile = grain::TILE as f32;
+        let mut layers = [None; 2];
+        for (slot, p) in layers.iter_mut().zip(&plans) {
+            // Slide units `u` from the paper's corner are at tile
+            // coordinates (u / texel + offset) / TILE; pixel x is x / sx
+            // units in, from the other side on a mirrored picture.
+            let k = 1.0 / (p.texel * tile);
+            let (scale_x, from_x) = match mirror_width {
+                Some(w) => (-k / sx, w * k / sx),
+                None => (k / sx, 0.0),
+            };
+            *slot = Some(GrainLayer {
+                tile: p.tile,
+                level: p.level,
+                scale: [scale_x, k / sy],
+                offset: [from_x + p.offset[0] / tile, p.offset[1] / tile],
+                weight: p.alpha / grain::MAX_ALPHA,
+            });
+        }
+        Some(Self { amount: amount.min(1.0), bite_px, layers })
+    }
+
+    /// How deep a dip the paper is at pixel position `at`, 0 (a ridge,
+    /// or flat) to 1: as the stamp shader reads it.
+    #[cfg(test)]
+    pub fn dip_at(&self, at: [f32; 2]) -> f32 {
+        let shade: f32 = self
+            .layers
+            .iter()
+            .flatten()
+            .map(|l| {
+                let level = &grain::levels(l.tile)[l.level];
+                let n = level.size as f32;
+                let u = (at[0] * l.scale[0] + l.offset[0]) * n;
+                let v = (at[1] * l.scale[1] + l.offset[1]) * n;
+                level.sample(u, v) * l.weight
+            })
+            .sum();
+        (-shade * GRAIN_CONTRAST).clamp(0.0, 1.0)
     }
 }
 
@@ -587,6 +771,79 @@ mod tests {
             a: [0.0, 0.0], b: [1.0, 1.0], color: [0; 4], stroke_width: 1.0, border: Default::default(), filled: false, rotation: 0.0, pin: 0, group: 0, tags: Vec::new(), turn: 0.0,
         };
         assert!(PadFrame::of(&rect, [10, 10]).is_none());
+    }
+
+    #[test]
+    fn stroke_grain_reads_the_paper_grain_where_the_paper_shows_it() {
+        // 100×50 units, 200×100 pixels: 2 px a unit; texels of 1 unit.
+        let g = Grain { scale: 1.0, strength: 0.3, ..Grain::DEFAULT };
+        let shape = |flip| picture([10.0, 20.0], [100.0, 50.0], 0.0, flip);
+        let f = PadFrame::of(&shape(false), [200, 100]).unwrap();
+        let sg = StrokeGrain::new(&g, &f, 0.5).expect("grain");
+        assert_eq!(sg.amount, 0.5);
+        // The paper as drawn (whatever its own strength), at a point in
+        // slide units from its corner: its dips are the stroke's.
+        let plans = grain::plan(&Grain { strength: 1.0, ..g }, f.px_per_unit());
+        let paper = |at: [f32; 2]| (-grain::shade_at(&plans, at) / grain::MAX_ALPHA * GRAIN_CONTRAST).clamp(0.0, 1.0);
+        let spots = [[0.5, 0.5], [37.3, 81.9], [150.0, 12.25], [199.5, 99.5]];
+        for px in spots {
+            let (got, want) = (sg.dip_at(px), paper([px[0] / 2.0, px[1] / 2.0]));
+            assert!((got - want).abs() < 1e-3, "{px:?}: {got} vs {want}");
+        }
+        // Shown mirrored, pixel x is (200 − x) / 2 units from the corner.
+        let f = PadFrame::of(&shape(true), [200, 100]).unwrap();
+        let sg = StrokeGrain::new(&g, &f, 0.5).unwrap();
+        for px in spots {
+            let (got, want) = (sg.dip_at(px), paper([(200.0 - px[0]) / 2.0, px[1] / 2.0]));
+            assert!((got - want).abs() < 1e-3, "mirrored {px:?}: {got} vs {want}");
+        }
+        // Ridges take all the ink; some dips are deep.
+        let dips: Vec<f32> = (0..4000).map(|i| sg.dip_at([(i % 200) as f32 + 0.5, (i / 200) as f32 * 5.0 + 0.5])).collect();
+        let flat = dips.iter().filter(|&&d| d == 0.0).count();
+        assert!(flat > 1000 && flat < 3000, "{flat} of 4000 on ridges");
+        assert!(dips.iter().any(|&d| d > 0.8));
+    }
+
+    #[test]
+    fn no_stroke_grain_at_none_or_finer_than_a_pixel() {
+        let f = PadFrame::of(&picture([0.0, 0.0], [100.0, 50.0], 0.0, false), [200, 100]).unwrap();
+        assert!(StrokeGrain::new(&Grain::DEFAULT, &f, 0.0).is_none());
+        assert!(StrokeGrain::new(&Grain::DEFAULT, &f, 1.0).is_some());
+        // A picture of 0.01 pixels a unit: the finest grain is far below a pixel.
+        let far = PadFrame::of(&picture([0.0, 0.0], [10_000.0, 5_000.0], 0.0, false), [100, 50]).unwrap();
+        assert!(StrokeGrain::new(&Grain { scale: 0.25, ..Grain::DEFAULT }, &far, 1.0).is_none());
+        // More than all of it is all of it.
+        assert_eq!(StrokeGrain::new(&Grain::DEFAULT, &f, 3.0).unwrap().amount, 1.0);
+    }
+
+    #[test]
+    fn a_pad_made_like_an_object_has_its_shape_and_enough_pixels() {
+        let area = |p: [u32; 2]| p[0] as f32 * p[1] as f32;
+        let normal = area(NEW_SIZE);
+        // Small on screen: a new pad's worth of pixels, in its shape.
+        let p = px_for([300.0, 100.0], 1.0, 4096).unwrap();
+        assert!((p[0] as f32 / p[1] as f32 - 3.0).abs() < 0.01, "{p:?}");
+        assert!((area(p) / normal - 1.0).abs() < 0.01, "{p:?}");
+        // Big on screen (here 3000 × 2000 screen pixels): the screen's.
+        assert_eq!(px_for([1500.0, 1000.0], 2.0, 4096), Some([3000, 2000]));
+        // Never more than the most a side.
+        assert_eq!(px_for([4000.0, 1000.0], 2.0, 4096), Some([4096, 1024]));
+        // A long thin one: still at least a pixel across.
+        assert_eq!(px_for([10_000.0, 0.5], 1.0, 4096), Some([4096, 1]));
+        assert_eq!(px_for([0.0, 10.0], 1.0, 4096), None);
+        assert_eq!(px_for([10.0, f32::NAN], 1.0, 4096), None);
+    }
+
+    #[test]
+    fn each_brush_keeps_its_own_grain() {
+        let mut b = BrushGrain::default();
+        *b.get_mut(Brush::Pencil) = 0.4;
+        *b.get_mut(Brush::Eraser) = 0.2;
+        assert_eq!((b.get(Brush::Pencil), b.get(Brush::Eraser), b.get(Brush::Pen)), (0.4, 0.2, 0.0));
+        // Settings without it, or with some brushes left out, read.
+        assert_eq!(ron::from_str::<BrushGrain>("()").unwrap(), BrushGrain::default());
+        assert_eq!(ron::from_str::<BrushGrain>("(pencil:0.4,eraser:0.2)").unwrap(), b);
+        assert_eq!(Brush::of_style(StrokeStyle::Airbrush), Brush::Airbrush);
     }
 
     #[test]

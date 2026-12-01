@@ -17,7 +17,6 @@
 use super::*;
 use crate::canvas::pad::{self, Brush, PadFrame, Walk};
 use crate::canvas::pad_gpu::{self, Session};
-use crate::canvas::stroke::StrokeStyle;
 use crate::input::pen::PenEvent;
 use crate::tools::ToolKind;
 use std::sync::Arc;
@@ -170,9 +169,12 @@ impl OnScreenNotesApp {
         }
     }
 
-    /// A new pad on the last paper picked (white to start), in the middle
-    /// of the view at one pixel a screen pixel (smaller if the view is),
-    /// open for drawing.
+    /// A new pad on the last paper picked (white to start), open for
+    /// drawing. With objects selected it lies on them, the selection's
+    /// box exactly (the user's choice: on top, not beside as new media
+    /// go); its pixels are a new pad's worth, or the screen's if that is
+    /// more (`pad::px_for`). With nothing selected it is in the middle of
+    /// the view at one pixel a screen pixel (smaller if the view is).
     pub(super) fn new_pad(&mut self, ctx: &egui::Context, canvas_rect: egui::Rect) {
         if !self.may_edit() {
             return;
@@ -181,23 +183,31 @@ impl OnScreenNotesApp {
             self.toast = Some(("Drawing pads need the GPU renderer".to_string(), Instant::now()));
             return;
         }
-        self.close_pad(false);
-        let px = pad::NEW_SIZE;
-        let Some(png) = pad::blank_png(px) else { return };
         let (pan, zoom) = {
             let c = self.canvases.active();
             (c.pan, c.zoom.max(1e-3))
         };
         let ppp = ctx.pixels_per_point().max(0.01);
-        let mut size = [px[0] as f32 / ppp / zoom, px[1] as f32 / ppp / zoom];
-        let view = [canvas_rect.width() / zoom, canvas_rect.height() / zoom];
-        let fit = (view[0] * 0.9 / size[0]).min(view[1] * 0.9 / size[1]).min(1.0);
-        if fit > 0.0 {
-            size = [size[0] * fit, size[1] * fit];
-        }
-        let center = [(canvas_rect.width() * 0.5 - pan[0]) / zoom, (canvas_rect.height() * 0.5 - pan[1]) / zoom];
+        let like = self.selection_bounds().and_then(|b| {
+            let size = [b[2] - b[0], b[3] - b[1]];
+            let px = pad::px_for(size, ppp * zoom, pad_gpu::max_side())?;
+            Some(([b[0], b[1]], size, px))
+        });
+        self.close_pad(false);
+        let (pos, size, px) = like.unwrap_or_else(|| {
+            let px = pad::NEW_SIZE;
+            let mut size = [px[0] as f32 / ppp / zoom, px[1] as f32 / ppp / zoom];
+            let view = [canvas_rect.width() / zoom, canvas_rect.height() / zoom];
+            let fit = (view[0] * 0.9 / size[0]).min(view[1] * 0.9 / size[1]).min(1.0);
+            if fit > 0.0 {
+                size = [size[0] * fit, size[1] * fit];
+            }
+            let center = [(canvas_rect.width() * 0.5 - pan[0]) / zoom, (canvas_rect.height() * 0.5 - pan[1]) / zoom];
+            ([center[0] - size[0] * 0.5, center[1] - size[1] * 0.5], size, px)
+        });
+        let Some(png) = pad::blank_png(px) else { return };
         let shape = Shape::Raster {
-            pos: [center[0] - size[0] * 0.5, center[1] - size[1] * 0.5],
+            pos,
             size,
             png: Arc::new(png),
             px_size: px,
@@ -285,6 +295,8 @@ impl OnScreenNotesApp {
         let Some(session) = Session::new(pixels, w, h, paper.is_some()) else {
             return say(self, "The GPU could not open the picture for drawing");
         };
+        // The grain strokes take, ready before the first one is drawn.
+        pad_gpu::warm_grain(&[grain.unwrap_or(self.config.pad_grain).texture]);
         let prev_tool = self.ws.tool.kind;
         if !matches!(prev_tool, ToolKind::Pen | ToolKind::Eraser) {
             self.ws.tool.kind = ToolKind::Pen;
@@ -422,16 +434,9 @@ impl OnScreenNotesApp {
                 return true;
             }
         }
-        let brush = if erase || self.ws.tool.kind == ToolKind::Eraser {
-            Brush::Eraser
-        } else {
-            match self.ws.tool.style {
-                StrokeStyle::Pencil => Brush::Pencil,
-                StrokeStyle::Marker => Brush::Marker,
-                StrokeStyle::Airbrush => Brush::Airbrush,
-                StrokeStyle::Default => Brush::Pen,
-            }
-        };
+        let brush = if erase || self.ws.tool.kind == ToolKind::Eraser { Brush::Eraser } else { Brush::of_style(self.ws.tool.style) };
+        let brush_grain = self.config.pad_brush_grain.get(brush);
+        let paper_grain = self.config.pad_grain;
         // The tool's size is on screen: a diameter, the eraser's a radius.
         let zoom = self.canvases.active().zoom.max(1e-3);
         let on_screen = if brush == Brush::Eraser { self.ws.tool.size.max(2.0) } else { self.ws.tool.size * 0.5 };
@@ -447,7 +452,9 @@ impl OnScreenNotesApp {
             PenEvent::Down(s) => {
                 let mut walk = Walk::new(brush, r_max, px);
                 e.last_tick = Instant::now();
-                e.session.begin(brush, color);
+                // The pad's own grain, or (with none) the last one picked.
+                let grain = pad::StrokeGrain::new(&e.grain.unwrap_or(paper_grain), &e.frame, brush_grain);
+                e.session.begin(brush, color, grain.as_ref());
                 walk.step(e.frame.to_px(s.pos), crate::canvas::stroke::apply_curve(s.pressure, curve), &mut stamps);
                 e.walk = Some(walk);
             }
