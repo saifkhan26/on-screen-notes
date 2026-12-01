@@ -511,7 +511,14 @@ impl OnScreenNotesApp {
             let top = if ws.ui_visible { ui::slide_window::bar_bottom(ctx).map_or(56.0, |b| b + 6.0) } else { 0.0 };
             win.before_pass(ctx, &self.canvases, top);
             win.lock_hint(ctx, ws.tool.kind);
-            let (events, origin) = win.take_pen_events(ctx.pixels_per_point());
+            let (mut events, origin) = win.take_pen_events(ctx.pixels_per_point());
+            // Being picked: a pen gesture over the window picks it, and
+            // draws nothing.
+            let picking = matches!(kind, WindowKind::Slide(_)) && self.window_pick.is_some();
+            let pen_up = picking && events.iter().any(|e| matches!(e, crate::input::pen::PenEvent::Up(_)));
+            if picking {
+                events.clear();
+            }
             let (slide, pan, zoom) = win.view();
             // The pins window works on the pins board like a slide.
             let entered = if win.shows_pins() {
@@ -544,6 +551,9 @@ impl OnScreenNotesApp {
             open &= stays;
             if picked.is_some() {
                 ws.picked_colour = picked;
+            }
+            if picking {
+                self.pick_this_window(ctx, &mut win, pen_up);
             }
             open
         });

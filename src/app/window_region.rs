@@ -1,10 +1,10 @@
 //! A slide window on part of a slide: a box dragged on the canvas
 //! (`BoxFor::SlideWindow`, read by `capture::update_region_select`) or
-//! the selection. The slide window used last stays where it is and shows
-//! that part, fitted. With none open, or Shift held, a new one pops out
-//! over that part, at the canvas's zoom, so the part looks lifted off the
-//! canvas. Either way the window keeps the part as its region: Fit goes
-//! back to it.
+//! the selection. A slide window open stays where it is and shows that
+//! part, fitted (with several open, the one the user clicks). With none
+//! open, or Shift held, a new one pops out over that part, at the
+//! canvas's zoom, so the part looks lifted off the canvas. Either way the
+//! window keeps the part as its region: Fit goes back to it.
 
 use super::*;
 
@@ -53,16 +53,14 @@ impl OnScreenNotesApp {
         self.open_region(ctx, region, on_screen);
     }
 
-    /// Show `region` of the active slide (slide units) in the slide
-    /// window used last, or a new one with Shift held; on the canvas it
-    /// is at `on_screen` (points).
+    /// Show `region` of the active slide (slide units) in a slide window
+    /// open (`send_to_window`), or a new one with Shift held; on the
+    /// canvas it is at `on_screen` (points).
     fn open_region(&mut self, ctx: &egui::Context, region: [f32; 4], on_screen: egui::Rect) {
         let idx = self.canvases.active_index();
         let new = ctx.input(|i| i.modifiers.shift);
-        if let Some(s) = self.last_slide_window().filter(|_| !new) {
-            s.win.aim(idx, region);
-            let vp = s.win.viewport();
-            ctx.send_viewport_cmd_to(vp, egui::ViewportCommand::Focus);
+        if !new && !self.slide_windows.is_empty() {
+            self.send_to_window(ctx, second::OpenTarget::Region { slide: idx, region });
             return;
         }
         let canvas_rect = self.overlay_cache.canvas_rect(ctx);

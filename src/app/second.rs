@@ -3,8 +3,9 @@
 //! own tool, selection and panels, `app::workspace`).
 //!
 //! A slide or region opened from the main window goes to the slide window
-//! used last; with Shift held (or the "another slide window" key) it gets
-//! a window of its own.
+//! open, if there is one; with several open, the user clicks the one it
+//! should go to (`OpenTarget`, `window_pick`). With Shift held (or the
+//! "another slide window" key) it gets a window of its own.
 
 use super::*;
 
@@ -28,31 +29,115 @@ impl Second {
     }
 }
 
-impl OnScreenNotesApp {
-    /// The slide window used last, if one is open: the one `last_window`
-    /// names, else the newest.
-    pub(super) fn last_slide_window(&mut self) -> Option<&mut Second> {
-        let i = self
-            .slide_windows
-            .iter()
-            .position(|s| s.win.id() == self.last_window)
-            .or(self.slide_windows.len().checked_sub(1))?;
-        self.slide_windows.get_mut(i)
+/// What a slide window is asked to show: a slide, or part of one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum OpenTarget {
+    Slide(usize),
+    /// `region` of slide `slide`, in slide units.
+    Region { slide: usize, region: [f32; 4] },
+}
+
+impl OpenTarget {
+    /// Show it in `win`.
+    fn apply(self, win: &mut ui::slide_window::SlideWindow) {
+        match self {
+            OpenTarget::Slide(i) => win.set_slide(i),
+            OpenTarget::Region { slide, region } => win.aim(slide, region),
+        }
     }
 
-    /// Show slide `idx` in a slide window: the one used last, brought to
-    /// the front, or a new one when `new` or none is open.
-    pub(super) fn open_slide_window(&mut self, ctx: &egui::Context, idx: usize, new: bool) {
-        if !new {
-            if let Some(s) = self.last_slide_window() {
-                s.win.set_slide(idx);
-                let vp = s.win.viewport();
-                ctx.send_viewport_cmd_to(vp, egui::ViewportCommand::Focus);
-                return;
+    /// A new window showing it.
+    fn new_window(self, cfg: &crate::config::AppConfig) -> ui::slide_window::SlideWindow {
+        match self {
+            OpenTarget::Slide(i) => ui::slide_window::SlideWindow::new(i, cfg),
+            OpenTarget::Region { slide, region } => {
+                let mut win = ui::slide_window::SlideWindow::new(slide, cfg);
+                win.aim(slide, region);
+                win
             }
+        }
+    }
+
+    /// What the window picked will show, for its overlay and the banner.
+    pub fn label(self) -> String {
+        match self {
+            OpenTarget::Slide(i) => format!("slide {}", i + 1),
+            OpenTarget::Region { slide, .. } => format!("the part of slide {}", slide + 1),
+        }
+    }
+}
+
+impl OnScreenNotesApp {
+    /// Show slide `idx` in a slide window: the one open, the one the user
+    /// clicks when several are (`send_to_window`), or a new one when `new`
+    /// or none is open.
+    pub(super) fn open_slide_window(&mut self, ctx: &egui::Context, idx: usize, new: bool) {
+        if !new && !self.slide_windows.is_empty() {
+            self.send_to_window(ctx, OpenTarget::Slide(idx));
+            return;
         }
         let win = ui::slide_window::SlideWindow::new(idx, &self.config);
         self.add_slide_window(win);
+    }
+
+    /// Show `what` in the slide window open, brought to the front; with
+    /// several open, wait for the user to click the one it goes to.
+    pub(super) fn send_to_window(&mut self, ctx: &egui::Context, what: OpenTarget) {
+        match self.slide_windows.as_mut_slice() {
+            [] => {}
+            [s] => {
+                what.apply(&mut s.win);
+                self.last_window = s.win.id();
+                ctx.send_viewport_cmd_to(s.win.viewport(), egui::ViewportCommand::Focus);
+            }
+            _ => self.window_pick = Some(what),
+        }
+    }
+
+    /// While a slide window is being picked (`window_pick`), in a frame
+    /// of the main window or of a second one: Esc lets go; on the main
+    /// window so does a press on the canvas, and its banner offers a new
+    /// window instead. True while picking, when no press may draw.
+    pub(super) fn picking_window(&mut self, ctx: &egui::Context, pen_events: &[crate::input::pen::PenEvent]) -> bool {
+        let Some(what) = self.window_pick else { return false };
+        if self.slide_windows.is_empty() && !matches!(self.running, Some(WindowKind::Slide(_))) {
+            self.window_pick = None;
+            return false;
+        }
+        let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if !self.canvases.in_view() {
+            match ui::slide_window::pick_banner(ctx, &what.label()) {
+                Some(ui::slide_window::PickChoice::NewWindow) => {
+                    self.window_pick = None;
+                    let win = what.new_window(&self.config);
+                    self.add_slide_window(win);
+                    return true;
+                }
+                Some(ui::slide_window::PickChoice::Cancel) => cancel = true,
+                None => {}
+            }
+            let pressed = ctx.input(|i| i.pointer.primary_pressed()) && !ui::theme::pointer_over_ui(ctx);
+            let pen_down = pen_events.iter().any(|e| matches!(e, crate::input::pen::PenEvent::Down(_)));
+            cancel |= pressed || pen_down;
+        }
+        if cancel {
+            self.window_pick = None;
+            self.toast = Some(("Not opened in a window".to_string(), Instant::now()));
+        }
+        true
+    }
+
+    /// In slide window `win`'s frame while a window is being picked: its
+    /// overlay, and whether it was clicked (or tapped with the pen: a
+    /// gesture over it that `pen_up` ended), which shows the slide there.
+    pub(super) fn pick_this_window(&mut self, ctx: &egui::Context, win: &mut ui::slide_window::SlideWindow, pen_up: bool) {
+        let Some(what) = self.window_pick else { return };
+        if ui::slide_window::pick_overlay(ctx, &what.label()) || pen_up {
+            what.apply(win);
+            self.window_pick = None;
+            self.last_window = win.id();
+            ctx.send_viewport_cmd_to(win.viewport(), egui::ViewportCommand::Focus);
+        }
     }
 
     /// Open `win` as a slide window of its own; it is the last used.
@@ -152,5 +237,18 @@ mod tests {
         assert_eq!(next_window(&order[..1], None, true), None, "nowhere else to go");
         // From a window not in the order (the main one, hidden): the first.
         assert_eq!(next_window(&order[1..], None, true), Some(0));
+    }
+
+    #[test]
+    fn a_picked_window_shows_the_slide_or_the_part() {
+        let cfg = crate::config::AppConfig::default();
+        let mut win = ui::slide_window::SlideWindow::new(0, &cfg);
+        OpenTarget::Slide(3).apply(&mut win);
+        assert_eq!(win.view().0, 3);
+        OpenTarget::Region { slide: 5, region: [0.0, 0.0, 10.0, 10.0] }.apply(&mut win);
+        assert_eq!(win.view().0, 5);
+        let new = OpenTarget::Region { slide: 2, region: [0.0, 0.0, 10.0, 10.0] }.new_window(&cfg);
+        assert_eq!(new.view().0, 2);
+        assert_eq!(OpenTarget::Slide(3).label(), "slide 4", "numbered as the user sees them");
     }
 }
