@@ -12,6 +12,7 @@
 //! are on are a quieter grey. Every tooltip names the key that presses
 //! the button, as bound in `hotkeys.toml`.
 
+use crate::canvas::pad::{Brush, BrushGrain};
 use crate::canvas::shape::{BorderStyle, MediaType};
 use crate::canvas::smoothing::{SmoothingOptions, SmoothingType};
 use crate::canvas::stroke::StrokeStyle;
@@ -73,6 +74,9 @@ pub fn show(
     shapes_selected: bool,
     // The hotkeys as bound, for the tooltips and the help panel.
     keys: &ParsedHotkeys,
+    // Each pad brush's grain (`config.pad_brush_grain`) while a drawing
+    // pad is open: the one in hand has a slider beside the size.
+    pad_grain: Option<&mut BrushGrain>,
 ) -> bool {
     let mut interacted = false;
 
@@ -142,8 +146,11 @@ pub fn show(
                     ui.spacing_mut().item_spacing.x = 2.0;
                     theme::divider(ui, BTN_SIZE);
 
-                    // Size.
+                    // Size, and on a pad the brush's grain.
                     interacted |= size_widget(ui, tool, keys);
+                    if let Some(grain) = pad_grain {
+                        interacted |= grain_widget(ui, tool, grain);
+                    }
                     theme::divider(ui, BTN_SIZE);
 
                     // Media, pins, the window pin.
@@ -544,6 +551,36 @@ fn size_widget(ui: &mut egui::Ui, tool: &mut ActiveTool, keys: &ParsedHotkeys) -
     dot.on_hover_ui(|ui| theme::tip_body(ui, "Size", None, Some(&about)));
     let slider = theme::slider(ui, &mut tool.size, 1.0..=80.0, 1.0, 92.0);
     theme::value_label(ui, format!("{:.0}", tool.size), 22.0);
+    ui.add_space(4.0);
+    slider.changed() || slider.dragged() || slider.hovered()
+}
+
+/// A drawing pad's brush in hand: how much of the paper's grain its
+/// strokes take (`canvas::pad::StrokeGrain`). The eraser's while Ctrl is
+/// held (or with the eraser tool), as Ctrl erases.
+fn grain_widget(ui: &mut egui::Ui, tool: &ActiveTool, grain: &mut BrushGrain) -> bool {
+    let eraser = tool.kind == ToolKind::Eraser || ui.input(|i| i.modifiers.ctrl);
+    let brush = if eraser { Brush::Eraser } else { Brush::of_style(tool.style) };
+    let name = match brush {
+        Brush::Pen => "the pen's",
+        Brush::Pencil => "the pencil's",
+        Brush::Marker => "the marker's",
+        Brush::Airbrush => "the airbrush's",
+        Brush::Eraser => "the eraser's",
+    };
+    let (rect, label) = ui.allocate_exact_size(Vec2::new(34.0, BTN_SIZE), egui::Sense::hover());
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Grain", egui::FontId::proportional(12.0), theme::TEXT_MUTED);
+    let about = format!(
+        "How much of the paper's grain {name} strokes take: ink skips the paper's dips, breaking up the edge first. 0% is none. Hold Ctrl for the eraser's"
+    );
+    label.on_hover_ui(|ui| theme::tip_body(ui, "Grain", None, Some(&about)));
+    let value = grain.get_mut(brush);
+    let mut pct = (*value * 100.0).round();
+    let slider = theme::slider(ui, &mut pct, 0.0..=100.0, 1.0, 70.0);
+    if slider.changed() {
+        *value = pct / 100.0;
+    }
+    theme::value_label(ui, format!("{pct:.0}%"), 30.0);
     ui.add_space(4.0);
     slider.changed() || slider.dragged() || slider.hovered()
 }
@@ -1336,6 +1373,7 @@ mod tests {
         let (mut pin, mut picking, mut insert, mut quit, mut select) = (None, false, false, false, false);
         let mut filter = MediaFilter::default();
         let counts = media_filter::Counts::default();
+        let pad_open = tool.pad_open;
         show(
             ctx,
             tool,
@@ -1361,6 +1399,7 @@ mod tests {
             false,
             false,
             &keys,
+            pad_open.then_some(&mut cfg.pad_brush_grain),
         );
     }
 
@@ -1372,10 +1411,12 @@ mod tests {
         let mut tool = ActiveTool::from_config(&cfg);
         let size = [1500.0, 860.0];
         let Some(ctx) = shoot("toolbar", size, 1.0, &[Step::Idle], |ctx| show_default(ctx, &mut cfg, &mut tool)) else { return };
-        // A pad open, the airbrush in hand: the pad's brushes show.
+        // A pad open, the airbrush in hand: the pad's brushes show, and
+        // the airbrush's grain beside the size.
         let mut on_pad = ActiveTool::from_config(&cfg);
         on_pad.pad_open = true;
         on_pad.style = StrokeStyle::Airbrush;
+        cfg.pad_brush_grain.airbrush = 0.4;
         shoot("toolbar-pad", size, 1.0, &[Step::Idle], |ctx| show_default(ctx, &mut cfg, &mut on_pad));
         // The rectangle tool, filling: its dashed and filled switches.
         let mut rect = ActiveTool::from_config(&cfg);

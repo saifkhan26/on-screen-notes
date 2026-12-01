@@ -89,6 +89,7 @@ impl OnScreenNotesApp {
             if let Some(c) = self.ws.picked_colour.take() {
                 self.ws.tool.color = c;
             }
+            let pad_open = self.ws.tool.pad_open;
             let toolbar_clicked = if self.ws.ui_visible && !self.canvases.in_view() {
                 ui::toolbar::show(
                     ctx,
@@ -115,6 +116,7 @@ impl OnScreenNotesApp {
                     text_selected,
                     shapes_selected,
                     &self.hotkeys_cfg,
+                    pad_open.then_some(&mut self.config.pad_brush_grain),
                 )
             } else {
                 false
