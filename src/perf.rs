@@ -4,7 +4,9 @@
 //!   * once a second, the frames drawn, the CPU time spent in the app's
 //!     `update`, and the gaps between frames (which also cover egui's
 //!     tessellation and handing the frame to the GPU), each as average /
-//!     95th percentile / worst, plus what the active slide holds;
+//!     95th percentile / worst, plus what the active slide holds, and
+//!     the time per frame of each named part of it (`part`: the main
+//!     window's and each second window's frame, split up);
 //!   * how long loading the slides took at startup;
 //!   * each autosave: the time taken on the UI thread to copy the slides
 //!     out, and per slide the time to write it and its size.
@@ -87,7 +89,8 @@ impl Drop for FrameTimer {
         let Some(f) = guard.as_mut() else { return };
         f.update.push(ms(t0.elapsed()));
         if f.window.is_some_and(|w| w.elapsed() >= Duration::from_secs(1)) {
-            let text = format!("frames {:4} | update {} | gap {} | {}", f.update.len(), stats(&mut f.update), stats(&mut f.gap), f.context);
+            let parts = take_parts(f.update.len());
+            let text = format!("frames {:4} | update {} | gap {} | {}{parts}", f.update.len(), stats(&mut f.update), stats(&mut f.gap), f.context);
             f.update.clear();
             f.gap.clear();
             f.window = Some(Instant::now());
@@ -95,6 +98,48 @@ impl Drop for FrameTimer {
             line(text);
         }
     }
+}
+
+/// Milliseconds spent in each named part of the frame (`part`) since the
+/// last summary line.
+static PARTS: Mutex<Vec<(&'static str, f64)>> = Mutex::new(Vec::new());
+
+/// Times a named part of the frame from its creation to its drop; the
+/// summary line gives each part's time per frame. Nothing while the log
+/// is off.
+pub struct Part(Option<(&'static str, Instant)>);
+
+pub fn part(name: &'static str) -> Part {
+    if !enabled() {
+        return Part(None);
+    }
+    Part(Some((name, Instant::now())))
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        let Some((name, t0)) = self.0 else { return };
+        let d = ms(t0.elapsed());
+        let mut parts = PARTS.lock().unwrap_or_else(|e| e.into_inner());
+        match parts.iter_mut().find(|p| p.0 == name) {
+            Some(p) => p.1 += d,
+            None => parts.push((name, d)),
+        }
+    }
+}
+
+/// " | parts a 0.12 b 0.40": each part's milliseconds per frame over
+/// `frames` frames, cleared for the next second.
+fn take_parts(frames: usize) -> String {
+    let mut parts = PARTS.lock().unwrap_or_else(|e| e.into_inner());
+    if parts.is_empty() || frames == 0 {
+        return String::new();
+    }
+    let mut out = String::from(" | parts");
+    for (name, total) in parts.drain(..) {
+        out.push_str(&format!(" {name} {:.3}", total / frames as f64));
+    }
+    out
 }
 
 /// "avg / p95 / max" of a set of milliseconds.

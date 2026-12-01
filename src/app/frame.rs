@@ -492,7 +492,9 @@ impl OnScreenNotesApp {
         };
         let builder = win.builder(&self.canvases);
         self.running = Some(kind);
+        let t_show = crate::perf::part("win.show");
         let open = ctx.show_viewport_immediate(win.viewport(), builder, |ctx, class| {
+            let _t_cb = crate::perf::part("win.cb");
             // A backend with one window would draw this over the canvas.
             // Desktop eframe always makes a real window.
             if class == egui::ViewportClass::Embedded {
@@ -530,7 +532,9 @@ impl OnScreenNotesApp {
                 std::mem::swap(&mut self.ws, &mut ws);
                 self.ws.hwnd = win.hwnd();
                 self.overlay_cache.enter_child(win.canvas_rect_mut());
+                let t_view = crate::perf::part("win.view_pass");
                 self.view_pass(ctx, &events, origin, true);
+                drop(t_view);
                 self.overlay_cache.leave_child(win.canvas_rect_mut());
                 std::mem::swap(&mut self.ws, &mut ws);
                 if let Some((s, p, z)) = self.canvases.leave_view() {
@@ -539,6 +543,7 @@ impl OnScreenNotesApp {
             } else {
                 ui::slide_window::opening(ctx);
             }
+            let _t_chrome = crate::perf::part("win.chrome");
             let (stays, picked) = ui::slide_window::chrome(
                 ctx,
                 &mut win,
@@ -557,6 +562,7 @@ impl OnScreenNotesApp {
             }
             open
         });
+        drop(t_show);
         self.running = None;
         if win.hwnd() == 0 {
             let known = self.window_hwnds(0);

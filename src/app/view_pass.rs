@@ -43,6 +43,8 @@ impl OnScreenNotesApp {
 
         // ---- Main overlay ------------------------------------------------
         if canvas_shown {
+            let in_win = self.canvases.in_view();
+            let t_pre = crate::perf::part(if in_win { "w.pre" } else { "m.pre" });
             // Toolbar first so it's drawn under the central canvas's hover
             // rect (egui draws Windows on top of CentralPanel anyway).
             let prev_level = self.config.smoothing_level;
@@ -80,7 +82,8 @@ impl OnScreenNotesApp {
             let mut quit = false;
             let mut select_filtered = false;
             self.update_dup_check(ctx);
-            let mut media_counts = ui::media_filter::counts(self.canvases.active());
+            // Only the toolbar shows them, and only on the main window.
+            let mut media_counts = if self.ws.ui_visible && !self.canvases.in_view() { self.media_counts() } else { Default::default() };
             media_counts.duplicates = self.dup_flagged_count();
             let mut pins_hidden = self.canvases.pins_hidden();
             let has_pins = self.canvases.has_pins();
@@ -311,6 +314,8 @@ impl OnScreenNotesApp {
             // What the canvas paints from here on is mirrored at the end
             // of the frame when the view is flipped.
             let flip_from = ctx.graphics(|g| g.get(egui::LayerId::background()).map_or(0, |l| l.next_idx().0));
+            drop(t_pre);
+            let t_overlay = crate::perf::part(if in_win { "w.overlay" } else { "m.overlay" });
             let canvas_rect = ui::overlay::show(
                 ctx,
                 &mut self.overlay_cache,
@@ -331,6 +336,8 @@ impl OnScreenNotesApp {
                 self.config.dim_unselected,
                 self.ws.view_flip,
             );
+            drop(t_overlay);
+            let t_mid = crate::perf::part(if in_win { "w.mid" } else { "m.mid" });
             self.pad_chrome(ctx, canvas_rect);
             self.crop_chrome(ctx, canvas_rect);
 
@@ -448,6 +455,8 @@ impl OnScreenNotesApp {
                 pen_events,
                 &press_log::Gates { drag_pans, space_held, editable, pen_owns_pointer, toolbar_clicked, canvas_rect },
             );
+            drop(t_mid);
+            let t_input = crate::perf::part(if in_win { "w.input" } else { "m.input" });
             // While a slide window is being picked, no press draws.
             if !self.picking_window(ctx, pen_events) {
                 self.drag_pan(ctx, pen_events, client_origin, drag_pans, space_held, editable, pen_owns_pointer, toolbar_clicked, canvas_rect);
@@ -489,6 +498,8 @@ impl OnScreenNotesApp {
                 self.toast = Some((format!("{name} draws on drawing pads: open one (New drawing pad, or Draw on this picture)"), Instant::now()));
             }
 
+            drop(t_input);
+            let _t_layers = crate::perf::part(if in_win { "w.layers" } else { "m.layers" });
             // The slide window's View menu can leave it out.
             if !(self.canvases.in_view() && self.config.slide_window_ui.hide_layers) {
                 self.show_layer_panel(ctx);

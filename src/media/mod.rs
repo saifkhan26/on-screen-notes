@@ -208,6 +208,10 @@ pub struct MediaHub {
     /// same file, with the time each was last used.
     gifs: HashMap<String, (Arc<GifData>, Instant)>,
     tick: u64,
+    /// The media folder, looked up once: finding it asks the system for
+    /// the app's data folder and makes sure it exists, too slow for
+    /// every frame.
+    dir: Option<std::path::PathBuf>,
 }
 
 /// One window's showing, for `MediaHub::sync_views`: the slide it shows
@@ -243,7 +247,10 @@ impl MediaHub {
         self.tick += 1;
         let tick = self.tick;
         let now = Instant::now();
-        let dir = crate::persistence::paths::media_dir().ok();
+        if self.dir.is_none() {
+            self.dir = crate::persistence::paths::media_dir().ok();
+        }
+        let dir = self.dir.clone();
         // Dormant videos shown bigger than their poster: (id, how much
         // bigger).
         let mut blurry: Vec<(u64, f32)> = Vec::new();
