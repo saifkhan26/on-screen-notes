@@ -38,10 +38,9 @@ fn paint_grain(
     if plans.is_empty() {
         return;
     }
-    let textures = grain_textures(painter.ctx());
     for p in plans {
         let k8 = ((p.alpha * paper_a).clamp(0.0, 1.0) * 255.0).round() as u8;
-        let Some(tex) = textures.get(p.level).map(|t| t.id()) else { continue };
+        let Some(tex) = grain_textures(painter.ctx(), p.tile).get(p.level).map(|t| t.id()) else { continue };
         if k8 == 0 {
             continue;
         }
@@ -63,19 +62,20 @@ fn paint_grain(
 
 const TILE_F: f32 = crate::canvas::grain::TILE as f32;
 
-/// The grain's levels as repeating textures, made once and kept for the
-/// app's life (both windows share the context, so these too).
-fn grain_textures(ctx: &egui::Context) -> std::sync::Arc<Vec<egui::TextureHandle>> {
-    let id = egui::Id::new("osn_paper_grain");
+/// A grain tile's levels as repeating textures, made the first time the
+/// tile is drawn and kept for the app's life (both windows share the
+/// context, so these too).
+fn grain_textures(ctx: &egui::Context, tile: crate::canvas::grain::Tile) -> std::sync::Arc<Vec<egui::TextureHandle>> {
+    let id = egui::Id::new(("osn_paper_grain", tile.index()));
     if let Some(t) = ctx.data(|d| d.get_temp::<std::sync::Arc<Vec<egui::TextureHandle>>>(id)) {
         return t;
     }
-    let made: Vec<egui::TextureHandle> = crate::canvas::grain::levels()
+    let made: Vec<egui::TextureHandle> = crate::canvas::grain::levels(tile)
         .iter()
         .enumerate()
         .map(|(k, l)| {
             let img = egui::ColorImage::from_rgba_premultiplied([l.size, l.size], &l.rgba);
-            ctx.load_texture(format!("osn_paper_grain_{k}"), img, egui::TextureOptions::LINEAR_REPEAT)
+            ctx.load_texture(format!("osn_paper_grain_{tile:?}_{k}"), img, egui::TextureOptions::LINEAR_REPEAT)
         })
         .collect();
     let made = std::sync::Arc::new(made);

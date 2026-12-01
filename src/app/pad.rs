@@ -621,6 +621,8 @@ impl OnScreenNotesApp {
                             .on_hover_text("Paper grain on this pad, under the ink");
                         grain_changed |= ui::theme::switch(ui, &mut grain_on).on_hover_text("Paper grain on or off").changed();
                         if grain_on {
+                            let textures = crate::canvas::grain::Texture::ALL;
+                            grain_changed |= ui::theme::segmented(ui, &mut grain.texture, &textures, false);
                             ui.spacing_mut().slider_width = 80.0;
                             let size = egui::Slider::new(&mut grain.scale, crate::canvas::grain::SCALES)
                                 .step_by(0.25)

@@ -142,7 +142,7 @@ mod rotation_tests {
 #[cfg(test)]
 mod grain_tests {
     use super::*;
-    use crate::canvas::grain::Grain;
+    use crate::canvas::grain::{Grain, Texture};
     use crate::canvas::shape::RasterKind;
     use std::sync::Arc;
 
@@ -172,17 +172,24 @@ mod grain_tests {
     fn grain_shows_only_on_pads_that_have_it() {
         let plain = pad([240, 180], None);
         assert!(plain.chunks_exact(4).all(|p| p == [200, 200, 200, 255]), "no grain: flat paper");
-        let grained = pad([240, 180], Some(Grain { scale: 1.0, strength: 1.0 }));
-        let differ = grained.chunks_exact(4).filter(|p| *p != [200, 200, 200, 255]).count();
-        assert!(differ > grained.len() / 4 / 2, "grain on: most of the paper shaded ({differ})");
+        let mut looks = Vec::new();
+        for (texture, _) in Texture::ALL {
+            let grained = pad([240, 180], Some(Grain { scale: 1.0, strength: 1.0, texture }));
+            let differ = grained.chunks_exact(4).filter(|p| *p != [200, 200, 200, 255]).count();
+            assert!(differ > grained.len() / 4 / 2, "{texture:?} on: most of the paper shaded ({differ})");
+            looks.push(grained);
+        }
+        assert_ne!(looks[0], looks[1], "each texture its own look");
     }
 
     #[test]
     fn grain_is_the_same_whatever_the_pads_pixels() {
         // A pad stored as a picture keeps only a small preview inline, its
         // `px_size` the preview's: the grain must not grow with that.
-        let g = Some(Grain { scale: 1.0, strength: 1.0 });
-        assert_eq!(pad([240, 180], g), pad([60, 45], g));
+        for (texture, _) in Texture::ALL {
+            let g = Some(Grain { scale: 1.0, strength: 1.0, texture });
+            assert_eq!(pad([240, 180], g), pad([60, 45], g), "{texture:?}");
+        }
     }
 }
 

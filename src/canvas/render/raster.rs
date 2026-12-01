@@ -325,7 +325,7 @@ fn draw_grain(pixmap: &mut PixmapMut<'_>, rect: tiny_skia::Rect, g: &crate::canv
     // move).
     let out = (t.sx * t.sx + t.ky * t.ky).sqrt();
     for p in crate::canvas::grain::plan(g, out) {
-        let Some(tile) = grain_pixmaps().get(p.level) else { continue };
+        let Some(tile) = grain_pixmaps(p.tile).get(p.level) else { continue };
         // Texel (i, j) of the level drawn lands `level_texel` slide units
         // apart, the tile starting `offset` texels before the corner.
         let lt = p.level_texel();
@@ -342,11 +342,12 @@ fn draw_grain(pixmap: &mut PixmapMut<'_>, rect: tiny_skia::Rect, g: &crate::canv
     }
 }
 
-/// The grain's levels as pixmaps, made once.
-fn grain_pixmaps() -> &'static [tiny_skia::Pixmap] {
-    static MADE: std::sync::OnceLock<Vec<tiny_skia::Pixmap>> = std::sync::OnceLock::new();
-    MADE.get_or_init(|| {
-        crate::canvas::grain::levels()
+/// A grain tile's levels as pixmaps, made once.
+fn grain_pixmaps(tile: crate::canvas::grain::Tile) -> &'static [tiny_skia::Pixmap] {
+    use std::sync::OnceLock;
+    static MADE: [OnceLock<Vec<tiny_skia::Pixmap>>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    MADE[tile.index()].get_or_init(|| {
+        crate::canvas::grain::levels(tile)
             .iter()
             .filter_map(|l| {
                 let n = l.size as u32;

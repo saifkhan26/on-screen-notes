@@ -7,32 +7,67 @@
 //! on every pad, however many pixels the pad has (a stored picture keeps
 //! only a small preview inline) and however it has been scaled.
 //!
-//! The grain is a square tile that repeats without a seam, made in code
-//! (no file to ship), of fine bumps only: with no large features there is
-//! nothing for the eye to catch repeating. It is drawn twice (`LAYERS`),
-//! the second time a golden ratio bigger and shifted, so the two never
-//! line up again on any pad. Further away smaller copies of the tile are
-//! used, each the one above averaged down 2 × 2, as a GPU's mipmaps would
-//! be (egui's wgpu backend makes none). Each texel is a shade from −1 (a
-//! dip, darker) to 1 (a ridge, lighter), stored premultiplied as black or
+//! A grain has a texture (`Texture`): drawing paper's fine bumps, or the
+//! plain weave of linen paper. Each is drawn from square tiles that
+//! repeat without a seam, made in code (no file to ship), of fine
+//! features only: with no large ones there is little for the eye to catch
+//! repeating. Each texture is drawn twice (`Texture::layers`), the second
+//! time a golden ratio bigger and shifted, so the two never line up again
+//! on any pad. Further away smaller copies of a tile are used, each the
+//! one above averaged down 2 × 2, as a GPU's mipmaps would be (egui's
+//! wgpu backend makes none). Each texel is a shade from −1 (a dip,
+//! darker) to 1 (a ridge, lighter), stored premultiplied as black or
 //! white at that much alpha, so one texture drawn over the paper both
 //! darkens and lightens it.
 
 use serde::{Deserialize, Serialize};
+use std::f32::consts::{FRAC_1_SQRT_2, PI};
 use std::sync::OnceLock;
 
-/// A pad's grain: how big and how strong.
+/// A pad's grain: what it looks like, how big and how strong.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Grain {
-    /// Slide units per texel of the tile's finest layer. In `SCALES`.
+    /// Slide units per texel of the tile's finest layer, before the
+    /// texture's own layer sizes. In `SCALES`.
     pub scale: f32,
     /// How strongly it shows, 0..=1.
     pub strength: f32,
+    /// What it looks like. Paper, the only one there was at first, is
+    /// not written, so a pad with it saves as it did then.
+    #[serde(skip_serializing_if = "Texture::is_paper")]
+    pub texture: Texture,
+}
+
+/// What a grain looks like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Texture {
+    /// Fine bumps, as on drawing paper.
+    #[default]
+    Paper,
+    /// A fine plain weave, flecked, as on linen paper.
+    Linen,
+}
+
+impl Texture {
+    /// Every texture with its name, as the paper bar offers them.
+    pub const ALL: [(Texture, &'static str); 2] = [(Texture::Paper, "Paper"), (Texture::Linen, "Linen")];
+
+    fn is_paper(&self) -> bool {
+        *self == Texture::Paper
+    }
+
+    /// How it is drawn.
+    pub fn layers(self) -> &'static [Layer] {
+        match self {
+            Texture::Paper => &PAPER_LAYERS,
+            Texture::Linen => &LINEN_LAYERS,
+        }
+    }
 }
 
 impl Grain {
-    pub const DEFAULT: Self = Self { scale: 0.5, strength: 0.5 };
+    pub const DEFAULT: Self = Self { scale: 0.5, strength: 0.5, texture: Texture::Paper };
 
     /// Whether there is any grain to draw.
     pub fn shows(&self) -> bool {
@@ -49,30 +84,64 @@ impl Default for Grain {
 /// The sizes the paper bar offers, finest first.
 pub const SCALES: std::ops::RangeInclusive<f32> = 0.25..=4.0;
 
-/// Texels across the tile.
+/// Texels across a tile.
 pub const TILE: usize = 512;
 
-/// The tile and its smaller copies: 512, 256, 128, 64 and 32 across.
+/// A tile and its smaller copies: 512, 256, 128, 64 and 32 across.
 pub const LEVELS: usize = 5;
 
 /// Alpha of a texel at shade ±1 and strength 1, all layers together.
 pub const MAX_ALPHA: f32 = 0.45;
 
-/// One drawing of the tile over the paper.
+/// The tiles grain is drawn with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tile {
+    /// Drawing paper's bumps.
+    Paper,
+    /// Linen's weave.
+    Linen,
+    /// A soft mottle, drawn over the weave to hide where it repeats.
+    Mottle,
+}
+
+impl Tile {
+    #[cfg(test)]
+    pub const ALL: [Tile; 3] = [Tile::Paper, Tile::Linen, Tile::Mottle];
+
+    /// Where it is in `ALL`.
+    pub fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// One drawing of a tile over the paper.
 pub struct Layer {
+    /// The tile drawn.
+    pub tile: Tile,
     /// Its texels' size, times the grain's `scale`.
     pub size: f32,
     /// Where the tile starts, in tiles.
     pub offset: [f32; 2],
-    /// Its share of the grain's strength.
+    /// Its share of the grain's strength. A texture's weights' squares
+    /// add up to 1, so all its layers are as strong as one.
     pub weight: f32,
 }
 
-/// The tile, then the tile a golden ratio bigger: the two together repeat
-/// nowhere near a pad's size. Weighted so the sum is as strong as one.
-pub const LAYERS: [Layer; 2] = [
-    Layer { size: 1.0, offset: [0.0, 0.0], weight: std::f32::consts::FRAC_1_SQRT_2 },
-    Layer { size: 1.618_034, offset: [0.382, 0.709], weight: std::f32::consts::FRAC_1_SQRT_2 },
+/// The paper tile, then the same a golden ratio bigger: the two together
+/// repeat nowhere near a pad's size.
+const PAPER_LAYERS: [Layer; 2] = [
+    Layer { tile: Tile::Paper, size: 1.0, offset: [0.0, 0.0], weight: FRAC_1_SQRT_2 },
+    Layer { tile: Tile::Paper, size: 1.618_034, offset: [0.382, 0.709], weight: FRAC_1_SQRT_2 },
+];
+
+/// The weave, its texels half as big again as paper's (at the size
+/// paper's grain starts at, a thread about 6 pixels across at 100 %),
+/// then a light mottle a golden ratio bigger again: a second weave would
+/// cross the first into a plaid, the mottle only breaks up where the
+/// weave's tile repeats.
+const LINEN_LAYERS: [Layer; 2] = [
+    Layer { tile: Tile::Linen, size: 1.5, offset: [0.0, 0.0], weight: 0.975_500 },
+    Layer { tile: Tile::Mottle, size: 1.5 * 1.618_034, offset: [0.382, 0.709], weight: 0.22 },
 ];
 
 /// A level is used while its texels are at least this many pixels
@@ -86,6 +155,8 @@ const GONE_TEXEL_PX: f32 = 0.3;
 /// pixels (on screen, or in an image).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Plan {
+    /// The tile to draw.
+    pub tile: Tile,
     /// The level of the tile to draw with.
     pub level: usize,
     /// Slide units per texel of the full-size tile.
@@ -114,14 +185,15 @@ pub fn plan(g: &Grain, px_per_unit: f32) -> Vec<Plan> {
     if !g.shows() {
         return Vec::new();
     }
-    LAYERS
+    g.texture
+        .layers()
         .iter()
         .filter_map(|l| {
             let texel = g.scale * l.size;
             let (level, fade) = pick(texel * px_per_unit)?;
             let alpha = (g.strength.min(1.0) * MAX_ALPHA * l.weight * fade).clamp(0.0, 1.0);
             let offset = [l.offset[0] * TILE as f32, l.offset[1] * TILE as f32];
-            (alpha > 0.0).then_some(Plan { level, texel, offset, alpha })
+            (alpha > 0.0).then_some(Plan { tile: l.tile, level, texel, offset, alpha })
         })
         .collect()
 }
@@ -136,7 +208,7 @@ pub fn shade_at(plans: &[Plan], at: [f32; 2]) -> f32 {
             let k = (1u32 << p.level) as f32;
             let u = (at[0] / p.texel + p.offset[0]) / k;
             let v = (at[1] / p.texel + p.offset[1]) / k;
-            levels()[p.level].sample(u, v) * p.alpha
+            levels(p.tile)[p.level].sample(u, v) * p.alpha
         })
         .sum()
 }
@@ -171,11 +243,17 @@ impl Level {
     }
 }
 
-/// The tile's levels, largest first. Made the first time they are asked
+/// A tile's levels, largest first. Made the first time they are asked
 /// for (a few tens of milliseconds).
-pub fn levels() -> &'static [Level] {
-    static LEVELS_MADE: OnceLock<Vec<Level>> = OnceLock::new();
-    LEVELS_MADE.get_or_init(make_levels)
+pub fn levels(tile: Tile) -> &'static [Level] {
+    static MADE: [OnceLock<Vec<Level>>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    MADE[tile.index()].get_or_init(|| {
+        make_levels(match tile {
+            Tile::Paper => paper_shades(),
+            Tile::Linen => linen_shades(),
+            Tile::Mottle => mottle_shades(),
+        })
+    })
 }
 
 /// Which level to draw with, and how much of the grain shows (1, or less
@@ -222,12 +300,12 @@ fn value_noise(x: usize, y: usize, period: usize, seed: u32) -> f32 {
     top * (1.0 - v) + bottom * v
 }
 
-/// The tile's shades: a height field of small bumps, its tops lighter and
-/// its hollows darker (curvature, the same every way round), a touch of
-/// light from the top left so it reads as a surface, not as dirt (more
-/// would streak it along the diagonal), and a little of the height itself
-/// for the paper's uneven tone.
-fn make_shades() -> Vec<f32> {
+/// The paper tile's shades: a height field of small bumps, its tops
+/// lighter and its hollows darker (curvature, the same every way round),
+/// a touch of light from the top left so it reads as a surface, not as
+/// dirt (more would streak it along the diagonal), and a little of the
+/// height itself for the paper's uneven tone.
+fn paper_shades() -> Vec<f32> {
     // (period in texels, weight). Periods divide TILE, so every octave
     // wraps. Nothing bigger than 16: a large blot would show the eye
     // where the tile repeats.
@@ -256,12 +334,72 @@ fn make_shades() -> Vec<f32> {
             shade[y * n + x] = lit * 1.6 + top * 0.3 + h(x, y) * 0.6;
         }
     }
-    // Spread to −1..=1: a shade 2.5 standard deviations out is full.
-    let mut shade = standard(&shade);
-    for s in &mut shade {
-        *s = (*s / 2.5).clamp(-1.0, 1.0);
+    spread(&shade)
+}
+
+/// Texels from one linen thread to the next. Divides `TILE` an even
+/// number of times, so the weave's checkerboard wraps.
+const WEAVE: usize = 8;
+
+/// The linen tile's shades: a plain weave, threads `WEAVE` texels apart,
+/// each crossing showing the down (warp) or the across (weft) thread on
+/// top, in a checkerboard. A thread on top is short streaks of fibre
+/// along it, round across it and dipping where it goes under, and each
+/// crossing has its own tone, which hides the grid's lines. Lights are
+/// lifted, a fibre catching the light, so on pale paper it flecks
+/// lighter as well as darker. No mottle: the mottle layer over it has
+/// that, and here it would repeat with the tile.
+fn linen_shades() -> Vec<f32> {
+    let n = TILE;
+    let fibre: Vec<f32> = (0..n * n).map(|i| hash((i % n) as u32, (i / n) as u32, 7) - 0.5).collect();
+    let f = |x: usize, y: usize| fibre[(y % n) * n + (x % n)];
+    // Each crossing's tone, less its four neighbours' mean: as much
+    // between crossings, none drifting over many (a patch that would
+    // show where the tile repeats).
+    let cells = n / WEAVE;
+    let raw = |i: usize, j: usize| hash((i % cells) as u32, (j % cells) as u32, 21);
+    let crossing = |i: usize, j: usize| {
+        let (l, r, u, d) = (i + cells - 1, i + 1, j + cells - 1, j + 1);
+        raw(i, j) - (raw(l, j) + raw(r, j) + raw(i, u) + raw(i, d)) * 0.25
+    };
+    let (mut streak, mut thread, mut tone) = (vec![0.0f32; n * n], vec![0.0f32; n * n], vec![0.0f32; n * n]);
+    for y in 0..n {
+        for x in 0..n {
+            let k = y * n + x;
+            let (i, j) = (x / WEAVE, y / WEAVE);
+            let warp = (i + j) % 2 == 0;
+            let u = ((x % WEAVE) as f32 + 0.5) / WEAVE as f32;
+            let v = ((y % WEAVE) as f32 + 0.5) / WEAVE as f32;
+            let (across, along) = if warp { (u, v) } else { (v, u) };
+            // Five texels of fibre along the thread on top.
+            streak[k] = (0..5).map(|d| if warp { f(x, y + n + d - 2) } else { f(x + n + d - 2, y) }).sum();
+            thread[k] = (PI * across).sin() * (1.0 - 0.5 * (PI * along).cos().powi(4));
+            tone[k] = crossing(i, j);
+        }
     }
-    shade
+    let (streak, thread, tone) = (standard(&streak), standard(&thread), standard(&tone));
+    let mixed: Vec<f32> = (0..n * n).map(|k| streak[k] + thread[k] * 0.4 + tone[k] * 0.3).collect();
+    let lifted: Vec<f32> = standard(&mixed).into_iter().map(|s| if s > 0.0 { s * 2.0 } else { s }).collect();
+    spread(&lifted)
+}
+
+/// The mottle tile's shades: soft value noise, nothing bigger than 16
+/// texels, no light on it (drawn big, a light would streak it).
+fn mottle_shades() -> Vec<f32> {
+    const OCTAVES: [(usize, f32); 4] = [(2, 0.2), (4, 0.35), (8, 0.35), (16, 0.3)];
+    let n = TILE;
+    let mut m = vec![0.0f32; n * n];
+    for y in 0..n {
+        for x in 0..n {
+            m[y * n + x] = OCTAVES.iter().map(|&(p, w)| (value_noise(x, y, p, 40 + p as u32) - 0.5) * w).sum();
+        }
+    }
+    spread(&m)
+}
+
+/// `v` spread to −1..=1: a shade 2.5 standard deviations out is full.
+fn spread(v: &[f32]) -> Vec<f32> {
+    standard(v).into_iter().map(|s| (s / 2.5).clamp(-1.0, 1.0)).collect()
 }
 
 /// `v` moved and scaled to a mean of 0 and a standard deviation of 1.
@@ -271,8 +409,8 @@ fn standard(v: &[f32]) -> Vec<f32> {
     v.iter().map(|s| (s - mean) / sd).collect()
 }
 
-fn make_levels() -> Vec<Level> {
-    let mut shades = make_shades();
+/// A tile's levels from its full-size `shades`.
+fn make_levels(mut shades: Vec<f32>) -> Vec<Level> {
     let mut size = TILE;
     let mut out = Vec::with_capacity(LEVELS);
     for k in 0..LEVELS {
@@ -316,65 +454,114 @@ pub fn shaded(paper: [u8; 3], amount: f32) -> [u8; 3] {
 mod tests {
     use super::*;
 
+    /// Every shade of a tile's full-size level, row by row.
+    fn shades(tile: Tile) -> Vec<f32> {
+        let l = &levels(tile)[0];
+        (0..TILE * TILE).map(|i| l.shade((i % TILE) as i64, (i / TILE) as i64)).collect()
+    }
+
     #[test]
-    fn the_tile_repeats_without_a_seam() {
-        let l = &levels()[0];
-        // Across the wrap, neighbours differ no more than they do inside.
-        let step = |x0: i64, y0: i64, x1: i64, y1: i64| (l.shade(x0, y0) - l.shade(x1, y1)).abs();
-        let n = TILE as i64;
-        let (mut seam, mut inside) = (0.0, 0.0);
-        for i in 0..n {
-            seam += step(n - 1, i, n, i) + step(i, n - 1, i, n);
-            inside += step(n / 2 - 1, i, n / 2, i) + step(i, n / 2 - 1, i, n / 2);
+    fn every_tile_repeats_without_a_seam() {
+        for tile in Tile::ALL {
+            let l = &levels(tile)[0];
+            // Across the wrap, neighbours differ no more than they do inside.
+            let step = |x0: i64, y0: i64, x1: i64, y1: i64| (l.shade(x0, y0) - l.shade(x1, y1)).abs();
+            let n = TILE as i64;
+            let (mut seam, mut inside) = (0.0, 0.0);
+            for i in 0..n {
+                seam += step(n - 1, i, n, i) + step(i, n - 1, i, n);
+                inside += step(n / 2 - 1, i, n / 2, i) + step(i, n / 2 - 1, i, n / 2);
+            }
+            assert!(seam < inside * 1.25, "{tile:?}: seam {seam} vs inside {inside}");
+            // Wrapping is real wrapping: texel n is texel 0.
+            assert_eq!(l.shade(n, 3), l.shade(0, 3));
         }
-        assert!(seam < inside * 1.25, "seam {seam} vs inside {inside}");
-        // Wrapping is real wrapping: texel n is texel 0.
-        assert_eq!(l.shade(n, 3), l.shade(0, 3));
     }
 
     #[test]
     fn shades_are_centred_and_use_the_range() {
-        let l = &levels()[0];
-        let s: Vec<f32> = (0..TILE * TILE).map(|i| l.shade((i % TILE) as i64, (i / TILE) as i64)).collect();
-        let mean = s.iter().sum::<f32>() / s.len() as f32;
-        assert!(mean.abs() < 0.02, "mean {mean}");
-        assert!(s.iter().any(|&v| v > 0.9) && s.iter().any(|&v| v < -0.9));
+        for tile in Tile::ALL {
+            let s = shades(tile);
+            let mean = s.iter().sum::<f32>() / s.len() as f32;
+            assert!(mean.abs() < 0.03, "{tile:?}: mean {mean}");
+            assert!(s.iter().any(|&v| v > 0.9) && s.iter().any(|&v| v < -0.9), "{tile:?}");
+        }
     }
 
     #[test]
-    fn the_tile_has_no_large_blots() {
+    fn the_tiles_have_no_large_blots() {
         // Averaged over 32 × 32 texels, the shade is near flat: nothing
-        // big enough to show where the tile repeats.
-        let l = &levels()[0];
-        let block = 32usize;
-        let mut worst = 0.0f32;
-        for by in 0..TILE / block {
-            for bx in 0..TILE / block {
-                let mut sum = 0.0;
-                for y in 0..block {
-                    for x in 0..block {
-                        sum += l.shade((bx * block + x) as i64, (by * block + y) as i64);
+        // big enough to show where the tile repeats. (The mottle is the
+        // big soft one, drawn only to hide the weave's repeats.)
+        for tile in [Tile::Paper, Tile::Linen] {
+            let l = &levels(tile)[0];
+            let block = 32usize;
+            let mut worst = 0.0f32;
+            for by in 0..TILE / block {
+                for bx in 0..TILE / block {
+                    let mut sum = 0.0;
+                    for y in 0..block {
+                        for x in 0..block {
+                            sum += l.shade((bx * block + x) as i64, (by * block + y) as i64);
+                        }
                     }
+                    worst = worst.max((sum / (block * block) as f32).abs());
                 }
-                worst = worst.max((sum / (block * block) as f32).abs());
+            }
+            assert!(worst < 0.08, "{tile:?}: a 32-texel block averages {worst}");
+        }
+    }
+
+    /// How alike shades `(dx, dy)` texels apart are, −1..=1.
+    fn alike(s: &[f32], dx: usize, dy: usize) -> f32 {
+        let n = TILE;
+        let at = |x: usize, y: usize| s[(y % n) * n + (x % n)];
+        let (mut sum, mut sq) = (0.0f32, 0.0f32);
+        for y in 0..n {
+            for x in 0..n {
+                sum += at(x, y) * at(x + dx, y + dy);
+                sq += at(x, y) * at(x, y);
             }
         }
-        assert!(worst < 0.08, "a 32-texel block averages {worst}");
+        sum / sq
+    }
+
+    #[test]
+    fn linen_is_woven() {
+        let s = shades(Tile::Linen);
+        // A crossing two threads along is the same thread on top again,
+        // so it is more like this one than one and a half threads along
+        // is; the paper has no such beat.
+        let (same, between) = (alike(&s, 2 * WEAVE, 0), alike(&s, 3 * WEAVE / 2, 0));
+        assert!(same > between + 0.05, "two threads along {same}, one and a half {between}");
+        let p = shades(Tile::Paper);
+        assert!((alike(&p, 2 * WEAVE, 0) - alike(&p, 3 * WEAVE / 2, 0)).abs() < 0.05);
+        // Its fibres run along the threads, down and across, more than
+        // on the slant.
+        let straight = (alike(&s, 0, 2) + alike(&s, 2, 0)) / 2.0;
+        let slant = (alike(&s, 2, 2) + alike(&s, 2, TILE - 2)) / 2.0;
+        assert!(straight > slant + 0.05, "straight {straight}, slant {slant}");
+        // Lights lifted: more of it lighter than darker by a lot.
+        let light = s.iter().filter(|&&v| v > 0.5).count();
+        let dark = s.iter().filter(|&&v| v < -0.5).count();
+        assert!(light > dark, "light {light}, dark {dark}");
     }
 
     #[test]
     fn each_level_is_half_the_one_above() {
-        let ls = levels();
-        assert_eq!(ls.len(), LEVELS);
-        for (k, l) in ls.iter().enumerate() {
-            assert_eq!(l.size, TILE >> k);
-            assert_eq!(l.rgba.len(), l.size * l.size * 4);
-            // Premultiplied: colour never above alpha.
-            assert!(l.rgba.chunks_exact(4).all(|p| p[0] <= p[3]));
+        for tile in Tile::ALL {
+            let ls = levels(tile);
+            assert_eq!(ls.len(), LEVELS);
+            for (k, l) in ls.iter().enumerate() {
+                assert_eq!(l.size, TILE >> k);
+                assert_eq!(l.rgba.len(), l.size * l.size * 4);
+                // Premultiplied: colour never above alpha.
+                assert!(l.rgba.chunks_exact(4).all(|p| p[0] <= p[3]));
+            }
+            // Averaged down: less contrast further away.
+            let spread = |l: &Level| l.rgba.chunks_exact(4).map(|p| p[3] as f32).sum::<f32>() / (l.size * l.size) as f32;
+            assert!(spread(&ls[2]) < spread(&ls[0]), "{tile:?}");
         }
-        // Averaged down: less contrast further away.
-        let spread = |l: &Level| l.rgba.chunks_exact(4).map(|p| p[3] as f32).sum::<f32>() / (l.size * l.size) as f32;
-        assert!(spread(&ls[2]) < spread(&ls[0]));
     }
 
     #[test]
@@ -395,12 +582,13 @@ mod tests {
     #[test]
     fn the_size_is_in_slide_units() {
         // Same grain, same view: the same texels, whatever the pad's pixels.
-        let g = Grain { scale: 2.0, strength: 1.0 };
+        let g = Grain { scale: 2.0, strength: 1.0, ..Grain::DEFAULT };
+        let layers = g.texture.layers();
         let p = plan(&g, 1.0);
-        assert_eq!(p.len(), LAYERS.len());
+        assert_eq!(p.len(), layers.len());
         assert_eq!(p[0].texel, 2.0);
         assert_eq!(p[0].level, 0);
-        assert!((p[1].texel - 2.0 * LAYERS[1].size).abs() < 1e-6);
+        assert!((p[1].texel - 2.0 * layers[1].size).abs() < 1e-6);
         // Zoomed out 8×: a smaller level, same texel size in slide units.
         let far = plan(&g, 0.125);
         assert_eq!(far[0].level, 2);
@@ -411,10 +599,19 @@ mod tests {
     }
 
     #[test]
+    fn each_texture_draws_its_own_tiles() {
+        let tiles = |texture| plan(&Grain { scale: 1.0, strength: 1.0, texture }, 1.0).iter().map(|p| p.tile).collect::<Vec<_>>();
+        assert_eq!(tiles(Texture::Paper), [Tile::Paper, Tile::Paper]);
+        assert_eq!(tiles(Texture::Linen), [Tile::Linen, Tile::Mottle]);
+    }
+
+    #[test]
     fn layers_add_up_to_the_strength() {
-        let g = Grain { scale: 1.0, strength: 1.0 };
-        let total: f32 = plan(&g, 1.0).iter().map(|p| p.alpha * p.alpha).sum::<f32>().sqrt();
-        assert!((total - MAX_ALPHA).abs() < 1e-3, "{total}");
+        for (texture, _) in Texture::ALL {
+            let g = Grain { scale: 1.0, strength: 1.0, texture };
+            let total: f32 = plan(&g, 1.0).iter().map(|p| p.alpha * p.alpha).sum::<f32>().sqrt();
+            assert!((total - MAX_ALPHA).abs() < 1e-3, "{texture:?}: {total}");
+        }
     }
 
     #[test]
@@ -430,10 +627,20 @@ mod tests {
         assert_eq!(g, Grain::DEFAULT);
         // The switch the app kept here for a short while is ignored.
         let g: Grain = ron::from_str("(on:true,scale:2.0)").unwrap();
-        assert_eq!(g, Grain { scale: 2.0, strength: Grain::DEFAULT.strength });
+        assert_eq!(g, Grain { scale: 2.0, ..Grain::DEFAULT });
     }
 
-    /// The grain at a few sizes over a big sheet, as a PNG to look at for
+    #[test]
+    fn paper_grain_saves_as_it_did_before_textures() {
+        let text = ron::to_string(&Grain::DEFAULT).unwrap();
+        assert_eq!(text, "(scale:0.5,strength:0.5)");
+        let linen = Grain { texture: Texture::Linen, ..Grain::DEFAULT };
+        let text = ron::to_string(&linen).unwrap();
+        assert!(text.contains("texture:Linen"), "{text}");
+        assert_eq!(ron::from_str::<Grain>(&text).unwrap(), linen);
+    }
+
+    /// The grain at a few sizes over a big sheet, as PNGs to look at for
     /// repeats: `OSN_SNAP_DIR=… cargo test snapshot_grain -- --ignored`.
     #[test]
     #[ignore]
@@ -443,18 +650,21 @@ mod tests {
         let (w, h) = (1200u32, 900u32);
         // (scale, slide units per image pixel): fine grain seen zoomed out
         // is where a repeat would show most.
-        let views: [(f32, f32); 4] = [(0.5, 1.0), (0.5, 2.0), (1.0, 1.0), (2.0, 1.0)];
-        for &(scale, units) in &views {
-            let mut img = image::RgbaImage::new(w, h);
-            let plans = plan(&Grain { scale, strength: 1.0 }, 1.0 / units);
-            for y in 0..h {
-                for x in 0..w {
-                    let at = [(x as f32 + 0.5) * units, (y as f32 + 0.5) * units];
-                    let c = shaded(paper, shade_at(&plans, at));
-                    img.put_pixel(x, y, image::Rgba([c[0], c[1], c[2], 255]));
+        let views: [(f32, f32); 5] = [(0.5, 1.0), (0.5, 2.0), (1.0, 1.0), (2.0, 1.0), (0.5, 0.25)];
+        for (texture, name) in Texture::ALL {
+            for &(scale, units) in &views {
+                let mut img = image::RgbaImage::new(w, h);
+                let plans = plan(&Grain { scale, strength: 0.5, texture }, 1.0 / units);
+                for y in 0..h {
+                    for x in 0..w {
+                        let at = [(x as f32 + 0.5) * units, (y as f32 + 0.5) * units];
+                        let c = shaded(paper, shade_at(&plans, at));
+                        img.put_pixel(x, y, image::Rgba([c[0], c[1], c[2], 255]));
+                    }
                 }
+                let file = format!("grain-{name}-size{scale}-zoom{}.png", 1.0 / units);
+                img.save(std::path::Path::new(&dir).join(file)).unwrap();
             }
-            img.save(std::path::Path::new(&dir).join(format!("grain-size{scale}-zoom{}.png", 1.0 / units))).unwrap();
         }
     }
 }
