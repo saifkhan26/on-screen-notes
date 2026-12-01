@@ -448,11 +448,14 @@ impl OnScreenNotesApp {
                 pen_events,
                 &press_log::Gates { drag_pans, space_held, editable, pen_owns_pointer, toolbar_clicked, canvas_rect },
             );
-            self.drag_pan(ctx, pen_events, client_origin, drag_pans, space_held, editable, pen_owns_pointer, toolbar_clicked, canvas_rect);
+            // While a slide window is being picked, no press draws.
+            if !self.picking_window(ctx, pen_events) {
+                self.drag_pan(ctx, pen_events, client_origin, drag_pans, space_held, editable, pen_owns_pointer, toolbar_clicked, canvas_rect);
 
-            self.dispatch_pen(ctx, pen_events, client_origin, drag_pans, editable, canvas_rect);
+                self.dispatch_pen(ctx, pen_events, client_origin, drag_pans, editable, canvas_rect);
 
-            self.dispatch_mouse(ctx, client_origin, drag_pans, pen_owns_pointer, editable, toolbar_clicked, canvas_rect);
+                self.dispatch_mouse(ctx, client_origin, drag_pans, pen_owns_pointer, editable, toolbar_clicked, canvas_rect);
+            }
             self.press_log_after(press);
 
             self.middle_button_pan(ctx, space_held);

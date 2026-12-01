@@ -210,6 +210,8 @@ pub struct OnScreenNotesApp {
     /// The window-cycle key was pressed: in which window (`None`, the
     /// main one), and forward or back. Done after every window's frame.
     window_cycle: Option<(Option<WindowKind>, bool)>,
+    /// Waiting for a click on the slide window this should show in.
+    window_pick: Option<second::OpenTarget>,
     /// Where the main window's canvas is, for the slide window's frame:
     /// a selection dragged out of the window lands there.
     main_canvas: Option<MainCanvas>,
@@ -617,6 +619,7 @@ impl OnScreenNotesApp {
             last_window: 0,
             window_close: false,
             window_cycle: None,
+            window_pick: None,
             main_canvas: None,
             main_select: None,
             pin_to_open: None,

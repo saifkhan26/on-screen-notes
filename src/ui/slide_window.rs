@@ -428,6 +428,75 @@ pub fn paint_background(ctx: &egui::Context, tint: Color32) {
     theme::paint_window(&ctx.layer_painter(egui::LayerId::background()), ctx.screen_rect(), tint, square_corners(ctx));
 }
 
+/// What the main window's banner asks for while a slide window is being
+/// picked.
+pub enum PickChoice {
+    /// Open it in a new window instead.
+    NewWindow,
+    Cancel,
+}
+
+/// While a slide window is being picked for `what` ("slide 3"): a banner
+/// along the main window's bottom (clear of the bars under the toolbar,
+/// above the toasts) saying so, with a new window or cancel on offer.
+pub fn pick_banner(ctx: &egui::Context, what: &str) -> Option<PickChoice> {
+    let mut choice = None;
+    egui::Area::new(egui::Id::new("osn_window_pick_banner"))
+        .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -72.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            theme::card_frame().inner_margin(egui::Margin::symmetric(10.0, 6.0)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(format!("Click the slide window to show {what} in"));
+                    ui.label(egui::RichText::new("Esc cancels").small().color(theme::TEXT_MUTED));
+                    if ui.button("New window").on_hover_text("Show it in a window of its own (or hold Shift when opening)").clicked() {
+                        choice = Some(PickChoice::NewWindow);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        choice = Some(PickChoice::Cancel);
+                    }
+                });
+            });
+        });
+    choice
+}
+
+/// While a slide window is being picked for `what`: this window, lit up
+/// over everything in it, saying a click shows `what` here. True when it
+/// was clicked.
+pub fn pick_overlay(ctx: &egui::Context, what: &str) -> bool {
+    let rect = ctx.screen_rect();
+    let mut clicked = false;
+    egui::Area::new(egui::Id::new("osn_window_pick"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(rect.min)
+        .constrain(false)
+        .show(ctx, |ui| {
+            let (rect, response) = ui.allocate_exact_size(rect.size(), egui::Sense::click());
+            let hot = response.hovered();
+            let accent = theme::accent();
+            let fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), if hot { 70 } else { 36 });
+            ui.painter().rect_filled(rect, Rounding::same(theme::WINDOW_ROUNDING), fill);
+            ui.painter().rect_stroke(rect.shrink(1.5), Rounding::same(theme::WINDOW_ROUNDING), egui::Stroke::new(3.0, accent));
+            // The words on a card, readable over any slide.
+            let title = ui.painter().layout_no_wrap(format!("Show {what} here"), egui::FontId::proportional(20.0), theme::TEXT_PRIMARY);
+            let hint = ui.painter().layout_no_wrap("Click this window — Esc cancels".to_string(), egui::FontId::proportional(13.0), theme::TEXT_MUTED);
+            let w = title.size().x.max(hint.size().x) + 32.0;
+            let h = title.size().y + hint.size().y + 26.0;
+            let card = egui::Rect::from_center_size(rect.center(), Vec2::new(w, h));
+            ui.painter().rect_filled(card, Rounding::same(theme::CARD_ROUNDING), theme::GLASS_FILL);
+            let top = card.min.y + 10.0;
+            ui.painter().galley(egui::pos2(card.center().x - title.size().x * 0.5, top), title.clone(), theme::TEXT_PRIMARY);
+            ui.painter().galley(egui::pos2(card.center().x - hint.size().x * 0.5, top + title.size().y + 6.0), hint, theme::TEXT_MUTED);
+            if hot {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            clicked = response.clicked();
+        });
+    clicked
+}
+
 /// The slide is still being read.
 pub fn opening(ctx: &egui::Context) {
     egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
