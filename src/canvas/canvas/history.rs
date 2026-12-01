@@ -4,10 +4,32 @@
 use super::*;
 
 impl Canvas {
+    /// Undo `entry` as if it were the last step. Returns what redoes it.
+    pub fn undo_entry(&mut self, entry: UndoEntry) -> Option<UndoEntry> {
+        let n = self.redo_log.len();
+        self.undo_log.push(entry);
+        self.undo();
+        if self.redo_log.len() > n { self.redo_log.pop() } else { None }
+    }
+
+    /// Redo `entry` as if it were the next step. Returns what undoes it.
+    pub fn redo_entry(&mut self, entry: UndoEntry) -> Option<UndoEntry> {
+        let n = self.undo_log.len();
+        self.redo_log.push(entry);
+        self.redo();
+        if self.undo_log.len() > n { self.undo_log.pop() } else { None }
+    }
+
     pub fn undo(&mut self) {
         let Some(entry) = self.undo_log.pop() else { return };
         self.dirty = true;
         match entry {
+            // Without the manager the pins cannot change: the edit only
+            // (`CanvasManager::undo_active` does both).
+            UndoEntry::Pins(inner, _) => {
+                let back = inner.and_then(|e| self.undo_entry(*e));
+                self.redo_log.push(UndoEntry::Pins(back.map(Box::new), Box::default()));
+            }
             UndoEntry::StrokeAdded(li) => {
                 if let Some(layer) = self.layers.get_mut(li) {
                     if let Some(s) = layer.strokes.pop() {
@@ -155,6 +177,10 @@ impl Canvas {
         let Some(entry) = self.redo_log.pop() else { return };
         self.dirty = true;
         match entry {
+            UndoEntry::Pins(inner, _) => {
+                let back = inner.and_then(|e| self.redo_entry(*e));
+                self.undo_log.push(UndoEntry::Pins(back.map(Box::new), Box::default()));
+            }
             UndoEntry::StrokeAdded(li) => self.undo_log.push(UndoEntry::StrokeAdded(li)),
             UndoEntry::ShapeAdded(li)  => self.undo_log.push(UndoEntry::ShapeAdded(li)),
             UndoEntry::StrokeErased(li, i, s) => {

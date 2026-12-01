@@ -123,6 +123,10 @@ pub struct SelectState {
     /// Resizing keeps the selection's proportions (the settings' switch,
     /// on by default), pushed in by the app.
     pub keep_proportions: bool,
+    /// The selection only moves, with no handles to resize or turn it:
+    /// other things are picked with it (the pins window's pins), which
+    /// move along. Pushed in by the app each frame.
+    pub move_only: bool,
     /// What the selection being moved can line up with, taken when the
     /// move began.
     guides: Option<Guides>,
@@ -418,6 +422,9 @@ impl SelectState {
             }
         }
         out.objects = self.object_corners(layer, &m);
+        if self.move_only {
+            return out;
+        }
 
         let mid = |a: [f32; 2], b: [f32; 2]| [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
         let corners = [(-1, -1), (1, -1), (1, 1), (-1, 1)];
@@ -572,6 +579,12 @@ impl SelectState {
             Some(Gesture::Move { .. }) if self.guides_on => self.make_guides(canvas),
             _ => None,
         };
+    }
+
+    /// Move without the smart guides: something the guides do not know
+    /// (the pins window's pins) moves along.
+    pub fn drop_guides(&mut self) {
+        self.guides = None;
     }
 
     /// The guides while they apply: switched on, and Alt not held.

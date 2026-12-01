@@ -144,14 +144,24 @@ impl OnScreenNotesApp {
                 say(self, msg.to_string());
             }
             K::SlideWindow => {
-                if self.running == Some(WindowKind::Slide) {
-                    // Pressed in the slide window: it closes.
+                if matches!(self.running, Some(WindowKind::Slide(_))) {
+                    // Pressed in a slide window: it closes.
                     self.window_close = true;
-                } else if self.slide_window.is_some() {
-                    self.slide_window = None;
+                } else if !self.slide_windows.is_empty() {
+                    // Pressed elsewhere: the one used last closes.
+                    let last = self.last_window;
+                    let at = self.slide_windows.iter().position(|s| s.win.id() == last).unwrap_or(self.slide_windows.len() - 1);
+                    self.slide_windows.remove(at);
                 } else {
-                    self.slide_window = Some(ui::slide_window::SlideWindow::new(self.canvases.active_index(), &self.config));
+                    self.open_slide_window(ctx, self.canvases.active_index(), true);
                 }
+            }
+            // Once every window's frame is over (`cycle_window`): the
+            // order needs all of them.
+            K::CycleWindow(forward) => self.window_cycle = Some((self.running, forward)),
+            K::NewSlideWindow => {
+                // From a slide window: another on its slide.
+                self.open_slide_window(ctx, self.canvases.active_index(), true);
             }
             K::SlideWindowRegion => self.begin_window_region(),
             K::NewLayer => {
@@ -171,15 +181,15 @@ impl OnScreenNotesApp {
                 }
             }
             K::PinGoToSlide => {
-                if let Some(id) = self.ws.pin_tool.selected {
+                if let Some(id) = self.ws.pin_tool.one() {
                     let area = self.overlay_cache.canvas_rect(ctx).size();
                     self.open_pin_slide(id, area);
                 }
             }
             K::PinThisSlideOnly => {
-                if let Some(id) = self.ws.pin_tool.selected {
+                if let Some(&id) = self.ws.pin_tool.selected.first() {
                     if let Some(local) = self.canvases.pinned().iter().find(|p| p.pin.id == id).map(|p| p.pin.local) {
-                        self.set_pin_local(id, !local);
+                        self.set_picked_pins_local(!local);
                     }
                 } else if selecting && self.selection_pinned() {
                     // Pinned objects selected where they are: their pins.
@@ -188,11 +198,17 @@ impl OnScreenNotesApp {
                 }
             }
             K::Nudge(px) => {
+                // The way it looks: a flipped view moves it the other
+                // way on the slide.
+                let d = self.ws.view_flip.delta(egui::vec2(px[0], px[1]));
+                // Picked pins move along (in the pins window, with ink).
+                let pins = !self.ws.pin_tool.selected.is_empty() && self.ws.tool.kind == crate::tools::ToolKind::Select;
+                let steps = self.canvases.undo_steps();
                 if selecting && self.may_edit() {
-                    // The way it looks: a flipped view moves it the
-                    // other way on the slide.
-                    let d = self.ws.view_flip.delta(egui::vec2(px[0], px[1]));
                     self.nudge_selection([d.x, d.y], ctx.pixels_per_point());
+                }
+                if pins && self.canvases.active_editable() {
+                    self.nudge_pins([d.x, d.y], ctx.pixels_per_point(), steps);
                 }
             }
             K::ZoomToFit => self.zoom_to_fit(ctx),
@@ -293,8 +309,7 @@ impl OnScreenNotesApp {
             C::RestoreSlide => self.restore_deleted_slide(),
             C::Undo | C::Redo => {
                 if self.may_edit() {
-                    let c = self.canvases.active_mut();
-                    if cmd == C::Undo { c.undo() } else { c.redo() }
+                    if cmd == C::Undo { self.canvases.undo_active() } else { self.canvases.redo_active() }
                     self.ws.restyle_run = None;
                     self.ws.nudge_run = None;
                 }

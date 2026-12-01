@@ -1512,6 +1512,140 @@ impl CanvasManager {
         true
     }
 
+    /// Undo the last step on the active slide (the pins board, in the
+    /// pins window). A step that changed pins puts them back too.
+    pub fn undo_active(&mut self) {
+        self.step_active(true);
+    }
+
+    /// Redo the step undone last on the active slide.
+    pub fn redo_active(&mut self) {
+        self.step_active(false);
+    }
+
+    fn step_active(&mut self, undo: bool) {
+        self.ensure_loaded(self.active);
+        let i = self.active;
+        let Some(c) = self.canvases.get_mut(i).and_then(Option::as_mut) else { return };
+        let top = if undo { c.undo_log.last() } else { c.redo_log.last() };
+        if !matches!(top, Some(canvas::UndoEntry::Pins(..))) {
+            if undo { c.undo() } else { c.redo() }
+            return;
+        }
+        let entry = if undo { c.undo_log.pop() } else { c.redo_log.pop() };
+        let Some(canvas::UndoEntry::Pins(inner, change)) = entry else { return };
+        // Only an edit made with the pins flags the slide for saving: pin
+        // places are kept in `pins.ron`.
+        let back_inner = inner.and_then(|e| if undo { c.undo_entry(*e) } else { c.redo_entry(*e) });
+        let back = self.apply_pin_change(*change);
+        let Some(c) = self.canvases.get_mut(i).and_then(Option::as_mut) else { return };
+        let other = if undo { &mut c.redo_log } else { &mut c.undo_log };
+        other.push(canvas::UndoEntry::Pins(back_inner.map(Box::new), Box::new(back)));
+    }
+
+    /// Put pins back as `ch` says: places, order, and pins taken apart or
+    /// made again from their objects. Returns what puts them back again.
+    pub fn apply_pin_change(&mut self, ch: pins::PinChange) -> pins::PinChange {
+        let mut back = pins::PinChange::default();
+        for p in ch.places {
+            if let Some(now) = self.pins.place(p.id) {
+                back.places.push(now);
+            }
+            if let Some(pin) = self.pins.get_mut(p.id) {
+                *pin = p;
+            }
+        }
+        if let Some(order) = ch.order {
+            back.order = Some(self.pins.order());
+            self.pins.set_order(&order);
+        }
+        for t in ch.tags {
+            if t.on {
+                if self.repin(&t) {
+                    back.tags.push(pins::PinTag { on: false, ..t });
+                }
+            } else if let Some(tag) = self.pin_tag(t.id) {
+                if self.unpin(t.id) {
+                    back.tags.push(tag);
+                }
+            }
+        }
+        self.refresh_pins();
+        back
+    }
+
+    /// What makes pin `id` again once it is taken apart: its objects and
+    /// their box.
+    pub fn pin_tag(&self, id: u64) -> Option<pins::PinTag> {
+        let (slide, members, bounds) = self.pins.found(id)?;
+        Some(pins::PinTag { id, slide, members: members.to_vec(), bounds, on: true })
+    }
+
+    /// Pin `t.members` of slide `t.slide` as pin `t.id` again (an undo
+    /// step there), if they are still those objects and in no pin.
+    fn repin(&mut self, t: &pins::PinTag) -> bool {
+        let Some(c) = self.canvases.get_mut(t.slide).and_then(Option::as_mut) else { return false };
+        let mut layers: Vec<usize> = t.members.iter().map(|m| m.layer).collect();
+        layers.sort_unstable();
+        layers.dedup();
+        let mut lists = Vec::new();
+        let mut bb: Option<[f32; 4]> = None;
+        for &li in &layers {
+            let Some(layer) = c.layers.get(li) else { return false };
+            let (mut strokes, mut shapes) = (Vec::new(), Vec::new());
+            for m in t.members.iter().filter(|m| m.layer == li) {
+                let free = match m.obj {
+                    hit::ObjRef::Stroke(k) => layer.strokes.get(k).map(|s| s.pin == 0),
+                    hit::ObjRef::Shape(k) => layer.shapes.get(k).map(|s| s.pin() == 0),
+                };
+                if free != Some(true) {
+                    return false;
+                }
+                match m.obj {
+                    hit::ObjRef::Stroke(k) => strokes.push(k),
+                    hit::ObjRef::Shape(k) => shapes.push(k),
+                }
+            }
+            strokes.sort_unstable();
+            shapes.sort_unstable();
+            if let Some(b) = pins::objects_bounds(layer, &strokes, &shapes) {
+                bb = Some(bb.map_or(b, |a| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]));
+            }
+            lists.push((li, strokes, shapes));
+        }
+        // The same objects: they have not moved since.
+        let same = bb.is_some_and(|b| b.iter().zip(t.bounds).all(|(x, y)| (x - y).abs() <= 1e-3 * (1.0 + y.abs())));
+        if !same {
+            return false;
+        }
+        for (li, strokes, shapes) in lists {
+            c.set_pin(li, &strokes, &shapes, t.id);
+        }
+        c.dirty = true;
+        self.refresh_pins();
+        true
+    }
+
+    /// Keep `change` (what puts pins back) as one undo step of the active
+    /// slide or pins board, with the edit of it made since its undo
+    /// history was `steps_before` long (ink moved with the pins) folded
+    /// in. Recording it alone is no edit of the slide: nothing is saved
+    /// for it.
+    pub fn record_pins(&mut self, change: pins::PinChange, steps_before: usize) {
+        if change.is_empty() {
+            return;
+        }
+        let Some(c) = self.canvases.get_mut(self.active).and_then(Option::as_mut) else { return };
+        let inner = if c.undo_log.len() > steps_before { c.undo_log.pop().map(Box::new) } else { None };
+        c.undo_log.push(canvas::UndoEntry::Pins(inner, Box::new(change)));
+        c.redo_log.clear();
+    }
+
+    /// How long the active slide's undo history is: for `record_pins`.
+    pub fn undo_steps(&self) -> usize {
+        self.canvases.get(self.active).and_then(Option::as_ref).map_or(0, |c| c.undo_log.len())
+    }
+
     /// Move to the previous canvas. Wraps to the last when at the first
     /// (going-backwards is symmetrical: the user explicitly asked to leave
     /// the first sheet, so wrap them to the most recent one).
@@ -2918,6 +3052,108 @@ mod pin_tests {
     }
 
     #[test]
+    fn the_pins_window_has_no_edge() {
+        let mut m = CanvasManager::for_tests(vec![slide()]);
+        let id = m.pin_objects(0, &[0], &[], [0.0, 0.0], false).expect("pinned");
+        m.pin_board().get_mut(id).unwrap().center = [5000.0, -300.0];
+        m.set_pin_area([800.0, 600.0]);
+        m.set_pins_away(true);
+        assert_eq!(m.window_pins()[0].pin.center, [5000.0, -300.0], "where it was put, far past the canvas area");
+        assert!(m.enter_board([0.0, 0.0], 1.0, false).is_some());
+        assert_eq!(m.pinned()[0].pin.center, [5000.0, -300.0]);
+        m.leave_view();
+    }
+
+    #[test]
+    fn a_pin_moved_in_the_pins_window_comes_back_with_undo_and_saves_no_slide() {
+        let mut m = CanvasManager::for_tests(vec![slide()]);
+        let id = m.pin_objects(0, &[0], &[], [0.0, 0.0], false).expect("pinned");
+        m.set_pins_away(true);
+        let was = m.pin_board().place(id).unwrap();
+        m.canvases[0].as_mut().unwrap().dirty = false;
+        assert!(m.enter_board([0.0, 0.0], 1.0, false).is_some());
+        if let Some(c) = m.canvases[m.active].as_mut() {
+            c.dirty = false;
+        }
+        let steps = m.undo_steps();
+        m.pin_board().get_mut(id).unwrap().center = [400.0, 400.0];
+        m.record_pins(pins::PinChange { places: vec![was], ..Default::default() }, steps);
+        assert_eq!(m.undo_steps(), steps + 1, "one step");
+        m.undo_active();
+        assert_eq!(m.pin_board().place(id), Some(was), "back where it was");
+        m.redo_active();
+        assert_eq!(m.pin_board().place(id).unwrap().center, [400.0, 400.0], "and moved again");
+        assert!(!m.active().dirty, "only pins.ron changes");
+        m.leave_view();
+        assert!(!m.canvases[0].as_ref().unwrap().dirty);
+    }
+
+    #[test]
+    fn ink_moved_with_pins_is_one_step_with_them() {
+        let mut m = CanvasManager::for_tests(vec![slide()]);
+        let id = m.pin_objects(0, &[0], &[], [0.0, 0.0], false).expect("pinned");
+        m.set_pins_away(true);
+        let was = m.pin_board().place(id).unwrap();
+        assert!(m.enter_board([0.0, 0.0], 1.0, false).is_some());
+        m.edit_active(|c| c.layers[0].shapes.push(line(5.0)));
+        let steps = m.undo_steps();
+        m.edit_active(|c| c.transform_objects(0, &[], &[0], &affine::Affine::translate([50.0, 0.0])));
+        m.pin_board().get_mut(id).unwrap().center[0] += 50.0;
+        m.record_pins(pins::PinChange { places: vec![was], ..Default::default() }, steps);
+        assert_eq!(m.undo_steps(), steps + 1, "the ink's step folded into the pins'");
+        let moved = format!("{:?}", m.active().layers[0].shapes[0]);
+        m.undo_active();
+        assert_eq!(m.pin_board().place(id), Some(was));
+        assert_ne!(format!("{:?}", m.active().layers[0].shapes[0]), moved, "the ink went back too");
+        m.redo_active();
+        assert_eq!(format!("{:?}", m.active().layers[0].shapes[0]), moved);
+        assert_eq!(m.pin_board().place(id).unwrap().center[0], was.center[0] + 50.0);
+        m.leave_view();
+    }
+
+    #[test]
+    fn unpinning_in_the_pins_window_is_undone_there() {
+        let mut m = CanvasManager::for_tests(vec![slide(), slide()]);
+        let id = m.pin_objects(0, &[0], &[1], [0.0, 0.0], false).expect("pinned");
+        m.set_pins_away(true);
+        m.go_to(1);
+        assert!(m.enter_board([0.0, 0.0], 1.0, false).is_some());
+        let tag = m.pin_tag(id).expect("its objects");
+        assert!(m.unpin(id));
+        assert!(m.window_pins().is_empty());
+        let steps = m.undo_steps();
+        m.record_pins(pins::PinChange { tags: vec![tag], ..Default::default() }, steps);
+        m.undo_active();
+        assert_eq!(m.window_pins().len(), 1, "pinned again");
+        assert_eq!(m.window_pins()[0].pin.id, id, "the same pin, at its place");
+        m.redo_active();
+        assert!(m.window_pins().is_empty(), "unpinned again");
+        m.undo_active();
+        // Objects changed meanwhile are not taken back into the pin.
+        assert!(m.unpin(id));
+        let tag = pins::PinTag { bounds: [0.0, 0.0, 1.0, 1.0], ..m.pin_tag(id).unwrap_or(pins::PinTag { id, slide: 0, members: Vec::new(), bounds: [0.0; 4], on: true }) };
+        let back = m.apply_pin_change(pins::PinChange { tags: vec![tag], ..Default::default() });
+        assert!(back.tags.is_empty() && m.window_pins().is_empty());
+        m.leave_view();
+    }
+
+    #[test]
+    fn pins_change_order_and_back() {
+        let mut m = CanvasManager::for_tests(vec![slide()]);
+        let a = m.pin_objects(0, &[], &[0], [0.0, 0.0], false).expect("pinned");
+        let b = m.pin_objects(0, &[], &[1], [0.0, 0.0], false).expect("pinned");
+        let order = m.pin_board().order();
+        m.pin_board().bring(&[a], true);
+        assert_eq!(m.pin_board().order().last(), Some(&a));
+        m.pin_board().bring(&[a], false);
+        assert_eq!(m.pin_board().order().first(), Some(&a));
+        let back = m.apply_pin_change(pins::PinChange { order: Some(order.clone()), ..Default::default() });
+        assert_eq!(m.pin_board().order(), order);
+        assert!(back.order.is_some());
+        assert!(order.contains(&b));
+    }
+
+    #[test]
     fn the_pins_board_is_worked_on_like_a_slide_and_put_back() {
         let mut m = CanvasManager::for_tests(vec![slide(), slide()]);
         m.go_to(1);
@@ -3156,7 +3392,7 @@ mod pin_tests {
         crate::canvas::render::render_pins(&mut pinned.as_mut(), &m.pinned(), 1.0, None);
         assert_eq!(pinned.pixel(50, 50).unwrap().alpha(), 255);
         let mut tool = crate::canvas::pins::PinTool::default();
-        assert_eq!(tool.press([50.0, 50.0], &m.pinned()), crate::canvas::pins::Press::Took);
+        assert_eq!(tool.press([50.0, 50.0], &m.pinned(), false), crate::canvas::pins::Press::Took { fresh: true });
     }
 }
 

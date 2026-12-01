@@ -308,11 +308,11 @@ fn slide_row(
     // The board it was opened from, if it remembers it.
     let board = manager.slide(i).and_then(|c| c.board.as_ref()).and_then(|b| b.path.file_name()).map(|n| n.to_string_lossy().into_owned());
     response.context_menu(|ui| {
-        if ui.button("Open in a window").clicked() {
+        if ui.button("Open in a window").on_hover_text("In the slide window used last; hold Shift for another window").clicked() {
             action = Some(SlideAction::OpenWindow(i));
             ui.close_menu();
         }
-        if ui.button("Open a part in a window…").on_hover_text("Drag a box on the slide: the slide window shows that part").clicked() {
+        if ui.button("Open a part in a window…").on_hover_text("Drag a box on the slide: the slide window used last shows that part; hold Shift as you let go for another window").clicked() {
             action = Some(SlideAction::OpenRegion(i));
             ui.close_menu();
         }

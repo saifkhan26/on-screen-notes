@@ -27,9 +27,10 @@
 //! cache (see `OverlayCache::slide_textures`).
 //!
 //! On Windows the overlay owns the window, so it always sits above the
-//! overlay without being always-on-top. A borderless, see-through,
-//! always-on-top window can end up never taking focus (see `main.rs`), so
-//! "On top" is the user's choice, off at first.
+//! overlay. Every window opens "On top" too, above every other app's
+//! window; its ⋯ menu turns that off. (A borderless, see-through,
+//! always-on-top window can end up never taking focus, `main.rs` warns:
+//! turning "On top" off is the way out if one does.)
 
 use crate::canvas::canvas::Canvas;
 use crate::canvas::CanvasManager;
@@ -53,12 +54,18 @@ const EDGE: f32 = 6.0;
 /// Frames to look for the window's handle after it opens.
 const FIND_FRAMES: u32 = 120;
 /// The window's size when it first opens on a slide, and the least it
-/// can be made, in points.
+/// can be made, in points: as wide as its bar, which wraps if made
+/// narrower still on a pins window, whose bar is shorter.
 const START_SIZE: Vec2 = Vec2::new(1040.0, 680.0);
-pub const MIN_SIZE: Vec2 = Vec2::new(580.0, 240.0);
+pub const MIN_SIZE: Vec2 = Vec2::new(320.0, 180.0);
+
+/// Numbers for slide windows, each its own viewport.
+static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// The open slide window: which slide it shows and how.
 pub struct SlideWindow {
+    /// This window's number, unique for the run: its viewport.
+    id: u64,
     slide: usize,
     /// Where the slide's `(0, 0)` sits from the canvas area's top-left,
     /// and its scale — like `Canvas::pan` / `zoom`, but this window's.
@@ -77,7 +84,8 @@ pub struct SlideWindow {
     /// popped out over a region; `None` for the usual size, wherever the
     /// system puts it. Asked for on opening only: moves and resizes stick.
     place: Option<egui::Rect>,
-    /// Stay above every other window, not only the overlay.
+    /// Stay above every other window, not only the overlay. On when the
+    /// window opens.
     on_top: bool,
     /// Looking only: no edits here until the user unlocks it. Every
     /// window opens locked; showing another slide or region keeps it as
@@ -135,6 +143,7 @@ impl SlideWindow {
     /// A window on slide `slide`, fitted to it.
     pub fn new(slide: usize, _cfg: &crate::config::AppConfig) -> Self {
         Self {
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             slide,
             pan: [0.0; 2],
             zoom: 1.0,
@@ -142,7 +151,7 @@ impl SlideWindow {
             fit_whole: false,
             region: None,
             place: None,
-            on_top: false,
+            on_top: true,
             locked: true,
             lock_told: false,
             notice: None,
@@ -164,14 +173,15 @@ impl SlideWindow {
     /// The viewport this window is drawn in.
     pub fn viewport(&self) -> egui::ViewportId {
         if self.pins {
-            Self::pins_viewport_id()
+            egui::ViewportId::from_hash_of("osn_pins_window")
         } else {
-            Self::viewport_id()
+            egui::ViewportId::from_hash_of(("osn_slide_window", self.id))
         }
     }
 
-    pub fn pins_viewport_id() -> egui::ViewportId {
-        egui::ViewportId::from_hash_of("osn_pins_window")
+    /// This window's number, unique for the run.
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// A window popped out over `region` of slide `slide` (slide units):
@@ -231,10 +241,6 @@ impl SlideWindow {
         self.pen.busy()
     }
 
-    pub fn viewport_id() -> egui::ViewportId {
-        egui::ViewportId::from_hash_of("osn_slide_window")
-    }
-
     /// The window's native handle, 0 until it is known.
     pub fn hwnd(&self) -> isize {
         self.hwnd
@@ -278,16 +284,18 @@ impl SlideWindow {
 impl SlideWindow {
     /// The window's viewport: no frame, see-through, owned by the overlay
     /// (see `find_handle`). The same every frame, so the user's moves
-    /// and resizes stick; size and place count on opening only.
+    /// and resizes stick; size and place count on opening only. It has a
+    /// taskbar button and shows in Alt+Tab, like any window: Windows
+    /// leaves a window off Alt+Tab when it is taken off the taskbar.
     pub fn builder(&self, manager: &CanvasManager) -> egui::ViewportBuilder {
-        // Not shown on the window; Alt+Tab and the handle search use it.
+        // Not shown on the window; Alt+Tab, the taskbar and the handle
+        // search use it.
         let title = if self.pins { PINS_TITLE.to_string() } else { format!("Slide {}", slide_label(manager, self.slide)) };
         let mut builder = egui::ViewportBuilder::default()
             .with_title(title)
             .with_decorations(false)
             .with_transparent(true)
             .with_resizable(true)
-            .with_taskbar(false)
             .with_inner_size(self.place.map_or(START_SIZE, |r| r.size()))
             .with_min_inner_size(MIN_SIZE)
             .with_window_level(if self.on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal });
@@ -396,13 +404,17 @@ impl SlideWindow {
     }
 
     /// The window exists once its viewport was shown: find its handle and
-    /// hand it to the overlay (`owner`), which keeps it above itself.
-    pub fn find_handle(&mut self, owner: isize) {
+    /// hand it to the overlay (`owner`), which keeps it above itself and
+    /// lends it its icon, for Alt+Tab and the taskbar.
+    /// `known` are the other windows' handles: of several slide windows,
+    /// the new one is the one not known yet.
+    pub fn find_handle(&mut self, owner: isize, known: &[isize]) {
         if self.hwnd == 0 && self.find_tries < FIND_FRAMES && owner != 0 {
             self.find_tries += 1;
-            self.hwnd = crate::platform::own_window_titled(if self.pins { PINS_TITLE } else { "Slide " }, owner);
+            self.hwnd = crate::platform::own_window_titled(if self.pins { PINS_TITLE } else { "Slide " }, owner, known);
             if self.hwnd != 0 {
                 crate::platform::set_owner(self.hwnd, owner);
+                crate::platform::copy_icons(owner, self.hwnd);
                 // Rounded corners, like the overlay and any Windows 11 window.
                 crate::platform::round_corners(self.hwnd);
             }
@@ -428,8 +440,8 @@ pub fn opening(ctx: &egui::Context) {
 /// resize it and, while its UI shows, the card. False when the card's
 /// close was clicked.
 ///
-/// The card shows the tool in use and the palette (`palette`, as the
-/// toolbar has it; right-click edits a slot): the window has no toolbar.
+/// The card shows the tool in use and the drawing colour, with the
+/// toolbar's `palette` a click away: the window has no toolbar.
 /// Returns whether it stays open and the colour clicked, if one was.
 pub fn chrome(
     ctx: &egui::Context,
@@ -437,7 +449,7 @@ pub fn chrome(
     manager: &CanvasManager,
     card_shown: bool,
     tool: &crate::tools::ActiveTool,
-    palette: &mut [[u8; 4]],
+    palette: &[[u8; 4]],
     parts: &mut crate::config::SlideWindowUi,
 ) -> (bool, Option<[u8; 4]>) {
     resize_edges(ctx);
@@ -515,11 +527,14 @@ fn slide_text(ui: &mut egui::Ui, rect: egui::Rect, manager: &CanvasManager, i: u
     ui.painter().galley(pos, galley, colour);
 }
 
-/// Which slide: a toolbar-style button with the slide's number and name,
-/// opening a list of slides drawn like the slide panel's rows. The slide
-/// picked, if one was.
+/// Width of the bar's slide button: the number and a chevron.
+const PICKER_BTN_W: f32 = 52.0;
+
+/// Which slide: a toolbar-style button with the slide's number, opening
+/// a list of slides drawn like the slide panel's rows. The slide picked,
+/// if one was.
 fn slide_picker(ui: &mut egui::Ui, current: usize, manager: &CanvasManager) -> Option<usize> {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(PICKER_W, BTN), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(PICKER_BTN_W, BTN), egui::Sense::click());
     let popup = ui.make_persistent_id("osn_slide_window_picker");
     let open = ui.memory(|m| m.is_popup_open(popup));
     let bg = if open {
@@ -530,10 +545,19 @@ fn slide_picker(ui: &mut egui::Ui, current: usize, manager: &CanvasManager) -> O
         Color32::TRANSPARENT
     };
     ui.painter().rect_filled(rect, Rounding::same(BTN_ROUND), bg);
-    let text_rect = egui::Rect::from_min_max(egui::pos2(rect.min.x + 8.0, rect.min.y), egui::pos2(rect.max.x - 22.0, rect.max.y));
-    slide_text(ui, text_rect, manager, current, theme::TEXT_PRIMARY);
-    chevron_down(ui, egui::Rect::from_center_size(egui::pos2(rect.max.x - 12.0, rect.center().y), Vec2::splat(8.0)));
-    let response = response.on_hover_text("Choose the slide to show");
+    ui.painter().text(
+        egui::pos2(rect.min.x + 18.0, rect.center().y),
+        egui::Align2::CENTER_CENTER,
+        (current + 1).to_string(),
+        egui::FontId::proportional(14.0),
+        theme::TEXT_PRIMARY,
+    );
+    chevron_down(ui, egui::Rect::from_center_size(egui::pos2(rect.max.x - 13.0, rect.center().y), Vec2::splat(8.0)));
+    let tip = match manager.name(current) {
+        "" => format!("Slide {} — choose the slide to show", current + 1),
+        name => format!("Slide {} · {name} — choose the slide to show", current + 1),
+    };
+    let response = response.on_hover_text(tip);
     if response.clicked() {
         ui.memory_mut(|m| m.toggle_popup(popup));
     }
@@ -564,94 +588,58 @@ fn chevron_down(ui: &mut egui::Ui, r: egui::Rect) {
     ui.painter().line_segment([pts[1], pts[2]], stroke);
 }
 
-/// The window's bar along the top, styled like the main toolbar: a grip
-/// to move the window, the tool in use and the colours, which slide, the
-/// lock, Pins, how it is fitted, "On top", close. Whether it stays open
-/// (false once its close was clicked), and a colour clicked.
+/// The window's bar along the top, styled like the main toolbar and kept
+/// small, so the window can be: a grip to move the window, the tool in
+/// use, the drawing colour (a click shows the palette), which slide, the
+/// lock, a menu with the rest (fit, zoom, on top, what shows), close.
+/// Whether it stays open (false once its close was clicked), and a colour
+/// picked.
 fn card(
     ctx: &egui::Context,
     win: &mut SlideWindow,
     manager: &CanvasManager,
     tool: &crate::tools::ActiveTool,
-    palette: &mut [[u8; 4]],
+    palette: &[[u8; 4]],
     parts: &mut crate::config::SlideWindowUi,
 ) -> (bool, Option<[u8; 4]>) {
     let mut open = true;
     let mut picked = None;
     egui::Area::new(egui::Id::new(BAR_ID))
-        .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 10.0))
+        .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 8.0))
         .show(ctx, |ui| {
-            theme::card_frame().show(ui, |ui| {
-                // One row when there is room; a narrow window wraps it.
-                ui.set_max_width((ctx.screen_rect().width() - 40.0).max(200.0));
+            theme::card_frame().inner_margin(egui::Margin::same(5.0)).show(ui, |ui| {
+                // One row when there is room; a very narrow window wraps it.
+                ui.set_max_width((ctx.screen_rect().width() - 16.0).max(BTN * 3.0));
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
+                    ui.spacing_mut().item_spacing.x = 2.0;
                     grip(ui);
-                    // The tool in use and the colours, as the toolbar
-                    // shows them.
                     crate::ui::toolbar::active_tool(ui, tool);
-                    ui.add_space(4.0);
-                    let mut colour = tool.color;
-                    for (i, slot) in palette.iter_mut().enumerate() {
-                        let (edited, _) = crate::ui::toolbar::colour_swatch(ui, &mut colour, *slot, i, None);
-                        *slot = edited;
-                    }
-                    if colour != tool.color {
-                        picked = Some(colour);
-                    }
-                    ui.add_space(8.0);
-                    if win.pins {
-                        // No slide to step through while the pins show.
-                        // As wide as the arrows and the picker, so the
-                        // card keeps its size.
-                        let (rect, _) = ui.allocate_exact_size(Vec2::new(2.0 * BTN + 6.0 + PICKER_W, BTN), egui::Sense::hover());
-                        let text = egui::Pos2::new(rect.min.x + 8.0, rect.center().y);
-                        ui.painter().text(text, egui::Align2::LEFT_CENTER, "Pins", egui::FontId::proportional(14.0), theme::TEXT_PRIMARY);
-                    } else {
+                    picked = colour_button(ui, tool.color, palette);
+                    if !win.pins {
                         // The window has no slide panel: this picks.
                         let count = manager.count();
                         let prev = egui::Image::new(egui::include_image!("../../assets/icons/chevron-left.svg"));
                         if icon_btn(ui, prev, "Previous slide", win.slide > 0) {
                             win.set_slide(win.slide - 1);
                         }
+                        if let Some(i) = slide_picker(ui, win.slide, manager) {
+                            win.set_slide(i);
+                        }
                         let next = egui::Image::new(egui::include_image!("../../assets/icons/chevron-right.svg"));
                         if icon_btn(ui, next, "Next slide", win.slide + 1 < count) {
                             win.set_slide(win.slide + 1);
-                        }
-                        if let Some(i) = slide_picker(ui, win.slide, manager) {
-                            win.set_slide(i);
                         }
                     }
                     let lock = egui::Image::new(egui::include_image!("../../assets/icons/lock.svg"));
                     let tip = if win.locked {
                         "Locked — this window is for looking: a drag pans, nothing changes here. Click to edit in it"
                     } else {
-                        "Unlocked — the toolbar's tool works here. Click to lock it again"
+                        "Unlocked — the tools work here. Click to lock it again"
                     };
                     if toggle_btn(ui, lock, win.locked, tip) {
                         win.locked = !win.locked;
                     }
-                    ui.add_space(8.0);
-                    let fit_tip = if win.pins {
-                        "Fit the pins and the board's ink to the window"
-                    } else if win.region.is_some() {
-                        "Back to the region this window was opened on"
-                    } else {
-                        "Fit the slide to the window"
-                    };
-                    if text_btn(ui, "Fit", fit_tip, false) {
-                        win.fit_pending = true;
-                    }
-                    if win.region.is_some() && !win.pins && text_btn(ui, "All", "Fit the whole slide. Fit goes back to the region", false) {
-                        win.fit_pending = true;
-                        win.fit_whole = true;
-                    }
-                    ui.label(egui::RichText::new(zoom_label(win.zoom)).color(theme::TEXT_MUTED));
-                    ui.add_space(8.0);
-                    if text_btn(ui, "On top", "Keep this window above every other window, not only the overlay", win.on_top) {
-                        win.on_top = !win.on_top;
-                    }
-                    view_menu(ui, parts);
+                    more_menu(ui, win, parts);
                     if close_btn(ui) {
                         open = false;
                     }
@@ -661,12 +649,12 @@ fn card(
     (open, picked)
 }
 
-/// The View menu: which parts of its UI the window shows. Kept in the
-/// config, so a window opened later looks the same.
-fn view_menu(ui: &mut egui::Ui, parts: &mut crate::config::SlideWindowUi) {
-    let popup = ui.make_persistent_id("osn_slide_window_view");
+/// The drawing colour as one dot; a click opens the palette under it.
+/// The colour picked there, if one was. Slots are edited on the main
+/// toolbar (right-click a colour there).
+fn colour_button(ui: &mut egui::Ui, colour: [u8; 4], palette: &[[u8; 4]]) -> Option<[u8; 4]> {
+    let popup = ui.make_persistent_id("osn_slide_window_palette");
     let open = ui.memory(|m| m.is_popup_open(popup));
-    let eye = egui::Image::new(egui::include_image!("../../assets/icons/eye.svg"));
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(BTN), egui::Sense::click());
     let bg = if open {
         theme::on_fill()
@@ -676,24 +664,99 @@ fn view_menu(ui: &mut egui::Ui, parts: &mut crate::config::SlideWindowUi) {
         Color32::TRANSPARENT
     };
     ui.painter().rect_filled(rect, Rounding::same(BTN_ROUND), bg);
-    let icon = rect.shrink(rect.width() * 0.22);
-    eye.tint(theme::TEXT_PRIMARY).fit_to_exact_size(icon.size()).paint_at(ui, icon);
-    let response = response.on_hover_text("What this window shows — Tab hides all of it");
+    colour_dot(ui, rect.center(), colour, false);
+    let response = response.on_hover_text("Drawing colour — click for the palette");
     if response.clicked() {
         ui.memory_mut(|m| m.toggle_popup(popup));
     }
-    egui::popup_below_widget(ui, popup, &response, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
-        ui.set_min_width(250.0);
-        ui.label(egui::RichText::new("Show in this window").small().color(theme::TEXT_MUTED));
+    let mut picked = None;
+    theme::popup_below(ui, popup, &response, false, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for &slot in palette {
+                let (rect, response) = ui.allocate_exact_size(Vec2::new(24.0, BTN), egui::Sense::click());
+                colour_dot(ui, rect.center(), slot, slot == colour || response.hovered());
+                if response.clicked() {
+                    picked = Some(slot);
+                }
+            }
+        });
+    });
+    if picked.is_some() {
+        ui.memory_mut(|m| m.close_popup());
+    }
+    picked
+}
+
+/// A colour as the toolbar's swatches show it: a round dot, ringed when
+/// `ring` (picked or hovered), with a hairline when too dark to see.
+fn colour_dot(ui: &egui::Ui, centre: egui::Pos2, colour: [u8; 4], ring: bool) {
+    let c = Color32::from_rgba_unmultiplied(colour[0], colour[1], colour[2], colour[3]);
+    let painter = ui.painter();
+    painter.circle_filled(centre, 7.0, c);
+    if c.r().max(c.g()).max(c.b()) < 60 {
+        painter.circle_stroke(centre, 7.0, egui::Stroke::new(1.0, theme::HAIRLINE));
+    }
+    if ring {
+        painter.circle_stroke(centre, 9.75, egui::Stroke::new(1.5, theme::TEXT_PRIMARY));
+    }
+}
+
+/// The ⋯ menu: fitting, the zoom, "On top", and which parts of its UI the
+/// window shows (kept in the config, so a window opened later looks the
+/// same).
+fn more_menu(ui: &mut egui::Ui, win: &mut SlideWindow, parts: &mut crate::config::SlideWindowUi) {
+    let popup = ui.make_persistent_id("osn_slide_window_more");
+    let open = ui.memory(|m| m.is_popup_open(popup));
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(BTN), egui::Sense::click());
+    let bg = if open {
+        theme::on_fill()
+    } else if response.hovered() {
+        theme::HOVER
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, Rounding::same(BTN_ROUND), bg);
+    for dx in [-5.0, 0.0, 5.0] {
+        ui.painter().circle_filled(rect.center() + Vec2::new(dx, 0.0), 1.6, theme::TEXT_PRIMARY);
+    }
+    let response = response.on_hover_text("Fit, zoom, on top, and what this window shows");
+    if response.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup));
+    }
+    theme::popup_below(ui, popup, &response, true, |ui| {
+        ui.set_width(250.0);
+        ui.horizontal(|ui| {
+            let fit_tip = if win.pins {
+                "Fit the pins and the board's ink to the window"
+            } else if win.region.is_some() {
+                "Back to the region this window was opened on"
+            } else {
+                "Fit the slide to the window"
+            };
+            if text_btn(ui, "Fit", fit_tip, false) {
+                win.fit_pending = true;
+            }
+            if win.region.is_some() && !win.pins && text_btn(ui, "All", "Fit the whole slide. Fit goes back to the region", false) {
+                win.fit_pending = true;
+                win.fit_whole = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(egui::RichText::new(zoom_label(win.zoom)).color(theme::TEXT_MUTED));
+            });
+        });
+        theme::setting_row(ui, "On top", Some("Above every window, not only the overlay"), |ui| theme::switch(ui, &mut win.on_top));
+        theme::section(ui, "Show in this window");
         let mut layers = !parts.hide_layers;
-        if ui.checkbox(&mut layers, "Layer panel").changed() {
+        if theme::setting_row(ui, "Layer panel", None, |ui| theme::switch(ui, &mut layers)).changed() {
             parts.hide_layers = !layers;
         }
         let mut media = !parts.hide_media_bars;
-        if ui.checkbox(&mut media, "Video and GIF controls").changed() {
+        if theme::setting_row(ui, "Video and GIF controls", None, |ui| theme::switch(ui, &mut media)).changed() {
             parts.hide_media_bars = !media;
         }
-        ui.checkbox(&mut parts.bar_autohide, "Hide this bar until the pointer nears the top");
+        theme::setting_row(ui, "Hide this bar", Some("Until the pointer nears the top"), |ui| theme::switch(ui, &mut parts.bar_autohide));
+        ui.label(egui::RichText::new("Tab hides all of it").small().color(theme::TEXT_FAINT));
     });
 }
 
@@ -962,6 +1025,7 @@ mod tests {
         let cfg = crate::config::AppConfig::default();
         let mut w = SlideWindow::new(0, &cfg);
         assert!(w.locked());
+        assert!(w.on_top && SlideWindow::pins_window(&cfg).on_top, "and on top, slide and pins windows alike");
         let p = SlideWindow::popped_out(0, [0.0; 4], egui::Rect::from_min_size(egui::Pos2::ZERO, MIN_SIZE), [0.0; 2], 1.0, &cfg);
         assert!(p.locked(), "a pop-out too");
         w.locked = false;

@@ -763,6 +763,7 @@ fn help_sections(keys: &ParsedHotkeys) -> Vec<HelpSection> {
             ("Ctrl+Tab: in order / recent", c.toggle_slide_order),
             ("Slide window open / close", c.slide_window),
             ("Slide window on a box",    c.slide_window_region),
+            ("Another slide window",     c.new_slide_window),
             ("New layer",                c.new_layer),
             ("Delete layer",             c.delete_layer),
             ("Pin: go to its slide",     c.pin_go_to_slide),
@@ -860,6 +861,7 @@ fn fixed_help_sections(keys: &ParsedHotkeys) -> Vec<HelpSection> {
         ("Slides", vec![
             ("Previous / next (adds one at the end)", k2(c.prev_canvas, c.next_canvas)),
             ("Previous / next, wrapping",   k2(c.cycle_prev_slide, c.cycle_next_slide)),
+            ("Next / previous window",      k2(c.next_window, c.prev_window)),
             ("First / last",                k2(c.first_slide, c.last_slide)),
             ("Name the slide",              k(c.rename_slide)),
             ("Lock / unlock",               k(c.lock_slide)),

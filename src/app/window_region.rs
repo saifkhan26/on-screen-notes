@@ -1,9 +1,10 @@
-//! The slide window on part of a slide: a box dragged on the canvas
+//! A slide window on part of a slide: a box dragged on the canvas
 //! (`BoxFor::SlideWindow`, read by `capture::update_region_select`) or
-//! the selection. With no window open it pops out over that part, at the
-//! canvas's zoom, so the part looks lifted off the canvas. A window
-//! already open stays where it is and shows that part, fitted. Either way
-//! the window keeps the part as its region: Fit goes back to it.
+//! the selection. The slide window used last stays where it is and shows
+//! that part, fitted. With none open, or Shift held, a new one pops out
+//! over that part, at the canvas's zoom, so the part looks lifted off the
+//! canvas. Either way the window keeps the part as its region: Fit goes
+//! back to it.
 
 use super::*;
 
@@ -53,12 +54,15 @@ impl OnScreenNotesApp {
     }
 
     /// Show `region` of the active slide (slide units) in the slide
-    /// window; on the canvas it is at `on_screen` (points).
+    /// window used last, or a new one with Shift held; on the canvas it
+    /// is at `on_screen` (points).
     fn open_region(&mut self, ctx: &egui::Context, region: [f32; 4], on_screen: egui::Rect) {
         let idx = self.canvases.active_index();
-        if let Some(win) = self.slide_window.as_mut() {
-            win.aim(idx, region);
-            ctx.send_viewport_cmd_to(ui::slide_window::SlideWindow::viewport_id(), egui::ViewportCommand::Focus);
+        let new = ctx.input(|i| i.modifiers.shift);
+        if let Some(s) = self.last_slide_window().filter(|_| !new) {
+            s.win.aim(idx, region);
+            let vp = s.win.viewport();
+            ctx.send_viewport_cmd_to(vp, egui::ViewportCommand::Focus);
             return;
         }
         let canvas_rect = self.overlay_cache.canvas_rect(ctx);
@@ -71,6 +75,7 @@ impl OnScreenNotesApp {
         // Through the window the slide sits where it does on the canvas,
         // at the same size.
         let pan = [canvas_rect.min.x + c.pan[0] - local.min.x, canvas_rect.min.y + c.pan[1] - local.min.y];
-        self.slide_window = Some(ui::slide_window::SlideWindow::popped_out(idx, region, local.translate(origin), pan, c.zoom, &self.config));
+        let win = ui::slide_window::SlideWindow::popped_out(idx, region, local.translate(origin), pan, c.zoom, &self.config);
+        self.add_slide_window(win);
     }
 }

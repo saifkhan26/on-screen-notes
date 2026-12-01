@@ -62,11 +62,15 @@ impl OnScreenNotesApp {
             // the pin, and so does unpinning it some other way (an undo).
             if self.ws.tool.kind != crate::tools::ToolKind::Select || !self.canvases.active_editable() {
                 self.ws.pin_tool.clear();
-            } else if let Some(id) = self.ws.pin_tool.selected {
-                if !self.canvases.pinned().iter().any(|p| p.pin.id == id) {
-                    self.ws.pin_tool.clear();
-                }
+            } else if !self.ws.pin_tool.selected.is_empty() {
+                let pinned = self.canvases.pinned();
+                self.ws.pin_tool.retain(|id| pinned.iter().any(|p| p.pin.id == id));
             }
+            // In the pins window pins and ink picked together only move
+            // together: no handles on either.
+            let mixed = self.canvases.on_board() && !self.ws.pin_tool.selected.is_empty() && !self.ws.tool.select.sel.is_empty();
+            self.ws.tool.select.move_only = mixed;
+            self.ws.pin_tool.no_handles = mixed;
             let (prev_color, prev_size) = (self.ws.tool.color, self.ws.tool.size);
             let prev_text_box = self.ws.tool.text_box;
             let text_selected = !self.selected_text().is_empty();
@@ -191,9 +195,12 @@ impl OnScreenNotesApp {
                     e.known = index.into_iter().map(|t| (t.tag, t.objects)).collect();
                     e.from_post = from_post.clone();
                 }
+                // In the pins window, pins picked with the ink arrange
+                // with it.
+                let with_pins = if self.canvases.on_board() { self.ws.pin_tool.selected.len() } else { 0 };
                 match ui::arrange_bar::show(
                     ctx,
-                    selected_count,
+                    selected_count + with_pins,
                     pinned,
                     pin_local,
                     &self.canvases,
@@ -317,7 +324,8 @@ impl OnScreenNotesApp {
                 &self.media,
                 &self.media_filter,
                 ui::overlay::PinMarks {
-                    selected: self.ws.pin_tool.selected,
+                    selected: &self.ws.pin_tool.selected,
+                    handles: !self.ws.pin_tool.no_handles,
                     outlines: self.ws.ui_visible && self.ws.tool.kind == crate::tools::ToolKind::Select,
                 },
                 self.config.dim_unselected,
@@ -344,7 +352,7 @@ impl OnScreenNotesApp {
             }
             let media_selected = if self.ws.tool.kind == crate::tools::ToolKind::Select {
                 ui::media_controls::selected_media(self.canvases.active(), &self.ws.tool.select.sel)
-                    .or_else(|| self.ws.pin_tool.selected.and_then(|id| ui::media_controls::pinned_media(&pinned, id)))
+                    .or_else(|| self.ws.pin_tool.one().and_then(|id| ui::media_controls::pinned_media(&pinned, id)))
             } else {
                 None
             };
@@ -381,7 +389,7 @@ impl OnScreenNotesApp {
                             let c = self.canvases.active();
                             c.layers.get(c.active_layer).is_some_and(|l| crate::tools::hop::inside_group(l, &self.ws.tool.select.sel).is_some())
                         },
-                        pin: self.ws.pin_tool.selected.is_some() && self.ws.tool.kind == crate::tools::ToolKind::Select,
+                        pin: !self.ws.pin_tool.selected.is_empty() && self.ws.tool.kind == crate::tools::ToolKind::Select,
                         palette: &self.config.palette,
                         slides: (0..self.canvases.count()).map(|i| self.canvases.name(i).to_string()).collect(),
                         active_slide: self.canvases.active_index(),

@@ -18,8 +18,8 @@ impl OnScreenNotesApp {
         }
         let f = now / want;
         self.canvases.scale_views(f);
-        for w in [self.slide_window.as_mut(), self.pins_window.as_mut()].into_iter().flatten() {
-            w.scale_view(f);
+        for s in self.seconds_mut() {
+            s.win.scale_view(f);
         }
         // A glide or a peek in flight was aimed at the old scale.
         self.ws.view_glide = None;

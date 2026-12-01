@@ -166,6 +166,14 @@ pub enum UndoEntry {
     LayerInserted(usize, usize),
     /// The layer at `.0` was moved to place `.1` (layer up / down).
     LayerReordered(usize, usize),
+    /// Pins changed in one step while this slide or the pins board was
+    /// being worked on (moved, resized, turned, put in another order,
+    /// unpinned): what puts them back, and the edit of this canvas made
+    /// in the same step (ink moved with them), undone with them. Only the
+    /// manager can apply the change (`CanvasManager::undo_active`); this
+    /// canvas's own `undo` undoes just the edit. Not saved, like the rest
+    /// of the history: pin places live in `pins.ron`.
+    Pins(Option<Box<UndoEntry>>, Box<crate::canvas::pins::PinChange>),
 }
 
 impl Default for Canvas {
@@ -309,11 +317,13 @@ impl Canvas {
                 out.insert(f.to_string());
             }
         };
-        for entry in self.undo_log.iter().chain(&self.redo_log) {
+        let mut entries: Vec<&UndoEntry> = self.undo_log.iter().chain(&self.redo_log).collect();
+        while let Some(entry) = entries.pop() {
             // No catch-all arm: a new entry kind that holds shapes must
             // be added here, or its videos could be deleted while an undo
             // still needs them.
             match entry {
+                UndoEntry::Pins(inner, _) => entries.extend(inner.as_deref()),
                 UndoEntry::ShapeErased(_, _, s) => add(s),
                 UndoEntry::Cleared(_, _, shapes) => shapes.iter().for_each(&mut add),
                 UndoEntry::ShapeReplaced(_, _, old, new) => {

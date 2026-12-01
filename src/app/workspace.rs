@@ -134,8 +134,12 @@ pub(super) struct Workspace {
     pub(super) media_ui: ui::media_controls::MediaUi,
     /// The Select tool's hold on pins (objects kept on screen, on their
     /// own slide or on every slide):
-    /// which one is selected, and the move / resize / turn in flight.
+    /// which are picked, and the move / resize / turn in flight.
     pub(super) pin_tool: crate::canvas::pins::PinTool,
+    /// In the pins window, the picked pins and the picked ink are moving
+    /// together, the Select tool carrying the gesture: the pins follow
+    /// it (`app::pins`).
+    pub(super) pins_follow: bool,
     /// The slide panel (bottom-left): which slide is being named.
     pub(super) slide_panel: ui::slide_panel::SlidePanel,
     /// The picture being drawn on, if any (`app::pad`).
@@ -190,6 +194,7 @@ impl Workspace {
             mouse_gesture: false,
             media_ui: ui::media_controls::MediaUi::new(),
             pin_tool: Default::default(),
+            pins_follow: false,
             slide_panel: Default::default(),
             pad: Default::default(),
             crop: Default::default(),

@@ -105,7 +105,7 @@ impl OnScreenNotesApp {
         let _ = write!(
             s,
             " | slide_window={} pinned_hwnd={:?} pin_picking={} overlay_visible={} ui_visible={}",
-            self.slide_window.is_some(), self.pinned_hwnd, self.pin_picking, self.overlay_visible, self.ws.ui_visible,
+            self.slide_windows.len(), self.pinned_hwnd, self.pin_picking, self.overlay_visible, self.ws.ui_visible,
         );
         ctx.input(|i| {
             let _ = write!(

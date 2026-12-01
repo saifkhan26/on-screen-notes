@@ -184,21 +184,22 @@ pub fn set_window_capture_excluded(hwnd_raw: isize, excluded: bool) {
 /// starts with `prefix`; 0 if none. eframe does not hand out the handles
 /// of the windows it makes for extra viewports, so the slide window is
 /// found by its title.
-pub fn own_window_titled(prefix: &str, except: isize) -> isize {
+pub fn own_window_titled(prefix: &str, except: isize, known: &[isize]) -> isize {
     use windows::Win32::Foundation::{BOOL, LPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowTextW, IsWindowVisible};
 
-    struct Search {
+    struct Search<'a> {
         prefix: Vec<u16>,
         except: isize,
+        known: &'a [isize],
         found: isize,
     }
     unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
         // SAFETY: `lparam` is the `Search` below, alive for the whole
         // enumeration, which runs on this thread.
         let s = unsafe { &mut *(lparam.0 as *mut Search) };
-        if hwnd.0 == s.except || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        if hwnd.0 == s.except || s.known.contains(&hwnd.0) || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
             return true.into();
         }
         let mut buf = [0u16; 128];
@@ -210,7 +211,7 @@ pub fn own_window_titled(prefix: &str, except: isize) -> isize {
         }
         true.into()
     }
-    let mut search = Search { prefix: prefix.encode_utf16().collect(), except, found: 0 };
+    let mut search = Search { prefix: prefix.encode_utf16().collect(), except, known, found: 0 };
     // SAFETY: `visit` only reads windows of this thread and writes to
     // `search`, which outlives the call.
     unsafe {
@@ -267,6 +268,27 @@ pub fn set_owner(hwnd: isize, owner: isize) {
     // window sets its owner.
     unsafe {
         SetWindowLongPtrW(HWND(hwnd), GWLP_HWNDPARENT, owner);
+    }
+}
+
+/// Give window `to` the icons window `from` has (big and small), as
+/// Alt+Tab and the taskbar show them. eframe sets the main window's icon
+/// itself; the windows it makes for other viewports get none.
+pub fn copy_icons(from: isize, to: isize) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, ICON_BIG, ICON_SMALL, WM_GETICON, WM_SETICON};
+    if from == 0 || to == 0 {
+        return;
+    }
+    for kind in [ICON_BIG, ICON_SMALL] {
+        // SAFETY: both are our own windows; the icon handle stays the main
+        // window's, which outlives the others (it owns them).
+        unsafe {
+            let icon = SendMessageW(HWND(from), WM_GETICON, WPARAM(kind as usize), LPARAM(0));
+            if icon.0 != 0 {
+                SendMessageW(HWND(to), WM_SETICON, WPARAM(kind as usize), LPARAM(icon.0));
+            }
+        }
     }
 }
 

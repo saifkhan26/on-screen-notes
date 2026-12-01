@@ -253,6 +253,9 @@ pub fn entries(cx: &Context) -> Vec<Entry> {
     add("Freeze the screen into a new layer", sl, c.freeze_frame, C::FreezeFrame);
     add("Open the slide window / close it", sl, c.slide_window, C::Key(K::SlideWindow));
     add("Show a part of the slide in the slide window (drag a box)", sl, c.slide_window_region, C::Key(K::SlideWindowRegion));
+    add("Open another slide window", sl, c.new_slide_window, C::Key(K::NewSlideWindow));
+    add("Go to the next window (main, slide windows, pins)", sl, c.next_window, C::Key(K::CycleWindow(true)));
+    add("Go to the previous window", sl, c.prev_window, C::Key(K::CycleWindow(false)));
     add("Fold / unfold the slide panel", sl, c.toggle_slide_panel, C::Key(K::ToggleSlidePanel));
     add("Every tag (find, rename, remove)", sl, c.tag_list, C::Key(K::TagList));
     add("Ctrl+Tab: slides in order / recently used", sl, c.toggle_slide_order, C::Key(K::ToggleSlideOrder));
