@@ -504,6 +504,10 @@ pub struct CanvasSection {
     #[serde(default)] pub slide_window: String,
     /// Drag a box on the canvas: the slide window shows that part.
     #[serde(default)] pub slide_window_region: String,
+    #[serde(default)] pub new_slide_window: String,
+    /// Focus the app's next window: main, slide windows, pins window.
+    #[serde(default = "d_next_window")] pub next_window: String,
+    #[serde(default = "d_prev_window")] pub prev_window: String,
     #[serde(default)] pub new_layer: String,
     /// The active layer goes, as with the layer panel's bin: asks first
     /// when it holds anything, and undo brings it back.
@@ -676,6 +680,9 @@ impl Default for CanvasSection {
             toggle_slide_order: String::new(),
             slide_window: String::new(),
             slide_window_region: String::new(),
+            new_slide_window: String::new(),
+            next_window: d_next_window(),
+            prev_window: d_prev_window(),
             new_layer: String::new(),
             delete_layer: String::new(),
             move_layer_up: String::new(),
@@ -706,6 +713,8 @@ fn d_prev_canvas()   -> String { "arrowleft".into() }
 fn d_next_canvas()   -> String { "arrowright".into() }
 fn d_cycle_next_slide() -> String { "ctrl+tab".into() }
 fn d_cycle_prev_slide() -> String { "ctrl+shift+tab".into() }
+fn d_next_window()   -> String { "ctrl+`".into() }
+fn d_prev_window()   -> String { "ctrl+shift+`".into() }
 fn d_first_slide()   -> String { "home".into() }
 fn d_last_slide()    -> String { "end".into() }
 fn d_rename_slide()  -> String { "f2".into() }
@@ -768,7 +777,7 @@ fn d_media_next_frame() -> String { "period".into() }
 /// what is not selected; 15 cropping a picture; 16 the slide window on a
 /// box or the selection; 17 filled shapes, and the Fill tool's key gone
 /// with the tool; 18 flipping the view.
-const FORMAT: u32 = 18;
+const FORMAT: u32 = 20;
 
 /// Top-level hotkeys file shape.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -940,6 +949,9 @@ pub struct CanvasBindings {
     pub toggle_slide_order: Option<Binding>,
     pub slide_window: Option<Binding>,
     pub slide_window_region: Option<Binding>,
+    pub new_slide_window: Option<Binding>,
+    pub next_window: Option<Binding>,
+    pub prev_window: Option<Binding>,
     pub new_layer: Option<Binding>,
     pub delete_layer: Option<Binding>,
     pub move_layer_up: Option<Binding>,
@@ -1162,6 +1174,9 @@ impl HotkeysConfig {
                 toggle_slide_order: p("canvas.toggle_slide_order", &cv.toggle_slide_order),
                 slide_window:       p("canvas.slide_window",       &cv.slide_window),
                 slide_window_region: p("canvas.slide_window_region", &cv.slide_window_region),
+                new_slide_window:   p("canvas.new_slide_window",   &cv.new_slide_window),
+                next_window:        p("canvas.next_window",        &cv.next_window),
+                prev_window:        p("canvas.prev_window",        &cv.prev_window),
                 new_layer:          p("canvas.new_layer",          &cv.new_layer),
                 delete_layer:       p("canvas.delete_layer",       &cv.delete_layer),
                 move_layer_up:      p("canvas.move_layer_up",      &cv.move_layer_up),
@@ -1547,6 +1562,9 @@ fn note(section: &str, key: &str) -> Option<String> {
         ("canvas", "toggle_slide_order")   => "Ctrl+Tab: slides in order, or recently used first",
         ("canvas", "slide_window")         => "Show the slide in the slide window, or close it",
         ("canvas", "slide_window_region")  => "Drag a box on the canvas: the slide window shows that part (pops out over it if closed)",
+        ("canvas", "new_slide_window")     => "Open another slide window on the slide",
+        ("canvas", "next_window")          => "Go to the app's next window: main, slide windows, pins window",
+        ("canvas", "prev_window")          => "Go to the app's previous window",
         ("canvas", "new_layer")            => "New layer",
         ("canvas", "delete_layer")         => "Delete the active layer (asks first; undo brings it back)",
         ("canvas", "move_layer_up")        => "Active layer one place up",
@@ -1798,7 +1816,7 @@ mod tests {
         // user's choice by now.
         let up = upgrade_text(FORMAT_2, 2);
         assert!(up.contains("toggle_overlay = \"ctrl+shift+n\""));
-        assert!(up.contains("version = 18"));
+        assert!(up.contains("version = 20"));
 
         let new = add_missing_keys(&up);
         let cfg: HotkeysConfig = toml::from_str(&new).unwrap();
@@ -1807,7 +1825,7 @@ mod tests {
         assert_eq!(cfg.tool.pen, "q");
         // What was there stays as written, the new lines go at the end of
         // their section and new sections at the end of the file.
-        assert!(new.starts_with("# On-Screen Notes — hotkeys.toml\n\nversion = 18\n\n[global]\ntoggle_overlay = \"ctrl+shift+n\"\n"));
+        assert!(new.starts_with("# On-Screen Notes — hotkeys.toml\n\nversion = 20\n\n[global]\ntoggle_overlay = \"ctrl+shift+n\"\n"));
         assert!(new.contains("pencil = \"b\"\n# Added by an update; \"\" leaves an action unbound.\nmarker = \"m\" "));
         assert!(new.contains("pen = \"q\"  # mine\n"));
         assert!(new.contains("  # Filled / outlined rectangles and ellipses (the selected ones too)\n\n[canvas]\nundo = \"ctrl+z\"\n# Added"));
@@ -1844,7 +1862,7 @@ mod tests {
     fn format_3_files_gain_the_nudge_keys() {
         let old = "version = 3\n\n[canvas]\nprev_canvas = \"alt+a\"\nsend_back = \"\"\n\n[arrange]\nalign_left = \"ctrl+arrowleft\"\n";
         let new = add_missing_keys(&upgrade_text(old, 3));
-        assert!(new.starts_with("version = 18\n\n[canvas]\nprev_canvas = \"alt+a\"\nsend_back = \"\"\n# Added by an update"));
+        assert!(new.starts_with("version = 20\n\n[canvas]\nprev_canvas = \"alt+a\"\nsend_back = \"\"\n# Added by an update"));
         let cfg: HotkeysConfig = toml::from_str(&new).unwrap();
         assert_eq!(cfg.version, FORMAT);
         assert_eq!((cfg.canvas.prev_canvas.as_str(), cfg.canvas.send_back.as_str()), ("alt+a", ""));
@@ -1981,7 +1999,7 @@ mod tests {
         assert_eq!(
             new,
             "# On-Screen Notes — hotkeys.toml\n\n\
-             version = 18\n\n\
+             version = 20\n\n\
              [global]\n\
              toggle_overlay = \"ctrl+alt+shift+n\"\n\
              screenshot = \"F9\"\n\
@@ -2002,13 +2020,13 @@ mod tests {
     #[test]
     fn upgrade_without_a_global_section_records_the_format() {
         let new = upgrade_text("[canvas]\r\nundo = \"ctrl+z\"\r\n", 0);
-        assert_eq!(new, "version = 18\r\n\r\n[canvas]\r\nundo = \"ctrl+z\"\r\n");
+        assert_eq!(new, "version = 20\r\n\r\n[canvas]\r\nundo = \"ctrl+z\"\r\n");
         let cfg: HotkeysConfig = toml::from_str(&new).unwrap();
         assert_eq!(cfg.global.toggle_overlay, "ctrl+alt+shift+n");
 
         let new = upgrade_text("version = 1", 1);
-        assert_eq!(new, "version = 18");
-        assert_eq!(upgrade_text("", 0), "version = 18\n");
+        assert_eq!(new, "version = 20");
+        assert_eq!(upgrade_text("", 0), "version = 20\n");
     }
 
     /// The Fill tool is gone: a file from before 17 loses its key, so the
@@ -2017,13 +2035,13 @@ mod tests {
     fn format_16_files_lose_the_fill_key() {
         let old = "version = 16\n\n[tool]\npen = \"p\"\nfill = \"f\"  # Fill\nlaser = \"l\"\n";
         let up = upgrade_text(old, 16);
-        assert_eq!(up, "version = 18\n\n[tool]\npen = \"p\"\nlaser = \"l\"\n");
+        assert_eq!(up, "version = 20\n\n[tool]\npen = \"p\"\nlaser = \"l\"\n");
         let new = add_missing_keys(&up);
         assert!(new.contains("filled_shape = \"\""), "{new}");
         let cfg: HotkeysConfig = toml::from_str(&new).unwrap();
         assert_eq!(cfg.tool.laser, "l");
         // A file already at 17 keeps what it says.
-        assert_eq!(upgrade_text("version = 17\n[tool]\nfill = \"f\"\n", 17), "version = 18\n[tool]\nfill = \"f\"\n");
+        assert_eq!(upgrade_text("version = 17\n[tool]\nfill = \"f\"\n", 17), "version = 20\n[tool]\nfill = \"f\"\n");
     }
 
     #[test]

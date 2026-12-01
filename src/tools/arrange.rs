@@ -32,17 +32,30 @@ pub type Transforms = Vec<(usize, Affine)>;
 /// Distances that should look the same at any zoom are screen pixels
 /// divided by `zoom`.
 pub fn plan(layer: &Layer, sel: &Selection, op: Arrange, zoom: f32) -> (Moves, Moves) {
+    let (strokes, shapes, _) = plan_with(layer, sel, &[], op, zoom);
+    (strokes, shapes)
+}
+
+/// `plan`, with `extra` boxes (the pins window's pins) arranged along
+/// with the objects, each as one unit, untagged and in no media group.
+/// Returns their moves too, in `extra` order.
+pub fn plan_with(layer: &Layer, sel: &Selection, extra: &[Bounds], op: Arrange, zoom: f32) -> (Moves, Moves, Vec<[f32; 2]>) {
     let zoom = zoom.max(1e-3);
     let (units, owners) = gather(layer, sel, zoom);
     let mut items: Vec<Item> = units.iter().map(|u| u.item).collect();
     if op == Arrange::GroupByTags {
-        let tags: Vec<Vec<&str>> = units.iter().map(|u| unit_tags(layer, u, &owners)).collect();
+        let mut tags: Vec<Vec<&str>> = units.iter().map(|u| unit_tags(layer, u, &owners)).collect();
+        tags.extend(extra.iter().map(|_| Vec::new()));
+        items.extend(extra.iter().map(|&bounds| Item { bounds, group: 0 }));
         for (it, g) in items.iter_mut().zip(tag_groups(&tags)) {
             it.group = g;
         }
+    } else {
+        items.extend(extra.iter().map(|&bounds| Item { bounds, group: 0 }));
     }
     let offsets = offsets(&items, op, 1.0 / zoom);
-    per_object(&units, &owners, &offsets)
+    let (strokes, shapes) = per_object(&units, &owners, &offsets[..units.len()]);
+    (strokes, shapes, offsets[units.len()..].to_vec())
 }
 
 /// Every tag the objects of `unit` carry, as written.
@@ -106,14 +119,23 @@ pub fn plan_pack(layer: &Layer, sel: &Selection, mode: PackMode, view: Bounds, z
 /// same factor across and down, so pictures keep their proportions; its
 /// top-left corner stays put.
 pub fn plan_sizes(layer: &Layer, sel: &Selection, m: Match, zoom: f32) -> (Transforms, Transforms) {
+    let (strokes, shapes, _) = plan_sizes_with(layer, sel, &[], m, zoom);
+    (strokes, shapes)
+}
+
+/// `plan_sizes`, with `extra` boxes (pins) sized along with the objects;
+/// their transforms too, in `extra` order.
+pub fn plan_sizes_with(layer: &Layer, sel: &Selection, extra: &[Bounds], m: Match, zoom: f32) -> (Transforms, Transforms, Vec<Affine>) {
     let (units, owners) = gather(layer, sel, zoom.max(1e-3));
-    let items: Vec<Item> = units.iter().map(|u| u.item).collect();
+    let mut items: Vec<Item> = units.iter().map(|u| u.item).collect();
+    items.extend(extra.iter().map(|&bounds| Item { bounds, group: 0 }));
     let transforms: Vec<Affine> = items
         .iter()
         .zip(scales(&items, m))
         .map(|(it, s)| Affine::scale_about([it.bounds[0], it.bounds[1]], s, s))
         .collect();
-    per_object(&units, &owners, &transforms)
+    let (strokes, shapes) = per_object(&units, &owners, &transforms[..units.len()]);
+    (strokes, shapes, transforms[units.len()..].to_vec())
 }
 
 /// The selected objects gathered into units, and which stroke (`true`)

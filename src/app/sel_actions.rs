@@ -16,10 +16,21 @@ impl OnScreenNotesApp {
         let sel = self.ws.tool.select.sel.clone();
         let has_selection = self.ws.tool.kind == crate::tools::ToolKind::Select && !sel.is_empty();
         match action {
-            // Deleting a selected pin unpins it; its objects stay.
-            SelAction::Delete if self.ws.pin_tool.selected.is_some() => self.unpin_selected_pin(),
+            // Deleting picked pins unpins them; their objects stay. In the
+            // pins window ink picked with them goes too, as its own step.
+            SelAction::Delete if !self.ws.pin_tool.selected.is_empty() => {
+                self.unpin_picked_pins();
+                if has_selection {
+                    self.request_objects_delete(sel.strokes, sel.shapes);
+                }
+            }
+            SelAction::TogglePin if !self.ws.pin_tool.selected.is_empty() && !has_selection => self.unpin_picked_pins(),
             SelAction::TogglePin if has_selection => self.toggle_pin_selection(),
-            SelAction::TogglePin if self.ws.pin_tool.selected.is_some() => self.unpin_selected_pin(),
+            // Picked pins go in front or behind the others, with any ink
+            // picked with them (one step).
+            SelAction::ToFront | SelAction::ToBack if !self.ws.pin_tool.selected.is_empty() => {
+                self.order_with_pins(matches!(action, SelAction::ToFront));
+            }
             // A large selection asks first (`app::confirm::BIG_DELETE`).
             SelAction::Delete if has_selection => self.request_objects_delete(sel.strokes, sel.shapes),
             SelAction::Duplicate if has_selection => {

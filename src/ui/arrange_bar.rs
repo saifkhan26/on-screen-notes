@@ -198,13 +198,31 @@ pub struct ColourRow<'a> {
     pub can_restore: bool,
 }
 
-/// What a click on a selected pin's bar asks for.
+/// What a click on the picked pins' bar asks for.
 pub enum PinBarAction {
-    /// Go to the slide the pin's objects are on.
+    /// Go to the slide the pin's objects are on (one pin picked).
     Open,
-    /// Show the pin on its own slide only (true), or on every slide.
+    /// Show the pins on their own slides only (true), or on every slide.
     SetLocal(bool),
     Unpin,
+    /// Above the other pins (true), or under them.
+    Order(bool),
+    /// Line up, spread out or pack the pins.
+    Arrange(Arrange),
+    /// Size the pins alike.
+    Match(Match),
+}
+
+/// What the pin bar shows: the picked pins.
+pub struct PinBarInfo {
+    pub count: usize,
+    /// The slide their objects are on, when they are all on one.
+    pub slide: Option<usize>,
+    /// That slide is the one shown.
+    pub here: bool,
+    /// They all show on their own slide only (`Some(true)`), all on every
+    /// slide (`Some(false)`), or some each way.
+    pub local: Option<bool>,
 }
 
 /// Just under the toolbar, centred on it.
@@ -659,10 +677,10 @@ fn colour_row(ui: &mut egui::Ui, colours: &[[u8; 4]], can_restore: bool, picked:
     });
 }
 
-/// The bar for a selected pin whose objects are on slide `slide` (an
-/// index); `here` when that is the slide showing, `local` when the pin
-/// shows on that slide only.
-pub fn show_pin(ctx: &egui::Context, slide: usize, here: bool, local: bool) -> Option<PinBarAction> {
+/// The bar for the picked pins (`info`): where their objects are, which
+/// slides they show on, their order among the pins, and — two or more —
+/// the arrange buttons the objects' bar has.
+pub fn show_pin(ctx: &egui::Context, info: &PinBarInfo, apart: &mut bool, pack: &mut PackMode, keys: &ParsedHotkeys) -> Option<PinBarAction> {
     let mut picked = None;
     egui::Area::new(egui::Id::new("osn_pin_bar"))
         .fixed_pos(bar_pos(ctx))
@@ -670,23 +688,54 @@ pub fn show_pin(ctx: &egui::Context, slide: usize, here: bool, local: bool) -> O
         .order(egui::Order::Middle)
         .show(ctx, |ui| {
             theme::card_frame().inner_margin(egui::Margin::symmetric(8.0, 4.0)).show(ui, |ui| {
-                ui.horizontal(|ui| {
+                // A narrow window wraps the bar.
+                ui.set_max_width((ctx.screen_rect().width() - 24.0).max(200.0));
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    let what = if here { "Pinned from this slide".to_string() } else { format!("Pinned from slide {}", slide + 1) };
+                    let what = match (info.count, info.slide) {
+                        (1, Some(_)) if info.here => "Pinned from this slide".to_string(),
+                        (1, Some(s)) => format!("Pinned from slide {}", s + 1),
+                        (n, _) => format!("{n} pins"),
+                    };
                     ui.label(egui::RichText::new(what).small().color(theme::TEXT_MUTED));
-                    if !here && ui.button(format!("Go to slide {}", slide + 1)).on_hover_text("Or double-click the pin").clicked() {
-                        picked = Some(PinBarAction::Open);
+                    if let (1, Some(s), false) = (info.count, info.slide, info.here) {
+                        if ui.button(format!("Go to slide {}", s + 1)).on_hover_text("Or double-click the pin").clicked() {
+                            picked = Some(PinBarAction::Open);
+                        }
                     }
                     divider(ui);
-                    let only = if here { "This slide".to_string() } else { format!("Slide {} only", slide + 1) };
-                    if ui.selectable_label(local, only).on_hover_text("Show the pin only on the slide its objects are on").clicked() {
+                    let only = match info.slide {
+                        Some(_) if info.here => "This slide".to_string(),
+                        Some(s) if info.count == 1 => format!("Slide {} only", s + 1),
+                        _ => "Own slide only".to_string(),
+                    };
+                    if ui.selectable_label(info.local == Some(true), only).on_hover_text("Show only on the slide the objects are on").clicked() {
                         picked = Some(PinBarAction::SetLocal(true));
                     }
-                    if ui.selectable_label(!local, "Every slide").on_hover_text("Show the pin on every slide, at the same place").clicked() {
+                    if ui.selectable_label(info.local == Some(false), "Every slide").on_hover_text("Show on every slide, at the same place").clicked() {
                         picked = Some(PinBarAction::SetLocal(false));
                     }
                     divider(ui);
-                    if ui.button("Unpin").on_hover_text("Stop showing these as a pin — they stay on their slide. Delete does the same").clicked() {
+                    let front = egui::include_image!("../../assets/icons/arrow-up.svg");
+                    if icon_btn(ui, front, true, &with_key("Bring to front — above the other pins", keys.canvas.bring_front)) {
+                        picked = Some(PinBarAction::Order(true));
+                    }
+                    let back = egui::include_image!("../../assets/icons/arrow-down.svg");
+                    if icon_btn(ui, back, true, &with_key("Send to back — under the other pins", keys.canvas.send_back)) {
+                        picked = Some(PinBarAction::Order(false));
+                    }
+                    if info.count >= 2 {
+                        divider(ui);
+                        let mut bar = None;
+                        arrange_buttons(ui, info.count, false, apart, pack, keys, &mut bar);
+                        match bar {
+                            Some(BarAction::Arrange(op)) => picked = Some(PinBarAction::Arrange(op)),
+                            Some(BarAction::Match(m)) => picked = Some(PinBarAction::Match(m)),
+                            _ => {}
+                        }
+                    }
+                    divider(ui);
+                    if ui.button("Unpin").on_hover_text("Stop showing these as pins — their objects stay on their slides. Delete does the same").clicked() {
                         picked = Some(PinBarAction::Unpin);
                     }
                 });
@@ -721,7 +770,7 @@ fn move_btn(ui: &mut egui::Ui, slides: &CanvasManager, key: Option<Binding>, ope
         .fit_to_exact_size(icon.size())
         .paint_at(ui, icon);
     let tip = if others {
-        with_key("Move to slide… — the objects leave this slide and land on the one you pick, where they show now", key)
+        with_key("Move to slide… — the objects leave this slide for the one you pick, where they show now; you go there with them selected", key)
     } else {
         "Move to slide… — there is no other slide yet".to_string()
     };

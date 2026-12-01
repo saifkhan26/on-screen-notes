@@ -313,7 +313,7 @@ impl OnScreenNotesApp {
                     // Undo / redo / clear / delete-canvas.
                     if let Some(b) = keys.canvas.undo {
                         if b.matches(*key, mods) {
-                            self.canvases.active_mut().undo();
+                            self.canvases.undo_active();
                             // The entry a size-slider run or a run of
                             // nudges was being folded into may be gone now.
                             self.ws.restyle_run = None;
@@ -322,7 +322,7 @@ impl OnScreenNotesApp {
                     }
                     if let Some(b) = keys.canvas.redo {
                         if b.matches(*key, mods) {
-                            self.canvases.active_mut().redo();
+                            self.canvases.redo_active();
                             self.ws.restyle_run = None;
                             self.ws.nudge_run = None;
                         }
@@ -545,14 +545,11 @@ impl OnScreenNotesApp {
             Some(ui::slide_panel::SlideAction::OpenWindow(i) | ui::slide_panel::SlideAction::OpenRegion(i)) if self.canvases.in_view() => {
                 self.canvases.go_to(i);
             }
-            Some(ui::slide_panel::SlideAction::OpenWindow(i)) => match self.slide_window.as_mut() {
-                // One slide window: asking again shows the slide there.
-                Some(win) => {
-                    win.set_slide(i);
-                    ctx.send_viewport_cmd_to(ui::slide_window::SlideWindow::viewport_id(), egui::ViewportCommand::Focus);
-                }
-                None => self.slide_window = Some(ui::slide_window::SlideWindow::new(i, &self.config)),
-            },
+            // The slide window used last shows it; Shift opens another.
+            Some(ui::slide_panel::SlideAction::OpenWindow(i)) => {
+                let new = ctx.input(|i| i.modifiers.shift);
+                self.open_slide_window(ctx, i, new);
+            }
             Some(ui::slide_panel::SlideAction::OpenRegion(i)) => {
                 if i != self.canvases.active_index() {
                     self.canvases.go_to(i);

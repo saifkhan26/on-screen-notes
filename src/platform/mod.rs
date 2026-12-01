@@ -7,13 +7,16 @@
 pub mod win32;
 
 #[cfg(target_os = "windows")]
-pub use win32::{client_rect, cursor_pos, is_own_window, lmb_down, own_window_titled, paste_chord_down, reclaim_foreground, refresh_rate_hz, round_corners, set_owner, set_window_capture_excluded, stop_raw_mouse_input, top_level_window_at, window_rect};
+pub use win32::{client_rect, cursor_pos, is_own_window, lmb_down, own_window_titled, paste_chord_down, reclaim_foreground, refresh_rate_hz, round_corners, set_owner, copy_icons, set_window_capture_excluded, stop_raw_mouse_input, top_level_window_at, window_rect};
 
 #[cfg(not(target_os = "windows"))]
-pub fn own_window_titled(_prefix: &str, _except: isize) -> isize { 0 }
+pub fn own_window_titled(_prefix: &str, _except: isize, _known: &[isize]) -> isize { 0 }
 
 #[cfg(not(target_os = "windows"))]
 pub fn set_owner(_hwnd: isize, _owner: isize) {}
+
+#[cfg(not(target_os = "windows"))]
+pub fn copy_icons(_from: isize, _to: isize) {}
 
 #[cfg(not(target_os = "windows"))]
 pub fn refresh_rate_hz(_hwnd: isize) -> Option<u32> { None }

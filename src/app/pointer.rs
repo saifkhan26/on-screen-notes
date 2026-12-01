@@ -210,6 +210,7 @@ impl OnScreenNotesApp {
             self.ws.eraser_override.cancel();
             // One tap, not two presses: no double-click.
             self.ws.pin_tool.forget_press();
+            self.ws.pins_follow = false;
             self.ws.mouse_gesture = false;
             self.ws.pen_using_eraser = false;
         }
@@ -343,22 +344,44 @@ impl OnScreenNotesApp {
                 }
                 // Pins sit over the slide; see `pin_pointer`.
                 let q = [fs.pos[0] - canvas_rect.min.x, fs.pos[1] - canvas_rect.min.y];
-                if editable && !self.ws.pen_using_eraser && self.pin_pointer(*ev, q, shift_held, canvas_rect.size()) {
-                    continue;
-                }
                 let dispatched = transform_pen_event(flat, canvas_rect, self.canvases.active());
-                let target_tool: &mut ActiveTool = if self.ws.pen_using_eraser {
-                    &mut self.ws.eraser_override
-                } else {
-                    &mut self.ws.tool
-                };
-                self.canvases.edit_active(|c| crate::input::pen::dispatch(dispatched, target_tool, c));
+                let pins = editable && !self.ws.pen_using_eraser;
+                self.feed_pins_and_tool(dispatched, q, shift_held, canvas_rect.size(), pins);
                 if matches!(ev, PenEvent::Up(_)) {
                     // Gesture done — release the lock so the next
                     // Down can re-evaluate Ctrl state.
                     self.ws.pen_using_eraser = false;
                 }
             }
+        }
+    }
+
+    /// Pointer event `ev` (canvas-local) for the pins and then the active
+    /// tool; `q` is it in points from the canvas area's top-left. With
+    /// `pins` off (an eraser drag, a locked slide) the pins never see it.
+    /// In the pins window the pins also hear how the Select tool took it
+    /// (`pins_after_tool`, `pins_in_marquee`), as they are picked with the
+    /// board's ink.
+    fn feed_pins_and_tool(&mut self, ev: PenEvent, q: [f32; 2], shift: bool, area: egui::Vec2, pins: bool) {
+        if pins && self.pin_pointer(ev, q, shift, area) {
+            return;
+        }
+        let board = pins && self.canvases.on_board() && self.ws.tool.kind == crate::tools::ToolKind::Select;
+        let before = (board && matches!(ev, PenEvent::Down(_))).then(|| self.ws.tool.select.sel.clone());
+        let steps = self.canvases.undo_steps();
+        if board {
+            if let PenEvent::Up(s) = ev {
+                self.pins_in_marquee(s.pos);
+            }
+        }
+        let target_tool: &mut ActiveTool = if self.ws.pen_using_eraser {
+            &mut self.ws.eraser_override
+        } else {
+            &mut self.ws.tool
+        };
+        self.canvases.edit_active(|c| crate::input::pen::dispatch(ev, target_tool, c));
+        if board {
+            self.pins_after_tool(ev, q, shift, before.as_ref(), steps, area);
         }
     }
 
@@ -461,14 +484,9 @@ impl OnScreenNotesApp {
                             self.drop_on_slide_window(screen, ppp)
                         };
                         // Pins sit over the slide; see `pin_pointer`.
-                        let to_pin = !to_pad && !dropped && editable && !self.ws.pen_using_eraser && self.pin_pointer(ev, cursor_screen, shift_held, canvas_rect.size());
-                        if !to_pad && !to_pin && !dropped {
-                            let target_tool: &mut ActiveTool = if self.ws.pen_using_eraser {
-                                &mut self.ws.eraser_override
-                            } else {
-                                &mut self.ws.tool
-                            };
-                            self.canvases.edit_active(|c| crate::input::pen::dispatch(ev, target_tool, c));
+                        if !to_pad && !dropped {
+                            let pins = editable && !self.ws.pen_using_eraser;
+                            self.feed_pins_and_tool(ev, cursor_screen, shift_held, canvas_rect.size(), pins);
                         }
                         if matches!(ev, PenEvent::Up(_)) {
                             self.ws.mouse_gesture = false;

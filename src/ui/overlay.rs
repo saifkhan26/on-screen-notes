@@ -397,9 +397,11 @@ impl OverlayCache {
 
 /// How the overlay should mark pins (see `canvas::pins`).
 #[derive(Debug, Clone, Copy, Default)]
-pub struct PinMarks {
-    /// The pin whose frame and handles show.
-    pub selected: Option<u64>,
+pub struct PinMarks<'a> {
+    /// The picked pins: each shows its frame; their handles show on the
+    /// frame round them all (`pins::picked_frame`) while `handles`.
+    pub selected: &'a [u64],
+    pub handles: bool,
     /// Outline every pin and badge it, so pins can be told apart from
     /// the slide's own objects (Select tool, chrome on screen).
     pub outlines: bool,
@@ -430,7 +432,7 @@ pub fn show(
     media: &crate::media::MediaHub,
     // Media types to highlight; the rest of the slide fades back.
     media_filter: &crate::ui::media_filter::MediaFilter,
-    pin_marks: PinMarks,
+    pin_marks: PinMarks<'_>,
     // The arrange bar's "dim the rest": while the Select tool has
     // objects selected, everything else fades back.
     dim_unselected: bool,
@@ -497,8 +499,9 @@ pub fn show(
                 .layers
                 .iter()
                 .any(|l| !l.strokes.is_empty() || !l.shapes.is_empty());
-            // Nor on a slide still opening, which only looks empty.
-            if !any_content && chrome_visible && manager.opening().is_none() && !flip.any() {
+            // Nor on a slide still opening, which only looks empty, nor in
+            // a slide or pins window: it is about the main window's keys.
+            if !any_content && chrome_visible && manager.opening().is_none() && !flip.any() && !manager.in_view() {
                 ui.painter().text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
@@ -782,7 +785,7 @@ pub fn show(
             // Pins: a faint outline and a badge on each, so they read as
             // something apart from the slide; frame and handles on the
             // selected one.
-            if (pin_marks.outlines || pin_marks.selected.is_some()) && show_selection {
+            if (pin_marks.outlines || !pin_marks.selected.is_empty()) && show_selection {
                 let painter = ui.painter().clone();
                 paint_pin_marks(ui, &painter, rect.min, &pinned, pin_marks);
             }
@@ -884,7 +887,7 @@ pub fn show(
 /// Pins: a faint outline and a badge on each, so they read as something
 /// apart from the slide; frame and handles on the selected one. A pin's
 /// screen point `q` shows at `origin + q`.
-pub fn paint_pin_marks(ui: &egui::Ui, painter: &egui::Painter, origin: egui::Pos2, pinned: &[crate::canvas::pins::Pinned], marks: PinMarks) {
+pub fn paint_pin_marks(ui: &egui::Ui, painter: &egui::Painter, origin: egui::Pos2, pinned: &[crate::canvas::pins::Pinned], marks: PinMarks<'_>) {
     let at = |q: [f32; 2]| origin + egui::vec2(q[0], q[1]);
     let line = crate::ui::theme::chrome_line();
     let under = crate::ui::theme::CHROME_UNDER;
@@ -892,29 +895,9 @@ pub fn paint_pin_marks(ui: &egui::Ui, painter: &egui::Painter, origin: egui::Pos
     for p in pinned {
         let frame = p.frame();
         let corners: Vec<egui::Pos2> = frame.corners().iter().map(|c| at(*c)).collect();
-        if marks.selected == Some(p.pin.id) {
+        if marks.selected.contains(&p.pin.id) {
             painter.add(egui::Shape::closed_line(corners.clone(), egui::Stroke::new(3.0, under)));
             painter.add(egui::Shape::closed_line(corners.clone(), egui::Stroke::new(1.4, line)));
-            let (top, knob) = crate::canvas::pins::rotate_knob(&frame);
-            painter.line_segment([at(top), at(knob)], egui::Stroke::new(3.0, under));
-            painter.line_segment([at(top), at(knob)], egui::Stroke::new(1.4, line));
-            for (h, kind) in crate::canvas::pins::handles(&frame) {
-                let h = at(h);
-                match kind {
-                    crate::canvas::pins::PinHandle::Rotate => {
-                        painter.circle_filled(h, 6.5, under);
-                        painter.circle_filled(h, 5.0, egui::Color32::WHITE);
-                        painter.circle_stroke(h, 5.0, egui::Stroke::new(1.4, ink));
-                    }
-                    crate::canvas::pins::PinHandle::Corner { .. } => {
-                        let outer = egui::Rect::from_center_size(h, egui::vec2(11.0, 11.0));
-                        let inner = egui::Rect::from_center_size(h, egui::vec2(8.0, 8.0));
-                        painter.rect_filled(outer, egui::Rounding::same(2.0), under);
-                        painter.rect_filled(inner, egui::Rounding::same(1.0), egui::Color32::WHITE);
-                        painter.rect_stroke(inner, egui::Rounding::same(1.0), egui::Stroke::new(1.4, ink));
-                    }
-                }
-            }
         } else if marks.outlines {
             let mut ring = corners.clone();
             ring.push(corners[0]);
@@ -931,6 +914,33 @@ pub fn paint_pin_marks(ui: &egui::Ui, painter: &egui::Painter, origin: egui::Pos
                 .tint(line)
                 .fit_to_exact_size(icon.size())
                 .paint_at(ui, icon);
+        }
+    }
+    // The handles, on the frame round every picked pin (a lone pin's own).
+    let Some(frame) = crate::canvas::pins::picked_frame(marks.selected, pinned).filter(|_| marks.handles) else { return };
+    if marks.selected.len() > 1 {
+        let corners: Vec<egui::Pos2> = frame.corners().iter().map(|c| at(*c)).collect();
+        painter.add(egui::Shape::closed_line(corners.clone(), egui::Stroke::new(3.0, under)));
+        painter.add(egui::Shape::closed_line(corners, egui::Stroke::new(1.4, line)));
+    }
+    let (top, knob) = crate::canvas::pins::rotate_knob(&frame);
+    painter.line_segment([at(top), at(knob)], egui::Stroke::new(3.0, under));
+    painter.line_segment([at(top), at(knob)], egui::Stroke::new(1.4, line));
+    for (h, kind) in crate::canvas::pins::handles(&frame) {
+        let h = at(h);
+        match kind {
+            crate::canvas::pins::PinHandle::Rotate => {
+                painter.circle_filled(h, 6.5, under);
+                painter.circle_filled(h, 5.0, egui::Color32::WHITE);
+                painter.circle_stroke(h, 5.0, egui::Stroke::new(1.4, ink));
+            }
+            crate::canvas::pins::PinHandle::Corner { .. } => {
+                let outer = egui::Rect::from_center_size(h, egui::vec2(11.0, 11.0));
+                let inner = egui::Rect::from_center_size(h, egui::vec2(8.0, 8.0));
+                painter.rect_filled(outer, egui::Rounding::same(2.0), under);
+                painter.rect_filled(inner, egui::Rounding::same(1.0), egui::Color32::WHITE);
+                painter.rect_stroke(inner, egui::Rounding::same(1.0), egui::Stroke::new(1.4, ink));
+            }
         }
     }
 }

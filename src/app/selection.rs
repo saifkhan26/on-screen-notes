@@ -83,6 +83,18 @@ impl OnScreenNotesApp {
     /// it is empty or hidden, everything on the topmost visible layer
     /// that has something (a selection lives on one layer).
     pub(super) fn select_all(&mut self) {
+        // In the pins window the pins are part of everything.
+        if self.canvases.on_board() {
+            let ids: Vec<u64> = self.canvases.pinned().iter().map(|p| p.pin.id).collect();
+            let ink = self.canvases.active().layers.iter().any(|l| l.visible && (!l.strokes.is_empty() || !l.shapes.is_empty()));
+            if !ids.is_empty() {
+                self.ws.tool.kind = crate::tools::ToolKind::Select;
+                self.ws.pin_tool.selected = ids;
+                if !ink {
+                    return;
+                }
+            }
+        }
         let Some(li) = self.layer_to_select() else { return };
         let c = self.canvases.active();
         let layer = &c.layers[li];
@@ -194,28 +206,29 @@ impl OnScreenNotesApp {
         self.toast = Some((format!("Copied {what} to new slide {}", idx + 1), Instant::now()));
     }
 
-    /// The Select tool was moving a selection on the canvas and let go
-    /// over the slide window at `screen` (physical pixels; `ppp` the
-    /// canvas's pixels per point): the objects move to the window's slide,
-    /// landing under the pointer at the same size on screen, and are
-    /// selected there. True when the release was such a drop (done or
-    /// refused), so it is not the Select tool's.
+    /// The Select tool was moving a selection on the canvas, or in a
+    /// slide window, and let go over a slide window (or, from a slide
+    /// window, over the main one) at `screen` (physical pixels; `ppp` the
+    /// pixels per point where it was moved): the objects move to that
+    /// window's slide, landing under the pointer at the same size on
+    /// screen, and are selected there. True when the release was such a
+    /// drop (done or refused), so it is not the Select tool's.
     pub(super) fn drop_on_slide_window(&mut self, screen: [f32; 2], ppp: f32) -> bool {
         use crate::tools::select_tool::Gesture;
-        if self.canvases.in_view() {
-            return self.drop_on_main(screen, ppp);
+        if self.canvases.in_view() && self.drop_on_main(screen, ppp) {
+            return true;
         }
         let Some(Gesture::Move { start, .. }) = self.ws.tool.select.gesture else { return false };
         if self.ws.tool.kind != crate::tools::ToolKind::Select || self.ws.tool.select.sel.is_empty() {
             return false;
         }
-        let Some(win) = self.slide_window.as_mut() else { return false };
-        if win.hwnd() == 0 || crate::platform::top_level_window_at(screen[0] as i32, screen[1] as i32) != win.hwnd() {
-            return false;
-        }
-        let Some((to, target, window_scale)) = win.canvas_at(screen) else { return false };
+        // A slide window under the pointer; the one this frame is in (if
+        // any) is out of the list meanwhile.
+        let under = crate::platform::top_level_window_at(screen[0] as i32, screen[1] as i32);
+        let Some(i) = self.slide_windows.iter().position(|s| s.win.hwnd() != 0 && s.win.hwnd() == under) else { return false };
+        let Some((to, target, window_scale)) = self.slide_windows[i].win.canvas_at(screen) else { return false };
         self.ws.tool.select.gesture = None;
-        if win.locked() {
+        if self.slide_windows[i].win.locked() {
             self.toast = Some(("The slide window is locked — unlock it on its card to move objects there".to_string(), Instant::now()));
             return true;
         }
@@ -231,7 +244,7 @@ impl OnScreenNotesApp {
             Some(placed) => {
                 let n = placed.strokes.len() + placed.shapes.len();
                 // Selected there, in the window's own tool.
-                if let (Some(ws), Some(c)) = (self.window_ws.as_mut(), self.canvases.slide(to)) {
+                if let (Some(ws), Some(c)) = (self.slide_windows[i].ws.as_mut(), self.canvases.slide(to)) {
                     ws.tool.kind = crate::tools::ToolKind::Select;
                     ws.tool.select.sel = placed;
                     ws.tool.select.gesture = None;
@@ -289,8 +302,8 @@ impl OnScreenNotesApp {
     }
 
     /// Move the selected objects to slide `to`, where they show now (see
-    /// `CanvasManager::move_objects_to`), and say so. The selection goes
-    /// with them: nothing is left here to select.
+    /// `CanvasManager::move_objects_to`), go there with them selected, so
+    /// they can be placed straight away, and say so.
     pub(super) fn move_selection_to(&mut self, to: usize) {
         if !self.may_edit() {
             return;
@@ -302,10 +315,18 @@ impl OnScreenNotesApp {
         let li = self.canvases.active().active_layer;
         let sel = std::mem::take(&mut self.ws.tool.select.sel);
         self.ws.tool.select.gesture = None;
-        let count = self.canvases.move_objects_to(to, li, &sel.strokes, &sel.shapes);
-        if count == 0 {
+        let Some(placed) = self.canvases.move_objects_to(to, li, &sel.strokes, &sel.shapes) else {
             self.ws.tool.select.sel = sel;
             return;
+        };
+        let count = placed.strokes.len() + placed.shapes.len();
+        // They land on `to`'s view where they showed on this one, so the
+        // switch leaves them under the pointer, still selected.
+        self.canvases.go_to(to);
+        if self.canvases.active_index() == to {
+            self.ws.tool.kind = crate::tools::ToolKind::Select;
+            self.ws.tool.select.sel = placed;
+            self.ws.tool.select.rebind(to, self.canvases.active());
         }
         let what = if count == 1 { "1 object".to_string() } else { format!("{count} objects") };
         self.toast = Some((format!("Moved {what} to slide {}", to + 1), Instant::now()));
@@ -313,6 +334,10 @@ impl OnScreenNotesApp {
 
     /// Pack, group, align or distribute the selection, as one undo step.
     pub(super) fn arrange_selection(&mut self, op: crate::tools::arrange::Arrange, ctx: &egui::Context) {
+        // Picked pins arrange too (with the pins window's ink).
+        if self.arrange_with_pins(op) {
+            return;
+        }
         if op == crate::tools::arrange::Arrange::Pack {
             self.pack_selection(ctx);
             return;
@@ -526,6 +551,9 @@ impl OnScreenNotesApp {
 
     /// Give the selection one width or height, as one undo step.
     pub(super) fn match_selection_size(&mut self, m: crate::tools::arrange::Match) {
+        if self.match_with_pins(m) {
+            return;
+        }
         let c = self.canvases.active();
         let li = c.active_layer;
         let Some(layer) = c.layers.get(li) else { return };

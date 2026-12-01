@@ -241,11 +241,8 @@ impl OnScreenNotesApp {
         }
         // A pen gesture that starts over the slide window is the window's:
         // it replays it on the slide it shows (`ui::slide_edit`).
-        if let Some(win) = self.slide_window.as_mut() {
-            win.claim_pen(&mut pen_events, client_origin);
-        }
-        if let Some(win) = self.pins_window.as_mut() {
-            win.claim_pen(&mut pen_events, client_origin);
+        for s in self.seconds_mut() {
+            s.win.claim_pen(&mut pen_events, client_origin);
         }
         let pen_events = pen_events.into_iter().map(|ev| pen_in_points(ev, ppp)).collect();
         (pen_events, client_origin)
@@ -276,7 +273,7 @@ impl OnScreenNotesApp {
         if self.ws.show_layer_preview && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.ws.show_layer_preview = false;
         }
-        if self.ws.pin_tool.selected.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !self.ws.pin_tool.selected.is_empty() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.ws.pin_tool.clear();
         }
         if self.pin_picking {
@@ -288,8 +285,7 @@ impl OnScreenNotesApp {
                 if let Some((cx, cy)) = crate::platform::cursor_pos() {
                     let hwnd = crate::platform::top_level_window_at(cx, cy);
                     // Our own windows are no pin targets.
-                    let ours = hwnd == self.osn_hwnd || self.slide_window.as_ref().is_some_and(|w| w.hwnd() == hwnd);
-                    if hwnd != 0 && !ours {
+                    if hwnd != 0 && !self.is_app_window(hwnd) {
                         self.pinned_hwnd = Some(hwnd);
                         self.pinned_last_rect = None;
                         self.toast = Some((
@@ -437,24 +433,18 @@ impl OnScreenNotesApp {
         }
     }
 
-    /// The slide window and the pins window, after the overlay drew this
+    /// The slide windows and the pins window, after the overlay drew this
     /// frame (they share its texture cache), looking like the overlay and
     /// following it live. Each runs the app's own frame (`view_pass`)
     /// with its own state: its slide, or for the pins window the pins
     /// board, is the active one meanwhile (`CanvasManager::enter_view`,
     /// `enter_board`), so its tools and keys are the overlay's.
     pub(super) fn show_windows(&mut self, ctx: &egui::Context) {
-        if self.slide_window.is_none() {
-            self.window_ws = None;
-        }
-        if self.pins_window.is_none() {
-            self.pins_ws = None;
-        }
-        if self.slide_window.is_none() && self.pins_window.is_none() {
+        if self.slide_windows.is_empty() && self.pins_window.is_none() {
             return;
         }
         if self.canvases.count() == 0 {
-            self.slide_window = None;
+            self.slide_windows.clear();
             self.pins_window = None;
             return;
         }
@@ -469,35 +459,26 @@ impl OnScreenNotesApp {
             origin_px: [l as f32, t as f32],
             ppp: ctx.pixels_per_point(),
         });
-        for kind in [WindowKind::Slide, WindowKind::Pins] {
-            let (win, ws) = match kind {
-                WindowKind::Slide => (self.slide_window.take(), self.window_ws.take()),
-                WindowKind::Pins => (self.pins_window.take(), self.pins_ws.take()),
-            };
-            let Some(win) = win else { continue };
-            let (win, ws) = self.run_window(ctx, kind, win, ws);
-            match kind {
-                WindowKind::Slide => {
-                    self.slide_window = win;
-                    self.window_ws = ws;
-                }
-                WindowKind::Pins => {
-                    self.pins_window = win;
-                    self.pins_ws = ws;
-                }
+        // Each slide window in turn, out of the list while its frame runs
+        // (the others stay in it, where a drop from it can land).
+        let mut i = 0;
+        while i < self.slide_windows.len() {
+            let s = self.slide_windows.remove(i);
+            let kind = WindowKind::Slide(s.win.id());
+            if let Some(s) = self.run_window(ctx, kind, s) {
+                self.slide_windows.insert(i, s);
+                i += 1;
             }
+        }
+        if let Some(s) = self.pins_window.take() {
+            self.pins_window = self.run_window(ctx, WindowKind::Pins, s);
         }
     }
 
-    /// One frame of a second window: `win` with its state `ws` (made if
-    /// it has none yet). Both back, or none once the window was closed.
-    fn run_window(
-        &mut self,
-        ctx: &egui::Context,
-        kind: WindowKind,
-        mut win: ui::slide_window::SlideWindow,
-        ws: Option<workspace::Workspace>,
-    ) -> (Option<ui::slide_window::SlideWindow>, Option<workspace::Workspace>) {
+    /// One frame of a second window. It comes back, or `None` once it was
+    /// closed.
+    fn run_window(&mut self, ctx: &egui::Context, kind: WindowKind, second: second::Second) -> Option<second::Second> {
+        let second::Second { mut win, ws } = second;
         win.keep_in_range(&mut self.canvases);
         let mut ws = ws.unwrap_or_else(|| {
             let tool = ActiveTool::from_config(&self.config);
@@ -518,6 +499,13 @@ impl OnScreenNotesApp {
                 return false;
             }
             let mut open = !ctx.input(|i| i.viewport().close_requested());
+            // The slide window last focused is where slides opened from
+            // the main window go.
+            if let WindowKind::Slide(id) = kind {
+                if ctx.input(|i| i.focused) {
+                    self.last_window = id;
+                }
+            }
             ui::slide_window::paint_background(ctx, look.background);
             // Room the window's bar takes, kept clear when fitting.
             let top = if ws.ui_visible { ui::slide_window::bar_bottom(ctx).map_or(56.0, |b| b + 6.0) } else { 0.0 };
@@ -550,7 +538,7 @@ impl OnScreenNotesApp {
                 &self.canvases,
                 ws.ui_visible,
                 &ws.tool,
-                &mut self.config.palette,
+                &self.config.palette,
                 &mut self.config.slide_window_ui,
             );
             open &= stays;
@@ -560,7 +548,10 @@ impl OnScreenNotesApp {
             open
         });
         self.running = None;
-        win.find_handle(self.osn_hwnd);
+        if win.hwnd() == 0 {
+            let known = self.window_hwnds(0);
+            win.find_handle(self.osn_hwnd, &known);
+        }
         // Dropped on the main window from this one: selected there.
         if let Some((slide, placed)) = self.main_select.take() {
             if slide == self.canvases.active_index() {
@@ -584,11 +575,7 @@ impl OnScreenNotesApp {
         // Pad textures let go of in the window's frame are freed by the
         // overlay's next one, never in the window's own pass.
         self.ws.pad.take_retired(&mut ws.pad);
-        if open && !std::mem::take(&mut self.window_close) {
-            (Some(win), Some(ws))
-        } else {
-            (None, None)
-        }
+        (open && !std::mem::take(&mut self.window_close)).then_some(second::Second { win, ws: Some(ws) })
     }
 
     /// Start and stop the video and GIF players for what both windows
@@ -597,7 +584,7 @@ impl OnScreenNotesApp {
     /// where it drew last frame.
     pub(super) fn sync_media(&mut self, ctx: &egui::Context, view: egui::Rect) {
         // The pins play in the pins window, as it shows them.
-        let pins_view = self.pins_window.as_ref().and_then(|w| w.media_view());
+        let pins_view = self.pins_window.as_ref().and_then(|s| s.win.media_view());
         let pins: Vec<crate::canvas::pins::Pinned> = match pins_view {
             Some((_, pan, zoom, _)) => self
                 .canvases
@@ -611,7 +598,7 @@ impl OnScreenNotesApp {
         let local = self.canvases.pinned();
         let c = self.canvases.active();
         let mut views = vec![crate::media::ShownIn { canvas: c, pan: c.pan, zoom: c.zoom, pins: &local, view }];
-        if let Some((idx, pan, zoom, rect)) = self.slide_window.as_ref().and_then(|w| w.media_view()) {
+        for (idx, pan, zoom, rect) in self.slide_windows.iter().filter_map(|s| s.win.media_view()) {
             if let Some(c) = self.canvases.slide(idx) {
                 views.push(crate::media::ShownIn { canvas: c, pan, zoom, pins: &[], view: rect });
             }

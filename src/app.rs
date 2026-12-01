@@ -48,6 +48,7 @@ mod crop;
 mod workspace;
 mod view_pass;
 mod window_region;
+mod second;
 mod press_log;
 mod browser;
 
@@ -198,19 +199,23 @@ pub struct OnScreenNotesApp {
     media: crate::media::MediaHub,
     /// Media types the toolbar's filter highlights.
     media_filter: ui::media_filter::MediaFilter,
-    /// The second window showing one slide, while it is open.
-    slide_window: Option<ui::slide_window::SlideWindow>,
-    /// The slide window's own state (`app::workspace`), while it is open.
-    window_ws: Option<workspace::Workspace>,
-    /// Close the slide window once its frame is over (asked for in it).
+    /// The slide windows, each showing one slide, oldest first.
+    slide_windows: Vec<second::Second>,
+    /// The slide window used last (its id): where a slide or region
+    /// opened from the main window goes, unless Shift asks for a new one.
+    last_window: u64,
+    /// Close the window whose frame is running once that frame is over
+    /// (asked for in it).
     window_close: bool,
+    /// The window-cycle key was pressed: in which window (`None`, the
+    /// main one), and forward or back. Done after every window's frame.
+    window_cycle: Option<(Option<WindowKind>, bool)>,
     /// Where the main window's canvas is, for the slide window's frame:
     /// a selection dragged out of the window lands there.
     main_canvas: Option<MainCanvas>,
     /// The pins window: the one place pins show (the canvas and the slide
     /// window show none), on the pins board, with its own state.
-    pins_window: Option<ui::slide_window::SlideWindow>,
-    pins_ws: Option<workspace::Workspace>,
+    pins_window: Option<second::Second>,
     /// The window whose frame is running now, if not the overlay's.
     running: Option<WindowKind>,
     /// A pin double-clicked (or "Go to its slide") on the pins board: the
@@ -368,8 +373,8 @@ struct RegionSelect {
 /// The app's second windows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum WindowKind {
-    /// The slide window: any slide, or part of one.
-    Slide,
+    /// A slide window (its id): any slide, or part of one.
+    Slide(u64),
     /// The pins window: the pins and the pins board.
     Pins,
 }
@@ -608,14 +613,14 @@ impl OnScreenNotesApp {
             paste_count: 0,
             media: crate::media::MediaHub::new(),
             media_filter: ui::media_filter::MediaFilter::default(),
-            slide_window: None,
-            window_ws: None,
+            slide_windows: Vec::new(),
+            last_window: 0,
             window_close: false,
+            window_cycle: None,
             main_canvas: None,
             main_select: None,
             pin_to_open: None,
             pins_window: None,
-            pins_ws: None,
             running: None,
             media_imports: Vec::new(),
             browser: Default::default(),
@@ -750,6 +755,7 @@ impl eframe::App for OnScreenNotesApp {
         }
 
         self.show_windows(ctx);
+        self.cycle_window(ctx);
 
         self.autosave();
 
@@ -861,7 +867,7 @@ pub(crate) fn pin_cursor(
     use crate::canvas::pins::PinHandle;
     use egui::CursorIcon as C;
     let corner = |x: i8, y: i8| {
-        let frame = tool.selected.and_then(|id| pins.iter().find(|p| p.pin.id == id)).map(|p| p.frame());
+        let frame = tool.gesture_frame().or_else(|| tool.frame(pins));
         resize_cursor(frame.map_or(0.0, |f| (y as f32 * f.half[1]).atan2(x as f32 * f.half[0]) + f.angle))
     };
     if tool.busy() {

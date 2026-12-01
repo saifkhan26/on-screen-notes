@@ -31,10 +31,10 @@ impl OnScreenNotesApp {
         self.ws.view_glide = None;
         self.ws.peek = None;
         self.ws.tool.select.sel.clear();
-        // The slide window follows its slide to its new number, or
-        // closes with it.
-        if self.canvases.count() < before && self.slide_window.as_mut().is_some_and(|w| !w.slide_removed(idx)) {
-            self.slide_window = None;
+        // The slide windows follow their slides to their new numbers, or
+        // close with them.
+        if self.canvases.count() < before {
+            self.windows_slide_removed(idx);
         }
         if self.canvases.deleted_count() > kept {
             let what = if self.canvases.count() < before { "Slide deleted" } else { "Slide emptied" };
@@ -56,9 +56,7 @@ impl OnScreenNotesApp {
         // Put in at `idx`: every slide from there on moved up one.
         if self.canvases.count() > count {
             let map = |i: usize| if i >= idx { i + 1 } else { i };
-            if let Some(w) = self.slide_window.as_mut() {
-                w.renumber(map);
-            }
+            self.windows_renumber(map);
             self.overlay_cache.slides_moved(map);
             if let Some(p) = self.ws.picture_colours.as_mut() {
                 p.at.0 = map(p.at.0);
@@ -138,9 +136,7 @@ impl OnScreenNotesApp {
             return;
         }
         let map = |i: usize| crate::canvas::moved_index(from, to, i);
-        if let Some(w) = self.slide_window.as_mut() {
-            w.renumber(map);
-        }
+        self.windows_renumber(map);
         self.overlay_cache.slides_moved(map);
         if let Some(g) = self.ws.view_glide.as_mut() {
             g.slide = map(g.slide);

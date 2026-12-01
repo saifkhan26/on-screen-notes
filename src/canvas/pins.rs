@@ -140,6 +140,38 @@ pub fn center_of(b: [f32; 4]) -> [f32; 2] {
     [(b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5]
 }
 
+/// A change to pins, kept in the undo history of the slide (or pins
+/// board) it was made on (`UndoEntry::Pins`): what to put back. Applying
+/// it gives the change that puts it back again
+/// (`CanvasManager::apply_pin_change`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PinChange {
+    /// Places to put back, whole.
+    pub places: Vec<Pin>,
+    /// The order of the pins to put back, bottom to top.
+    pub order: Option<Vec<u64>>,
+    /// Pins to make again from their objects (`on`), or to take apart.
+    pub tags: Vec<PinTag>,
+}
+
+impl PinChange {
+    pub fn is_empty(&self) -> bool {
+        self.places.is_empty() && self.order.is_none() && self.tags.is_empty()
+    }
+}
+
+/// Pin `id` over `members` of slide `slide`: their tag set (`on`) or
+/// cleared. `bounds` is the box round them when they were last pinned,
+/// to check they are still the same objects.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PinTag {
+    pub id: u64,
+    pub slide: usize,
+    pub members: Vec<PinMember>,
+    pub bounds: [f32; 4],
+    pub on: bool,
+}
+
 /// One pinned object: its layer and its place in that layer's lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PinMember {
@@ -410,9 +442,12 @@ impl PinBoard {
                 let canvas = canvases.get(slide)?.as_ref()?;
                 let f = self.scans.get(slide)?.as_ref()?.found.get(k)?;
                 let bounds = f.bounds?;
+                // Only on the canvas: the pins window can be panned and
+                // zoomed to any of them, wherever it is.
+                let on_canvas = pin.local || !self.away;
                 let pin = match self.area {
-                    Some(area) => kept_in(*pin, bounds, area),
-                    None => *pin,
+                    Some(area) if on_canvas => kept_in(*pin, bounds, area),
+                    _ => *pin,
                 };
                 Some(Pinned { pin, slide, canvas, members: &f.members, bounds })
             })
@@ -425,9 +460,10 @@ impl PinBoard {
         self.away = away;
     }
 
-    /// The canvas area is `area` points across: every pin shows wholly
-    /// inside it, moved in from an edge if its place would put part of it
-    /// outside (a smaller window, a pin grown or turned past the edge).
+    /// The canvas area is `area` points across: every pin shown on the
+    /// canvas shows wholly inside it, moved in from an edge if its place
+    /// would put part of it outside (a smaller window, a pin grown or
+    /// turned past the edge). The pins window has no such edge.
     /// Only where it shows: the place kept for it stays, so a window that
     /// is small for a moment does not push the pins about for good.
     pub fn set_area(&mut self, area: [f32; 2]) {
@@ -452,6 +488,13 @@ impl PinBoard {
         self.hidden = hidden;
     }
 
+    /// Pin `id`'s objects: their slide, them, and the box round them.
+    pub fn found(&self, id: u64) -> Option<(usize, &[PinMember], [f32; 4])> {
+        let &(slide, k) = self.located.get(&id)?;
+        let f = self.scans.get(slide)?.as_ref()?.found.get(k)?;
+        Some((slide, &f.members, f.bounds?))
+    }
+
     /// The slide holding pin `id`'s objects, and those objects.
     pub fn members(&self, id: u64) -> Option<(usize, &[PinMember])> {
         let &(slide, k) = self.located.get(&id)?;
@@ -463,12 +506,34 @@ impl PinBoard {
         self.pins.iter_mut().find(|p| p.id == id)
     }
 
-    /// Put pin `id` on top of the others.
-    pub fn raise(&mut self, id: u64) {
-        if let Some(i) = self.pins.iter().position(|p| p.id == id) {
-            let p = self.pins.remove(i);
-            self.pins.push(p);
+    /// Every pin's id, bottom to top: the order they paint in.
+    pub fn order(&self) -> Vec<u64> {
+        self.pins.iter().map(|p| p.id).collect()
+    }
+
+    /// Put the pins in the order `ids` gives (bottom to top); pins it does
+    /// not name keep their places among themselves, on top.
+    pub fn set_order(&mut self, ids: &[u64]) {
+        let rank = |id: u64| ids.iter().position(|&i| i == id).unwrap_or(usize::MAX);
+        self.pins.sort_by_key(|p| rank(p.id));
+    }
+
+    /// Put the pins `ids` on top of every other pin (`front`), or under
+    /// them all, keeping their order among themselves.
+    pub fn bring(&mut self, ids: &[u64], front: bool) {
+        let (mut moved, rest): (Vec<Pin>, Vec<Pin>) = self.pins.drain(..).partition(|p| ids.contains(&p.id));
+        if front {
+            self.pins = rest;
+            self.pins.append(&mut moved);
+        } else {
+            moved.extend(rest);
+            self.pins = moved;
         }
+    }
+
+    /// Pin `id`'s place, if it has one.
+    pub fn place(&self, id: u64) -> Option<Pin> {
+        self.pins.iter().find(|p| p.id == id).copied()
     }
 
     /// Add a place for a new pin.
@@ -538,52 +603,77 @@ pub fn rotate_knob(frame: &Obb) -> ([f32; 2], [f32; 2]) {
     (top, knob)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Gesture {
-    /// `moved` once the pointer has travelled past the drag slop.
-    Move { id: u64, start: [f32; 2], center: [f32; 2], moved: bool },
-    Resize { id: u64, x: i8, y: i8, frame: Obb, scale: f32 },
-    Rotate { id: u64, start: [f32; 2], angle: f32 },
+    /// The picked pins moving with the pointer, from where they were at
+    /// the press (`from`); `moved` once it has travelled past the slop.
+    Move { start: [f32; 2], from: Vec<Pin>, moved: bool },
+    /// Resized about the corner opposite `(x, y)` of `frame`, the picked
+    /// pins' frame at the press. They keep their proportions.
+    Resize { x: i8, y: i8, frame: Obb, from: Vec<Pin> },
+    /// Turned about `center`, the middle of their frame.
+    Rotate { start: [f32; 2], center: [f32; 2], from: Vec<Pin> },
 }
 
 /// What a press did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Press {
-    /// Missed every pin; the press is the Select tool's.
+    /// Missed every pin and the picked pins' frame; the press is the
+    /// Select tool's.
     Missed,
-    /// Took a pin (selected it, and maybe started a drag).
-    Took,
+    /// Took a pin or the picked pins (picked it, and maybe started a
+    /// drag). `fresh`: the pick is now that one pin alone, so whatever
+    /// else was picked (the Select tool's objects) is let go of.
+    Took { fresh: bool },
     /// Second press on the same pin: go to the slide its objects are on.
     Open(u64),
+}
+
+/// The frame round the pins `ids` as `pins` shows them: a lone pin's
+/// own, turned with it; several pins' box, upright.
+pub fn picked_frame(ids: &[u64], pins: &[Pinned]) -> Option<Obb> {
+    let mut shown = pins.iter().filter(|p| ids.contains(&p.pin.id));
+    let first = shown.next()?;
+    let Some(second) = shown.next() else { return Some(first.frame()) };
+    let mut bb = first.frame().aabb();
+    for p in std::iter::once(second).chain(shown) {
+        let b = p.frame().aabb();
+        bb = [bb[0].min(b[0]), bb[1].min(b[1]), bb[2].max(b[2]), bb[3].max(b[3])];
+    }
+    Some(Obb { center: center_of(bb), half: [(bb[2] - bb[0]) * 0.5, (bb[3] - bb[1]) * 0.5], angle: 0.0 })
 }
 
 /// What the pointer under the Select tool is doing to pins.
 #[derive(Default)]
 pub struct PinTool {
-    /// The pin whose frame and handles show.
-    pub selected: Option<u64>,
+    /// The pins picked, in the order they were picked: one shows its own
+    /// frame and handles, several a frame round them all.
+    pub selected: Vec<u64>,
+    /// The picked pins only move: other things are picked with them (the
+    /// pins window's ink), so no handles show.
+    pub no_handles: bool,
     gesture: Option<Gesture>,
     last_press: Option<(u64, Instant)>,
 }
 
 impl PinTool {
-    /// A press is being carried out on a pin.
+    /// A press is being carried out on pins.
     pub fn busy(&self) -> bool {
         self.gesture.is_some()
     }
 
-    /// The press started on a pin and moved it, resized it or turned it.
+    /// The press moved the picked pins, resized them or turned them.
     pub fn dragging(&self) -> bool {
-        match self.gesture {
-            Some(Gesture::Move { moved, .. }) => moved,
+        match &self.gesture {
+            Some(Gesture::Move { moved, .. }) => *moved,
             Some(_) => true,
             None => false,
         }
     }
 
-    /// Drop the selection and any gesture.
+    /// Let go of every pin and any gesture.
     pub fn clear(&mut self) {
-        self.selected = None;
+        self.selected.clear();
         self.gesture = None;
     }
 
@@ -595,20 +685,53 @@ impl PinTool {
         self.last_press = None;
     }
 
-    /// The selected pin's handle under `q`, if any.
-    fn handle_at(&self, q: [f32; 2], pins: &[Pinned]) -> Option<(u64, PinHandle, Obb)> {
-        let id = self.selected?;
-        let p = pins.iter().find(|p| p.pin.id == id)?;
-        let frame = p.frame();
+    /// The pin picked, when exactly one is.
+    pub fn one(&self) -> Option<u64> {
+        match self.selected.as_slice() {
+            [id] => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// Pick pin `id` and nothing else.
+    pub fn select_only(&mut self, id: u64) {
+        self.selected = vec![id];
+    }
+
+    /// Let go of the picked pins that `keep` turns down (gone, unpinned).
+    pub fn retain(&mut self, keep: impl Fn(u64) -> bool) {
+        self.selected.retain(|&id| keep(id));
+        if self.selected.is_empty() {
+            self.gesture = None;
+        }
+    }
+
+    /// The frame round the picked pins as `pins` shows them (see
+    /// `picked_frame`).
+    pub fn frame(&self, pins: &[Pinned]) -> Option<Obb> {
+        picked_frame(&self.selected, pins)
+    }
+
+    /// The picked pins' places as `pins` shows them.
+    fn places(&self, pins: &[Pinned]) -> Vec<Pin> {
+        pins.iter().filter(|p| self.selected.contains(&p.pin.id)).map(|p| p.pin).collect()
+    }
+
+    /// The picked pins' handle under `q`, if any, and their frame.
+    fn handle_at(&self, q: [f32; 2], pins: &[Pinned]) -> Option<(PinHandle, Obb)> {
+        if self.no_handles {
+            return None;
+        }
+        let frame = self.frame(pins)?;
         handles(&frame)
             .into_iter()
             .rev() // the knob first
             .find(|(h, _)| (h[0] - q[0]).powi(2) + (h[1] - q[1]).powi(2) <= HANDLE_GRAB_PX * HANDLE_GRAB_PX)
-            .map(|(_, h)| (id, h, frame))
+            .map(|(_, h)| (h, frame))
     }
 
-    /// The topmost pin a press at `q` lands on: the selected pin anywhere
-    /// in its frame, any other where one of its objects is drawn.
+    /// The topmost pin a press at `q` lands on: a picked pin anywhere in
+    /// its frame, any other where one of its objects is drawn.
     fn pin_at(&self, q: [f32; 2], pins: &[Pinned]) -> Option<u64> {
         pins.iter()
             .rev()
@@ -618,103 +741,201 @@ impl PinTool {
                     let l = f.to_local(q);
                     l[0].abs() <= f.half[0] && l[1].abs() <= f.half[1]
                 };
-                (self.selected == Some(p.pin.id) && inside()) || p.touches(q)
+                (self.selected.contains(&p.pin.id) && inside()) || p.touches(q)
             })
             .map(|p| p.pin.id)
     }
 
+    /// `q` is inside the frame round several picked pins, where a press
+    /// moves them all.
+    fn inside_frame(&self, q: [f32; 2], pins: &[Pinned]) -> bool {
+        self.selected.len() > 1
+            && self.frame(pins).is_some_and(|f| {
+                let l = f.to_local(q);
+                l[0].abs() <= f.half[0] && l[1].abs() <= f.half[1]
+            })
+    }
+
     /// What is under `q`, for the cursor: a handle, a pin, or nothing.
     pub fn hover(&self, q: [f32; 2], pins: &[Pinned]) -> Option<Option<PinHandle>> {
-        if let Some((_, h, _)) = self.handle_at(q, pins) {
+        if let Some((h, _)) = self.handle_at(q, pins) {
             return Some(Some(h));
         }
-        self.pin_at(q, pins).map(|_| None)
+        (self.pin_at(q, pins).is_some() || self.inside_frame(q, pins)).then_some(None)
     }
 
     /// The handle being dragged, for the cursor.
     pub fn active_handle(&self) -> Option<PinHandle> {
-        match self.gesture? {
-            Gesture::Resize { x, y, .. } => Some(PinHandle::Corner { x, y }),
+        match self.gesture.as_ref()? {
+            Gesture::Resize { x, y, .. } => Some(PinHandle::Corner { x: *x, y: *y }),
             Gesture::Rotate { .. } => Some(PinHandle::Rotate),
             Gesture::Move { .. } => None,
         }
     }
 
-    pub fn press(&mut self, q: [f32; 2], pins: &[Pinned]) -> Press {
+    /// The frame a resize in flight is measured against: the cursor
+    /// follows its corners.
+    pub fn gesture_frame(&self) -> Option<Obb> {
+        match self.gesture.as_ref()? {
+            Gesture::Resize { frame, .. } => Some(*frame),
+            _ => None,
+        }
+    }
+
+    /// A press at `q`. `shift` adds a pin to the pick or takes it out
+    /// (and never starts a resize or turn). A miss leaves the pick as it
+    /// is: the caller lets go of it, or not, as the Select tool's press
+    /// turns out.
+    pub fn press(&mut self, q: [f32; 2], pins: &[Pinned], shift: bool) -> Press {
         self.gesture = None;
-        if let Some((id, h, frame)) = self.handle_at(q, pins) {
-            let pin = pins.iter().find(|p| p.pin.id == id).map(|p| p.pin);
-            let Some(pin) = pin else { return Press::Missed };
-            self.gesture = Some(match h {
-                PinHandle::Corner { x, y } => Gesture::Resize { id, x, y, frame, scale: pin.scale },
-                PinHandle::Rotate => Gesture::Rotate { id, start: q, angle: pin.angle },
-            });
-            self.last_press = None;
-            return Press::Took;
+        if !shift {
+            if let Some((h, frame)) = self.handle_at(q, pins) {
+                let from = self.places(pins);
+                self.gesture = Some(match h {
+                    PinHandle::Corner { x, y } => Gesture::Resize { x, y, frame, from },
+                    PinHandle::Rotate => Gesture::Rotate { start: q, center: frame.center, from },
+                });
+                self.last_press = None;
+                return Press::Took { fresh: false };
+            }
         }
-        let Some(id) = self.pin_at(q, pins) else {
-            self.selected = None;
-            self.last_press = None;
-            return Press::Missed;
-        };
-        let now = Instant::now();
-        if self.last_press.is_some_and(|(last, at)| last == id && now.duration_since(at) <= DOUBLE_CLICK) {
-            self.last_press = None;
-            return Press::Open(id);
+        if let Some(id) = self.pin_at(q, pins) {
+            let now = Instant::now();
+            if !shift && self.last_press.is_some_and(|(last, at)| last == id && now.duration_since(at) <= DOUBLE_CLICK) {
+                self.last_press = None;
+                return Press::Open(id);
+            }
+            self.last_press = Some((id, now));
+            let fresh = if shift {
+                match self.selected.iter().position(|&s| s == id) {
+                    Some(i) => {
+                        self.selected.remove(i);
+                    }
+                    None => self.selected.push(id),
+                }
+                false
+            } else if !self.selected.contains(&id) {
+                self.select_only(id);
+                true
+            } else {
+                false
+            };
+            // Shift+click only edits the pick; a drag that follows moves
+            // whatever is picked afterwards.
+            if self.selected.contains(&id) {
+                self.start_move(q, pins);
+            }
+            return Press::Took { fresh };
         }
-        self.last_press = Some((id, now));
-        self.selected = Some(id);
-        let center = pins.iter().find(|p| p.pin.id == id).map_or(q, |p| p.pin.center);
-        self.gesture = Some(Gesture::Move { id, start: q, center, moved: false });
-        Press::Took
+        self.last_press = None;
+        if !shift && self.inside_frame(q, pins) {
+            self.start_move(q, pins);
+            return Press::Took { fresh: false };
+        }
+        Press::Missed
+    }
+
+    fn start_move(&mut self, q: [f32; 2], pins: &[Pinned]) {
+        self.gesture = Some(Gesture::Move { start: q, from: self.places(pins), moved: false });
+    }
+
+    /// The Select tool took a press at `q` to move what it has picked:
+    /// the picked pins go along with it.
+    pub fn follow(&mut self, q: [f32; 2], pins: &[Pinned]) {
+        if !self.selected.is_empty() {
+            self.start_move(q, pins);
+        }
+    }
+
+    /// Pick the pins whose frames lie wholly inside `r` (`[x0, y0, x1,
+    /// y1]`, like `q`), with those picked already when `add`.
+    pub fn select_in(&mut self, r: [f32; 4], pins: &[Pinned], add: bool) {
+        if !add {
+            self.selected.clear();
+        }
+        for p in pins {
+            let b = p.frame().aabb();
+            if b[0] >= r[0] && b[1] >= r[1] && b[2] <= r[2] && b[3] <= r[3] && !self.selected.contains(&p.pin.id) {
+                self.selected.push(p.pin.id);
+            }
+        }
     }
 
     /// Carry the gesture to `q`. `snap` (Shift) turns in 15° steps.
     pub fn drag(&mut self, q: [f32; 2], snap: bool, board: &mut PinBoard) {
         let Some(g) = self.gesture.as_mut() else { return };
         match g {
-            Gesture::Move { id, start, center, moved } => {
+            Gesture::Move { start, from, moved } => {
                 let d = [q[0] - start[0], q[1] - start[1]];
                 if !*moved && (d[0] * d[0] + d[1] * d[1]).sqrt() < DRAG_SLOP_PX { return; }
                 *moved = true;
                 // Not a click any more, so not half of a double-click.
                 self.last_press = None;
-                if let Some(pin) = board.get_mut(*id) {
-                    pin.center = [center[0] + d[0], center[1] + d[1]];
+                for p in from.iter() {
+                    if let Some(pin) = board.get_mut(p.id) {
+                        pin.center = [p.center[0] + d[0], p.center[1] + d[1]];
+                    }
                 }
             }
-            Gesture::Resize { id, x, y, frame, scale } => {
+            Gesture::Resize { x, y, frame, from } => {
                 let [hw, hh] = frame.half;
                 let l = frame.to_local(q);
                 // The opposite corner stays put; the pointer is projected
-                // onto the diagonal so the pin keeps its proportions.
+                // onto the diagonal so the pins keep their proportions.
                 let anchor = [-(*x as f32) * hw, -(*y as f32) * hh];
                 let diag = [2.0 * *x as f32 * hw, 2.0 * *y as f32 * hh];
                 let s = ((l[0] - anchor[0]) * diag[0] + (l[1] - anchor[1]) * diag[1]) / (diag[0] * diag[0] + diag[1] * diag[1]);
                 // Never smaller than a few points across.
                 let s = s.max(8.0 / (2.0 * hw.min(hh)).max(1e-3)).max(0.02);
-                if let Some(pin) = board.get_mut(*id) {
-                    pin.scale = (*scale * s).clamp(MIN_SCALE, MAX_SCALE);
-                    pin.center = frame.to_canvas([anchor[0] * (1.0 - s), anchor[1] * (1.0 - s)]);
+                for p in from.iter() {
+                    if let Some(pin) = board.get_mut(p.id) {
+                        let c = frame.to_local(p.center);
+                        pin.center = frame.to_canvas([anchor[0] + (c[0] - anchor[0]) * s, anchor[1] + (c[1] - anchor[1]) * s]);
+                        pin.scale = (p.scale * s).clamp(MIN_SCALE, MAX_SCALE);
+                    }
                 }
             }
-            Gesture::Rotate { id, start, angle } => {
-                let Some(pin) = board.get_mut(*id) else { return };
-                let c = pin.center;
+            Gesture::Rotate { start, center, from } => {
+                let c = *center;
                 let turn = |p: [f32; 2]| (p[1] - c[1]).atan2(p[0] - c[0]);
-                let mut a = *angle + turn(q) - turn(*start);
+                let mut delta = turn(q) - turn(*start);
                 if snap {
-                    a = (a / ROTATE_SNAP).round() * ROTATE_SNAP;
+                    // A lone pin lands on 0°, 15°, 30°…; several turn in
+                    // 15° steps together.
+                    delta = match from.as_slice() {
+                        [one] => ((one.angle + delta) / ROTATE_SNAP).round() * ROTATE_SNAP - one.angle,
+                        _ => (delta / ROTATE_SNAP).round() * ROTATE_SNAP,
+                    };
                 }
-                pin.angle = a;
+                let (sin, cos) = delta.sin_cos();
+                for p in from.iter() {
+                    if let Some(pin) = board.get_mut(p.id) {
+                        let d = [p.center[0] - c[0], p.center[1] - c[1]];
+                        pin.center = [c[0] + cos * d[0] - sin * d[1], c[1] + sin * d[0] + cos * d[1]];
+                        pin.angle = p.angle + delta;
+                    }
+                }
             }
         }
     }
 
-    /// End the gesture at `q`.
-    pub fn release(&mut self, q: [f32; 2], snap: bool, board: &mut PinBoard) {
+    /// End the gesture at `q`. The places the pins had before it, when it
+    /// changed them (a click that never moved changes nothing).
+    pub fn release(&mut self, q: [f32; 2], snap: bool, board: &mut PinBoard) -> Option<Vec<Pin>> {
         self.drag(q, snap, board);
-        self.gesture = None;
+        match self.gesture.take()? {
+            Gesture::Move { moved: false, .. } => None,
+            Gesture::Move { from, .. } | Gesture::Resize { from, .. } | Gesture::Rotate { from, .. } => Some(from),
+        }
+    }
+
+    /// The places the gesture in flight started from, as shown: what an
+    /// undo puts back.
+    pub fn moving(&self) -> &[Pin] {
+        match &self.gesture {
+            Some(Gesture::Move { from, .. } | Gesture::Resize { from, .. } | Gesture::Rotate { from, .. }) => from,
+            None => &[],
+        }
     }
 }
 
@@ -815,7 +1036,7 @@ mod tests {
         assert!(board.pinned(&slides, 0).is_empty());
         assert!(board.any(0), "still there, just hidden");
         let mut tool = PinTool::default();
-        assert_eq!(tool.press([30.0, 50.0], &board.pinned(&slides, 0)), Press::Missed);
+        assert_eq!(tool.press([30.0, 50.0], &board.pinned(&slides, 0), false), Press::Missed);
         assert_eq!(board.take_changed(true), None, "hiding is not saved");
         board.set_hidden(false);
         assert_eq!(board.pinned(&slides, 0)[0].pin.center, [50.0, 50.0]);
@@ -843,7 +1064,7 @@ mod tests {
         assert!(board.pinned(&slides, 0).is_empty());
         assert!(!board.any(0), "nothing to hide on the other slide");
         let mut tool = PinTool::default();
-        assert_eq!(tool.press([30.0, 50.0], &board.pinned(&slides, 0)), Press::Missed);
+        assert_eq!(tool.press([30.0, 50.0], &board.pinned(&slides, 0), false), Press::Missed);
         assert_eq!(board.pinned(&slides, 1).len(), 1);
         assert!(board.any(1));
         // Made global, it shows on the other slide too, and that is saved.
@@ -871,15 +1092,15 @@ mod tests {
         let mut tool = PinTool::default();
 
         // Press on the rectangle's outline, drag by (30, 10).
-        assert_eq!(tool.press([200.0 - 51.0, 200.0], &board.pinned(&slides, 0)), Press::Took);
+        assert_eq!(tool.press([200.0 - 51.0, 200.0], &board.pinned(&slides, 0), false), Press::Took { fresh: true });
         tool.release([200.0 - 51.0 + 30.0, 210.0], false, &mut board);
         assert_eq!(board.get_mut(9).unwrap().center, [230.0, 210.0]);
-        assert_eq!(tool.selected, Some(9));
+        assert_eq!(tool.selected, vec![9]);
 
         // Bottom-right corner out to twice the size: top-left stays.
         let frame = board.pinned(&slides, 0)[0].frame();
         let [tl, _, br, _] = frame.corners();
-        assert_eq!(tool.press(br, &board.pinned(&slides, 0)), Press::Took);
+        assert_eq!(tool.press(br, &board.pinned(&slides, 0), false), Press::Took { fresh: false });
         let far = [tl[0] + 2.0 * (br[0] - tl[0]), tl[1] + 2.0 * (br[1] - tl[1])];
         tool.release(far, false, &mut board);
         let pin = *board.get_mut(9).unwrap();
@@ -889,7 +1110,7 @@ mod tests {
         // The knob dragged a quarter turn round, snapped.
         let frame = board.pinned(&slides, 0)[0].frame();
         let (_, knob) = rotate_knob(&frame);
-        assert_eq!(tool.press(knob, &board.pinned(&slides, 0)), Press::Took);
+        assert_eq!(tool.press(knob, &board.pinned(&slides, 0), false), Press::Took { fresh: false });
         let r = (knob[1] - pin.center[1]).abs();
         tool.release([pin.center[0] + r, pin.center[1] + 3.0], true, &mut board);
         assert!((board.get_mut(9).unwrap().angle - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
@@ -906,17 +1127,91 @@ mod tests {
         board.refresh(&slides);
         let mut tool = PinTool::default();
         let on = [30.0, 50.0];
-        assert_eq!(tool.press(on, &board.pinned(&slides, 0)), Press::Took);
+        assert_eq!(tool.press(on, &board.pinned(&slides, 0), false), Press::Took { fresh: true });
         tool.release(on, false, &mut board);
-        assert_eq!(tool.press(on, &board.pinned(&slides, 0)), Press::Open(4));
+        assert_eq!(tool.press(on, &board.pinned(&slides, 0), false), Press::Open(4));
         // The empty middle of an unselected ink pin is not the pin…
         tool.clear();
-        assert_eq!(tool.press([50.0, 50.0], &board.pinned(&slides, 0)), Press::Missed);
+        assert_eq!(tool.press([50.0, 50.0], &board.pinned(&slides, 0), false), Press::Missed);
         // …but once it is selected, its frame is.
-        tool.selected = Some(4);
-        assert_eq!(tool.press([50.0, 50.0], &board.pinned(&slides, 0)), Press::Took);
+        tool.selected = vec![4];
+        assert_eq!(tool.press([50.0, 50.0], &board.pinned(&slides, 0), false), Press::Took { fresh: false });
         tool.release([50.0, 50.0], false, &mut board);
-        assert_eq!(tool.press([400.0, 400.0], &board.pinned(&slides, 0)), Press::Missed);
-        assert_eq!(tool.selected, None);
+        // A miss is the Select tool's; the caller lets go of the pick.
+        assert_eq!(tool.press([400.0, 400.0], &board.pinned(&slides, 0), false), Press::Missed);
+        assert_eq!(tool.selected, vec![4]);
+    }
+
+    /// Two pins of a 40 × 40 box each, side by side.
+    fn two_pins() -> (Vec<Option<Canvas>>, PinBoard) {
+        let mut c = Canvas::default();
+        c.layers[0].shapes.push(rect([0.0, 0.0], [40.0, 40.0], 1));
+        c.layers[0].shapes.push(rect([100.0, 0.0], [140.0, 40.0], 2));
+        let slides = vec![Some(c)];
+        let mut board = PinBoard::new(vec![
+            Pin { id: 1, center: [100.0, 100.0], scale: 1.0, angle: 0.0, local: false },
+            Pin { id: 2, center: [300.0, 100.0], scale: 1.0, angle: 0.0, local: false },
+        ]);
+        board.refresh(&slides);
+        (slides, board)
+    }
+
+    #[test]
+    fn shift_adds_pins_and_a_drag_moves_them_all() {
+        let (slides, mut board) = two_pins();
+        let mut tool = PinTool::default();
+        let on = |x: f32| [x - 20.0, 100.0];
+        assert_eq!(tool.press(on(100.0), &board.pinned(&slides, 0), false), Press::Took { fresh: true });
+        tool.release(on(100.0), false, &mut board);
+        assert_eq!(tool.press(on(300.0), &board.pinned(&slides, 0), true), Press::Took { fresh: false });
+        assert_eq!(tool.selected, vec![1, 2]);
+        let before = tool.release([on(300.0)[0] + 10.0, 120.0], false, &mut board).expect("moved");
+        assert_eq!(before.len(), 2, "both places kept for the undo");
+        assert_eq!(board.place(1).unwrap().center, [110.0, 120.0]);
+        assert_eq!(board.place(2).unwrap().center, [310.0, 120.0]);
+        // Shift on a picked pin takes it out again.
+        assert_eq!(tool.press([90.0, 120.0], &board.pinned(&slides, 0), true), Press::Took { fresh: false });
+        assert_eq!(tool.selected, vec![2]);
+    }
+
+    #[test]
+    fn several_pins_share_one_frame_that_resizes_and_turns_them_together() {
+        let (slides, mut board) = two_pins();
+        let mut tool = PinTool { selected: vec![1, 2], ..Default::default() };
+        let frame = tool.frame(&board.pinned(&slides, 0)).unwrap();
+        assert_eq!(frame.aabb(), [78.0, 78.0, 322.0, 122.0], "round both, upright");
+        // Inside the frame, between the pins: moves them both.
+        assert_eq!(tool.press([200.0, 100.0], &board.pinned(&slides, 0), false), Press::Took { fresh: false });
+        tool.release([200.0, 100.0], false, &mut board);
+        // Bottom-right corner out to twice the size: the top-left stays
+        // and the gap between them doubles.
+        let [tl, _, br, _] = frame.corners();
+        assert_eq!(tool.press(br, &board.pinned(&slides, 0), false), Press::Took { fresh: false });
+        tool.release([tl[0] + 2.0 * (br[0] - tl[0]), tl[1] + 2.0 * (br[1] - tl[1])], false, &mut board);
+        let (a, b) = (board.place(1).unwrap(), board.place(2).unwrap());
+        assert!((a.scale - 2.0).abs() < 1e-3 && (b.scale - 2.0).abs() < 1e-3);
+        assert!(((b.center[0] - a.center[0]) - 400.0).abs() < 1e-2, "{a:?} {b:?}");
+        // A half turn about the frame's middle swaps their sides.
+        let frame = tool.frame(&board.pinned(&slides, 0)).unwrap();
+        let (_, knob) = rotate_knob(&frame);
+        let c = frame.center;
+        assert_eq!(tool.press(knob, &board.pinned(&slides, 0), false), Press::Took { fresh: false });
+        tool.release([c[0], c[1] + (c[1] - knob[1])], false, &mut board);
+        let (a2, b2) = (board.place(1).unwrap(), board.place(2).unwrap());
+        assert!(a2.center[0] > b2.center[0], "turned round: {a2:?} {b2:?}");
+        assert!((a2.angle.abs() - std::f32::consts::PI).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_box_picks_the_pins_wholly_inside_it_and_no_handles_when_told() {
+        let (slides, board) = two_pins();
+        let mut tool = PinTool::default();
+        tool.select_in([0.0, 0.0, 200.0, 200.0], &board.pinned(&slides, 0), false);
+        assert_eq!(tool.selected, vec![1]);
+        tool.select_in([0.0, 0.0, 400.0, 200.0], &board.pinned(&slides, 0), true);
+        assert_eq!(tool.selected, vec![1, 2]);
+        tool.no_handles = true;
+        let frame = tool.frame(&board.pinned(&slides, 0)).unwrap();
+        assert_eq!(tool.hover(frame.corners()[2], &board.pinned(&slides, 0)), Some(None), "a move, never a resize");
     }
 }

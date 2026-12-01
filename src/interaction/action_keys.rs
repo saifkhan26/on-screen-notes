@@ -46,6 +46,9 @@ pub enum KeyAction {
     SlideWindow,
     /// Drag a box on the canvas for the slide window to show.
     SlideWindowRegion,
+    NewSlideWindow,
+    /// Focus the app's next window (`true`) or previous one.
+    CycleWindow(bool),
     NewLayer,
     DeleteLayer,
     /// Move the active layer one place up (+1) or down (−1).
@@ -186,6 +189,9 @@ pub fn collect(key: egui::Key, mods: egui::Modifiers, keys: &ParsedHotkeys, out:
         (c.toggle_slide_order, KeyAction::ToggleSlideOrder),
         (c.slide_window, KeyAction::SlideWindow),
         (c.slide_window_region, KeyAction::SlideWindowRegion),
+        (c.new_slide_window, KeyAction::NewSlideWindow),
+        (c.next_window, KeyAction::CycleWindow(true)),
+        (c.prev_window, KeyAction::CycleWindow(false)),
         (c.new_layer, KeyAction::NewLayer),
         (c.delete_layer, KeyAction::DeleteLayer),
         (c.move_layer_up, KeyAction::MoveLayer(1)),
@@ -259,6 +265,8 @@ mod tests {
         assert_eq!(press(&keys, egui::Key::F, ctrl | egui::Modifiers::SHIFT), vec![], "Ctrl+Shift+F is the freeze");
         assert_eq!(press(&keys, egui::Key::G, ctrl | egui::Modifiers::SHIFT), vec![KeyAction::Group(false)]);
         assert_eq!(press(&keys, egui::Key::A, ctrl), vec![KeyAction::SelectAll]);
+        assert_eq!(press(&keys, egui::Key::Backtick, ctrl), vec![KeyAction::CycleWindow(true)]);
+        assert_eq!(press(&keys, egui::Key::Backtick, ctrl | egui::Modifiers::SHIFT), vec![KeyAction::CycleWindow(false)]);
         let cfg: HotkeysConfig = toml::from_str("[canvas]\nselect_all = \"alt+shift+a\"\n").unwrap();
         let rebound = cfg.parsed();
         assert_eq!(press(&rebound, egui::Key::A, ctrl), vec![], "rebound: Ctrl+A is free");

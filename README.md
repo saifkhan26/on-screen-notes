@@ -328,7 +328,8 @@ Every action is one undo step. Things worth knowing:
   spot and view, and goes there with them selected.
 - **Move to slide…** (the bar's arrow-into-box button) lists the other
   slides; the selection leaves this slide and lands on the one picked,
-  where it shows now on screen through that slide's own view. One undo
+  where it shows now on screen through that slide's own view. You go
+  there with the moved objects still selected, ready to place. One undo
   step on each slide; moved objects leave their pin.
 - **Slide window** — right-click a slide in the slide panel and pick
   "Open in a window" to show it in a second window with its own pan and
