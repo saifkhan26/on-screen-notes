@@ -160,6 +160,7 @@ impl OnScreenNotesApp {
         let found = find(self.canvases.pinned()).or_else(|| find(self.canvases.global_pins()));
         let Some((slide, members, anchor)) = found else { return };
         self.canvases.go_to(slide);
+        self.view_placed();
         self.ws.pin_tool.clear();
         // Only the view moves, so the slide is not flagged for the autosave.
         let (pan, zoom) = self.canvases.active_view_mut();

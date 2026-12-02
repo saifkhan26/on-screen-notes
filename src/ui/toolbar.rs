@@ -43,6 +43,9 @@ pub fn show(
     // colour (`config.accent`), in the settings popup.
     ui_scale: &mut f32,
     accent: &mut [u8; 3],
+    // Fit each slide gone to (`config.fit_on_slide_change`), in the
+    // settings popup.
+    fit_slides: &mut bool,
     // Shape snap, smart guides and keep proportions on / off, in the
     // settings popup.
     snaps: (&mut bool, &mut bool, &mut bool),
@@ -171,6 +174,7 @@ pub fn show(
                         pressure_curve,
                         ui_scale,
                         accent,
+                        fit_slides,
                         shape_snap: snaps.0,
                         smart_guides: snaps.1,
                         keep_proportions: snaps.2,
@@ -1035,6 +1039,7 @@ struct Settings<'a> {
     pressure_curve: &'a mut f32,
     ui_scale: &'a mut f32,
     accent: &'a mut [u8; 3],
+    fit_slides: &'a mut bool,
     shape_snap: &'a mut bool,
     smart_guides: &'a mut bool,
     keep_proportions: &'a mut bool,
@@ -1116,6 +1121,14 @@ fn general_page(ui: &mut egui::Ui, s: Settings) {
     };
     theme::setting_row(ui, "UI size", Some(&hint), |ui| ui_scale_stepper(ui, s.ui_scale, c));
     colour_row(ui, "Accent", Some("The tool in use, switches, picks and the selection"), "osn_settings_custom_accent", &ACCENTS, s.accent);
+
+    theme::section(ui, "Slides");
+    theme::setting_row(
+        ui,
+        "Fit on slide change",
+        Some("Zoomed to show all of it, the same on any screen. Off, as you left it"),
+        |ui| theme::switch(ui, s.fit_slides),
+    );
 
     theme::section(ui, "Background");
     theme::setting_row(ui, "Opacity", Some("How much the canvas covers what is behind it"), |ui| {
@@ -1387,6 +1400,7 @@ mod tests {
             &mut cfg.pressure_curve,
             &mut cfg.ui_scale,
             &mut cfg.accent,
+            &mut cfg.fit_on_slide_change,
             (&mut cfg.shape_snap, &mut cfg.smart_guides, &mut cfg.keep_proportions),
             (&mut cfg.beside_fit, &mut cfg.beside_side),
             (&mut cfg.picture_search, "Reading pictures: 12 of 340", &mut cfg.browser_link, "Listening on 127.0.0.1:47823 · connected: Firefox", &mut false),

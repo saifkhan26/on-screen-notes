@@ -31,6 +31,13 @@ impl OnScreenNotesApp {
         self.ws.view_glide = None;
         self.ws.peek = None;
         self.ws.tool.select.sel.clear();
+        // The slide shown in its place is fitted (if asked for); one after
+        // it is one down now.
+        self.fitted_slide = match self.fitted_slide {
+            Some(f) if f == idx => None,
+            Some(f) if f > idx && self.canvases.count() < before => Some(f - 1),
+            other => other,
+        };
         // The slide windows follow their slides to their new numbers, or
         // close with them.
         if self.canvases.count() < before {
@@ -58,6 +65,7 @@ impl OnScreenNotesApp {
             let map = |i: usize| if i >= idx { i + 1 } else { i };
             self.windows_renumber(map);
             self.overlay_cache.slides_moved(map);
+            self.fitted_slide = self.fitted_slide.map(map);
             if let Some(p) = self.ws.picture_colours.as_mut() {
                 p.at.0 = map(p.at.0);
             }
@@ -138,6 +146,8 @@ impl OnScreenNotesApp {
         let map = |i: usize| crate::canvas::moved_index(from, to, i);
         self.windows_renumber(map);
         self.overlay_cache.slides_moved(map);
+        // The slide shown keeps its view under its new number.
+        self.fitted_slide = self.fitted_slide.map(map);
         if let Some(g) = self.ws.view_glide.as_mut() {
             g.slide = map(g.slide);
         }

@@ -226,6 +226,10 @@ pub struct OnScreenNotesApp {
     /// A pin double-clicked (or "Go to its slide") on the pins board: the
     /// main window goes to its slide once the slide window's frame is over.
     pin_to_open: Option<u64>,
+    /// The main window's slide whose view is settled: fitted, placed by
+    /// what went there, or seen with `config.fit_on_slide_change` off.
+    /// Another slide shown there is fitted (`fit_new_slide`).
+    fitted_slide: Option<usize>,
     /// Objects dropped on the main window from the slide window's frame,
     /// to select there once that frame is over: their slide, and them.
     main_select: Option<(usize, crate::canvas::hit::Selection)>,
@@ -636,6 +640,7 @@ impl OnScreenNotesApp {
             main_canvas: None,
             main_select: None,
             pin_to_open: None,
+            fitted_slide: None,
             pins_window: None,
             running: None,
             media_imports: Vec::new(),

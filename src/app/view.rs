@@ -144,6 +144,43 @@ impl OnScreenNotesApp {
             });
     }
 
+    /// With `config.fit_on_slide_change`, a slide the main window comes
+    /// to is fitted to show everything on it, at once, before it is
+    /// drawn: the same on any screen. One still opening is waited for,
+    /// and so is the first drawn canvas, whose bars the fit keeps clear
+    /// of. Run at the start of the main window's pass. Slide windows fit
+    /// their slides themselves.
+    pub(super) fn fit_new_slide(&mut self, ctx: &egui::Context) {
+        let now = self.canvases.active_index();
+        if self.canvases.in_view() || self.fitted_slide == Some(now) {
+            return;
+        }
+        // Off, the slide keeps its view; switched on, this one still
+        // does, and only the next slide gone to is fitted.
+        if !self.config.fit_on_slide_change {
+            self.fitted_slide = Some(now);
+            return;
+        }
+        if self.canvases.opening().is_some() || !self.overlay_cache.has_canvas_rect() {
+            return;
+        }
+        self.fitted_slide = Some(now);
+        // An empty slide keeps its view.
+        let Some(b) = self.slide_bounds() else { return };
+        let to = self.view_fitting(b, interaction::zoom_pan::FIT_MAX_ZOOM, ctx);
+        self.ws.view_glide = None;
+        let (pan, zoom) = self.canvases.active_view_mut();
+        (*pan, *zoom) = to;
+    }
+
+    /// The main window went to a slide and placed its view there itself
+    /// (find, a pin, objects moved there): no fit on top of it.
+    pub(super) fn view_placed(&mut self) {
+        if !self.canvases.in_view() {
+            self.fitted_slide = Some(self.canvases.active_index());
+        }
+    }
+
     pub(super) fn zoom_to_fit(&mut self, ctx: &egui::Context) {
         match self.slide_bounds() {
             Some(b) => {

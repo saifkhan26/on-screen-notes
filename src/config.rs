@@ -164,6 +164,12 @@ pub struct AppConfig {
     #[serde(default = "default_slide_panel_open")]
     pub slide_panel_open: bool,
 
+    /// Each slide the main window goes to is fitted to show everything
+    /// on it, so it looks the same on any screen, instead of coming back
+    /// at the view it was left at. Off until switched on in the settings.
+    #[serde(default)]
+    pub fit_on_slide_change: bool,
+
     /// What Ctrl+Tab / Ctrl+Shift+Tab step through; switched from the
     /// slide panel.
     #[serde(default)]
@@ -315,6 +321,15 @@ mod ui_scale_tests {
     }
 
     #[test]
+    fn a_config_without_fit_on_slide_change_loads_with_it_off() {
+        let cfg = AppConfig { fit_on_slide_change: true, ..AppConfig::default() };
+        let text = ron::to_string(&cfg).unwrap();
+        assert!(text.contains(",fit_on_slide_change:true"), "{text}");
+        let old: AppConfig = ron::from_str(&text.replace(",fit_on_slide_change:true", "")).unwrap();
+        assert!(!old.fit_on_slide_change);
+    }
+
+    #[test]
     fn a_config_without_a_ui_scale_loads_at_100_percent() {
         let cfg = AppConfig { ui_scale: 1.5, ..AppConfig::default() };
         let text = ron::to_string(&cfg).unwrap();
@@ -387,6 +402,7 @@ impl Default for AppConfig {
             smoothing: SmoothingOptions::default(),
             ffmpeg_path: None,
             slide_panel_open: true,
+            fit_on_slide_change: false,
             slide_tab_order: SlideTabOrder::default(),
             arrange_apart: true,
             shape_snap: true,
