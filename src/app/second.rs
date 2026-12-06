@@ -163,11 +163,6 @@ impl OnScreenNotesApp {
             .collect()
     }
 
-    /// `hwnd` is one of the app's windows: the overlay or a second one.
-    pub(super) fn is_app_window(&self, hwnd: isize) -> bool {
-        hwnd != 0 && (hwnd == self.osn_hwnd || self.slide_windows.iter().chain(self.pins_window.as_ref()).any(|s| s.win.hwnd() == hwnd))
-    }
-
     /// Every second window, slide windows first.
     pub(super) fn seconds_mut(&mut self) -> impl Iterator<Item = &mut Second> {
         self.slide_windows.iter_mut().chain(self.pins_window.as_mut())

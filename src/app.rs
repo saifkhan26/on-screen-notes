@@ -148,20 +148,6 @@ pub struct OnScreenNotesApp {
     /// dispatch while set.
     region_select: Option<RegionSelect>,
 
-    /// HWND of the window OSN is currently pinned to follow, stored
-    /// as the platform-native integer. `None` = no pin. On Windows,
-    /// each frame we read `GetWindowRect(hwnd)` and re-issue
-    /// `ViewportCommand::OuterPosition` + `InnerSize` only when the
-    /// rect changes.
-    pinned_hwnd: Option<isize>,
-    /// True while the user has armed pin-picking via the toolbar
-    /// button; the next external LMB-down captures whichever
-    /// top-level window the cursor sits over and stores it in
-    /// `pinned_hwnd`.
-    pin_picking: bool,
-    /// LMB state on the previous frame — used to detect the rising
-    /// edge of a click during pin-picking.
-    pin_prev_lmb: bool,
     /// The slides' pictures read for finding ones like a picture; read
     /// only once find is given one.
     picture_index: crate::canvas::picture_index::PictureIndex,
@@ -178,9 +164,6 @@ pub struct OnScreenNotesApp {
     /// Each tag's bars for the tag row's likely tags, kept from one
     /// picture to the next.
     tag_bars: similar::TagBars,
-    /// Last rect applied via `ViewportCommand` so we can skip the
-    /// re-emit when the target window hasn't moved.
-    pinned_last_rect: Option<(i32, i32, i32, i32)>,
 
     /// `true` if `ffmpeg -version` succeeded at app startup. Drives
     /// the MP4-vs-GIF branch in `toggle_record`.
@@ -212,6 +195,9 @@ pub struct OnScreenNotesApp {
     window_cycle: Option<(Option<WindowKind>, bool)>,
     /// Waiting for a click on the slide window this should show in.
     window_pick: Option<second::OpenTarget>,
+    /// The main window had the keyboard last frame: when it gets it, the
+    /// second windows not "On top" are put back over it.
+    main_focused: bool,
     /// The toolbar filter's counts, and the slide state they were counted
     /// for (`media_counts`).
     media_counts: Option<(MediaCountsKey, ui::media_filter::Counts)>,
@@ -226,6 +212,10 @@ pub struct OnScreenNotesApp {
     /// A pin double-clicked (or "Go to its slide") on the pins board: the
     /// main window goes to its slide once the slide window's frame is over.
     pin_to_open: Option<u64>,
+    /// The main window's slide whose view is settled: fitted, placed by
+    /// what went there, or seen with `config.fit_on_slide_change` off.
+    /// Another slide shown there is fitted (`fit_new_slide`).
+    fitted_slide: Option<usize>,
     /// Objects dropped on the main window from the slide window's frame,
     /// to select there once that frame is over: their slide, and them.
     main_select: Option<(usize, crate::canvas::hit::Selection)>,
@@ -612,16 +602,12 @@ impl OnScreenNotesApp {
             region_select: None,
             loupe: None,
             pending_freeze: None,
-            pinned_hwnd: None,
-            pin_picking: false,
-            pin_prev_lmb: false,
             picture_index: Default::default(),
             picture_vectors: Default::default(),
             tag_rejections: None,
             copy_ignores: None,
             dup_check: None,
             tag_bars: Default::default(),
-            pinned_last_rect: None,
             ffmpeg_available: crate::recording::detect_ffmpeg(),
             obj_clipboard: (Vec::new(), Vec::new()),
             paste_count: 0,
@@ -632,10 +618,12 @@ impl OnScreenNotesApp {
             window_close: false,
             window_cycle: None,
             window_pick: None,
+            main_focused: false,
             media_counts: None,
             main_canvas: None,
             main_select: None,
             pin_to_open: None,
+            fitted_slide: None,
             pins_window: None,
             running: None,
             media_imports: Vec::new(),
@@ -719,8 +707,6 @@ impl eframe::App for OnScreenNotesApp {
 
         // ---- First-frame init -------------------------------------------
         // On startup, explicitly tell the OS: "we want input by default".
-        // Only pin-picking makes the window pass clicks through, and only
-        // while it runs.
         if self.first_frame {
             ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(false));
             // Open focused, like any app. (The window used to be made
@@ -747,9 +733,13 @@ impl eframe::App for OnScreenNotesApp {
 
         let (pen_events, client_origin) = self.smoothed_pen_events(ctx);
 
-        self.follow_pinned_window(ctx);
+        self.escape_closes(ctx);
 
         self.update_loupe(ctx);
+
+        // The window has no frame: its own edge bands resize it. Shown
+        // before the canvas so a press on them never starts a stroke.
+        ui::window_edges::resize_edges(ctx);
 
         // ---- This window's canvas, its tool and its UI -------------------
         self.ws.hwnd = self.osn_hwnd;

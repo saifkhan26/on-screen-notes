@@ -142,7 +142,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
   if (msg.type === "osn-relay-toast") {
-    toast(sender.tab, msg.text, msg.kind, msg.actions);
+    toast(sender.tab, msg.text, msg.kind, msg.actions, msg.pics || [], msg.id || "");
     return;
   }
   if (msg.type === "osn-artists") {
@@ -153,6 +153,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
   if (msg.type === "osn-never") {
+    if (sender.tab && !msg.quiet) toast(sender.tab, `Telling On-Screen Notes about @${msg.author}…`, "");
     setNever(msg.author, msg.never !== false, !!msg.undo).then((r) => {
       if (sender.tab && !msg.quiet) toast(sender.tab, r.ok ? r.message : r.error, r.ok ? "ok" : "error");
       sendResponse(r);
@@ -184,7 +185,12 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
   if (msg.type === "osn-check") {
-    checkPicture(msg.desc, sender.tab).then(sendResponse);
+    checkPicture(msg.desc, msg.quiet !== false).then(sendResponse);
+    return true;
+  }
+  if (msg.type === "osn-tag-copies") {
+    // `author`: a name typed in a note's box, over who posted it.
+    tagCopies(msg.author ? { ...msg.desc, author: String(msg.author).replace(/^[@#]+/, "") } : msg.desc).then(sendResponse);
     return true;
   }
   if (msg.type === "osn-look") {
@@ -200,7 +206,19 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
   if (msg.type === "osn-check-artist") {
-    checkArtist(msg.author).then(sendResponse);
+    checkArtist(msg.author, msg.open !== false).then(sendResponse);
+    return true;
+  }
+  if (msg.type === "osn-link-artist") {
+    linkArtist(msg.author, msg.tag).then(sendResponse);
+    return true;
+  }
+  if (msg.type === "osn-artist-tags") {
+    artistTags().then(sendResponse);
+    return true;
+  }
+  if (msg.type === "osn-tag-typed") {
+    tagTyped(msg.items || [], msg.author).then(sendResponse);
     return true;
   }
 });
@@ -448,6 +466,7 @@ async function sendSelected(tab, info) {
     toast(tab, "Highlight some text first", "error");
     return;
   }
+  toast(tab, "Sending the text…", "");
   const r = await sendText(text, info.pageUrl || tab.url || "", tab);
   toast(tab, r.ok ? r.message : r.error, r.ok ? "ok" : "error");
 }
@@ -456,6 +475,7 @@ async function sendSelected(tab, info) {
 // the app reads it, so the extension needs no permission to.
 async function sendClipboard(tab) {
   await ensureContent(tab); // for its note
+  toast(tab, "Sending what's on the clipboard…", "");
   try {
     const app = await appStatus();
     if (!app.running) throw new Error(NOT_RUNNING);
@@ -472,19 +492,90 @@ async function sendClipboard(tab) {
   }
 }
 
-// Ask the app for its tag for `author`; it opens its find on the tag
-// when it has one. `{ ok, message }`.
-async function checkArtist(author) {
+// Ask the app for its tag for `author`; with `open`, it opens its find on
+// the tag when it has one (else it only answers). `{ ok, message, found }`.
+async function checkArtist(author, open = true) {
   try {
-    const j = await appRequest("POST", "/v1/artist", { headers: { "X-OSN-Author": enc(author) } });
-    const unread = j.unread ? ` (${j.unread} slide${j.unread === 1 ? "" : "s"} not read yet)` : "";
-    if (!j.found) return { ok: true, message: `No #${j.tag} on your slides yet${unread}` };
-    const things = j.objects === 1 ? "1 thing" : `${j.objects} things`;
-    const slides = j.slides === 1 ? "1 slide" : `${j.slides} slides`;
-    return { ok: true, message: `#${j.tag}: ${things} on ${slides} — showing them in On-Screen Notes${unread}` };
+    const j = await appRequest("POST", "/v1/artist", { headers: { "X-OSN-Author": enc(author), "X-OSN-Open": open ? "1" : "0" } });
+    return { ok: true, found: !!j.found, message: artistAnswer(j, author, open) };
   } catch (e) {
     return { ok: false, error: e?.message || String(e) };
   }
+}
+
+// What the app said of `author` (`/v1/artist`'s answer), in words;
+// `shown`: its find opened on them.
+function artistAnswer(j, author, shown) {
+  const unread = j.unread ? ` (${j.unread} slide${j.unread === 1 ? "" : "s"} not read yet)` : "";
+  const tag = j.tag || (j.aliases || [])[0] || author;
+  if (!j.found) return `No #${tag} on your slides yet${unread}`;
+  const things = j.objects === 1 ? "1 thing" : `${j.objects} things`;
+  const slides = j.slides === 1 ? "1 slide" : `${j.slides} slides`;
+  const also = (j.aliases || []).filter((a) => a !== tag);
+  const aka = also.length ? ` (also ${also.slice(0, 3).map((a) => `#${a}`).join(", ")})` : "";
+  // Known by another spelling, or a tag linked to the handle.
+  const name = tag.toLowerCase() !== author.toLowerCase() ? `@${author} → #${tag}` : `#${tag}`;
+  return `${name}${aka}: ${things} on ${slides}${shown ? " — showing them in On-Screen Notes" : ""}${unread}`;
+}
+
+// "Same artist as #tag": the app links the handle to the tag it has.
+// `{ ok, found, message }`.
+async function linkArtist(author, tag) {
+  try {
+    const j = await appRequest("POST", "/v1/link-artist", { headers: { "X-OSN-Author": enc(author), "X-OSN-Tag": enc(tag) } });
+    forgetArtists([author]);
+    artistTagsCache = null;
+    const show = { label: "Show in app", msg: { type: "osn-check-artist", author, open: true }, answer: true, busy: "Showing them in On-Screen Notes…" };
+    return { ok: true, found: !!j.found, message: `Linked: ${artistAnswer(j, author, false)}`, actions: j.found ? [show] : [] };
+  } catch (e) {
+    const none = /no such tag/.test(e?.message || "");
+    return { ok: false, error: none ? `No #${String(tag).replace(/^#/, "")} on your slides — pick one of the tags offered` : e?.message || String(e) };
+  }
+}
+
+// The artists' tags on the slides, most used first, for the box that
+// takes one: `{ ok, tags: [{ tag, objects }] }`. Kept a minute.
+let artistTagsCache = null; // { at, tags }
+async function artistTags() {
+  if (artistTagsCache && Date.now() - artistTagsCache.at < ARTIST_KEEP_MS) return { ok: true, tags: artistTagsCache.tags };
+  try {
+    const j = await appRequest("GET", "/v1/artist-tags", { quiet: true });
+    artistTagsCache = { at: Date.now(), tags: j.tags || [] };
+    return { ok: true, tags: artistTagsCache.tags };
+  } catch (e) {
+    return { ok: false, tags: [], error: e?.message || String(e) };
+  }
+}
+
+// Tag pictures sent with no artist with one typed in the note: each of
+// `items` is `{ sent, page, post, media }` (`sent`: the number the app
+// answered the send with). `{ ok, message }`.
+async function tagTyped(items, typed) {
+  const author = String(typed || "").trim().replace(/^[@#]+/, "");
+  if (!author) return { ok: false, error: "Type who made it" };
+  let done = 0;
+  let gone = 0;
+  let error = "";
+  for (const it of items) {
+    try {
+      const headers = { "X-OSN-Author": enc(author), "X-OSN-Page": enc(it.page || ""), "X-OSN-Post": enc(it.post || ""), "X-OSN-Media": enc(it.media || "") };
+      if (Number.isInteger(it.sent)) headers["X-OSN-Sent"] = String(it.sent);
+      await appRequest("POST", "/v1/tag-sent", { headers });
+      done++;
+    } catch (e) {
+      if (/not sent this run/.test(e?.message || "")) gone++;
+      else error = e?.message || String(e);
+    }
+  }
+  forgetArtists([author]);
+  artistTagsCache = null;
+  if (done) {
+    await rememberArtist(author, "");
+    const what = items.length === 1 ? "it" : done === items.length ? `all ${done}` : `${done} of ${items.length}`;
+    return { ok: true, message: `Tagged ${what} #${author} in On-Screen Notes` };
+  }
+  if (gone) return { ok: false, error: "On-Screen Notes doesn't have that from this run any more — tag it there" };
+  return { ok: false, error: error || "Couldn't tag it" };
 }
 
 // ---- Looking at a picture: on a slide already? like it? ---------------
@@ -516,15 +607,45 @@ async function smallPicture(desc, side) {
   return c.convertToBlob({ type: "image/jpeg", quality: 0.9 });
 }
 
-// Which slides hold this picture: `{ ok, found: [{ index, name }] }`.
-// Never asks to connect: it runs as the pointer moves.
-async function checkPicture(desc) {
+// Which slides hold this picture (five at most), how many copies there
+// are and how many have no artist's tag: `{ ok, found: [{ index, name }],
+// copies, untagged }`. `quiet` (as the pointer moves): never asks to
+// connect.
+async function checkPicture(desc, quiet = true) {
   try {
     const pic = await smallPicture(desc, 512);
-    const j = await appRequest("POST", "/v1/check", { headers: { "Content-Type": "image/jpeg" }, body: pic, quiet: true });
-    return { ok: true, found: j.found || [] };
+    const j = await appRequest("POST", "/v1/check", { headers: { "Content-Type": "image/jpeg" }, body: pic, quiet });
+    const found = j.found || [];
+    return { ok: true, found, copies: Number.isInteger(j.copies) ? j.copies : found.length, untagged: j.untagged || 0 };
   } catch (e) {
     return { ok: false, error: e?.message || String(e) };
+  }
+}
+
+// Tag the copies of this picture on the slides that have no artist's tag
+// with `desc.author`. `{ ok, tagged, tag, message }` or `{ ok: false, error }`.
+async function tagCopies(desc) {
+  try {
+    const pic = await smallPicture(desc, 512);
+    const headers = {
+      "Content-Type": "image/jpeg",
+      "X-OSN-Author": enc(desc.author),
+      "X-OSN-Site": enc(desc.site || ""),
+      "X-OSN-Post": enc(desc.post || ""),
+      "X-OSN-Page": enc(desc.page || ""),
+      "X-OSN-Media": enc((desc.urls || [])[0] || ""),
+    };
+    const j = await appRequest("POST", "/v1/tag-copies", { headers, body: pic });
+    forgetArtists([desc.author]);
+    if (j.tagged) {
+      const where = j.tagged === 1 ? "on your slides" : `on its ${j.tagged} copies on your slides`;
+      return { ok: true, tagged: j.tagged, tag: j.tag, message: `Tagged #${j.tag} ${where}` };
+    }
+    if (j.locked) return { ok: false, error: `Not tagged: ${j.locked === 1 ? "its slide is" : "its slides are"} locked` };
+    return { ok: true, tagged: 0, tag: j.tag, message: "It has an artist's tag on your slides already" };
+  } catch (e) {
+    const never = /never the artist/.test(e?.message || "");
+    return { ok: false, error: never ? `Not tagged: @${desc.author} is never the artist` : e?.message || String(e) };
   }
 }
 
@@ -532,16 +653,17 @@ async function lookFor(desc) {
   try {
     const pic = await smallPicture(desc, 1600);
     await appRequest("POST", "/v1/find", { headers: { "Content-Type": "image/jpeg" }, body: pic });
-    return { ok: true, message: "On-Screen Notes is looking for pictures like it on your slides" };
+    return { ok: true, message: "Showing it in On-Screen Notes" };
   } catch (e) {
     return { ok: false, error: e?.message || String(e) };
   }
 }
 
 // A note on the page; `actions`: buttons, each `{ label, msg }` — a
-// click sends `msg` here, as a content script would.
-function toast(tab, text, kind, actions = []) {
-  if (tab) api.tabs.sendMessage(tab.id, { type: "osn-toast", text, kind, actions }, { frameId: 0 }).catch(() => {});
+// click sends `msg` here, as a content script would. `pics`: addresses
+// of the pictures it is about (the first is shown beside it).
+function toast(tab, text, kind, actions = [], pics = [], id = "") {
+  if (tab) api.tabs.sendMessage(tab.id, { type: "osn-toast", text, kind, actions, pics, id }, { frameId: 0 }).catch(() => {});
 }
 
 // ---- What the app knows of artists -------------------------------------
@@ -620,8 +742,10 @@ async function sendFromMenu(info, tab, mode) {
       name: "",
     };
     await ensureContent(tab);
+    const pics = info.mediaType === "video" ? [] : [info.srcUrl];
+    toast(tab, "Sending to On-Screen Notes…", "", [], pics);
     const r = await send(desc, tab);
-    toast(tab, r.ok ? r.message : r.error, r.ok ? "ok" : "error");
+    toast(tab, r.ok ? r.message : r.error, r.ok ? "ok" : "error", [], pics);
   }
 }
 
@@ -696,7 +820,15 @@ async function readable(blob, type) {
 // What the screen shows of a picture: the last resort, for one whose
 // file the site will not hand over.
 async function screenGrab(tab, desc) {
-  const shot = await api.tabs.captureVisibleTab(tab.windowId, { format: "png" });
+  // The extension's notes on the page are not part of it.
+  const notes = (show) => api.tabs.sendMessage(tab.id, { type: "osn-notes", show }, { frameId: 0 }).catch(() => {});
+  await notes(false);
+  let shot;
+  try {
+    shot = await api.tabs.captureVisibleTab(tab.windowId, { format: "png" });
+  } finally {
+    notes(true);
+  }
   const bmp = await createImageBitmap(dataUrlToBlob(shot));
   const k = bmp.width / (desc.vw || bmp.width);
   const x = Math.max(0, Math.round(desc.rect.x * k));
@@ -926,15 +1058,16 @@ async function send(desc, tab, blob = null) {
       token = await connect();
       r = await post(file, desc, token, port, x.headers);
     }
-    if (!r.ok) {
-      const j = await r.json().catch(() => ({}));
-      throw new Error(`On-Screen Notes turned it down: ${j.error || r.status}`);
-    }
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(`On-Screen Notes turned it down: ${j.error || r.status}`);
     const who = desc.author && !x.tags ? ` — posted by @${desc.author}` : "";
     const grab = file.grabbed ? " (as shown on screen: the site would not hand over the file)" : "";
     refreshSlides();
     forgetArtists([desc.author, ...(desc.tags || [])]);
-    return { ok: true, message: `Sent to On-Screen Notes${sentNote(x)}${who}${grab}` };
+    // `sent`: what the app knows it by, to tag it later (an app from
+    // before this answers without it).
+    const sent = Number.isInteger(j.sent) ? j.sent : null;
+    return { ok: true, message: `Sent to On-Screen Notes${sentNote(x)}${who}${grab}`, sent };
   } catch (e) {
     return { ok: false, error: e?.message || String(e) };
   }
@@ -1272,6 +1405,8 @@ async function tagFromMenu(info, tab) {
 async function tagHovered(tab) {
   if (!(await ensureContent(tab))) return;
   const info = await api.tabs.sendMessage(tab.id, { type: "osn-hovered-link" }, { frameId: 0 }).catch(() => null);
+  // A note's artist box took it.
+  if (info && info.handled) return;
   tagWith(info || {}, tab, true);
 }
 
@@ -1286,6 +1421,7 @@ async function tagWith(info, tab, selectionFirst) {
     toast(tab, "No name to read there — point at the artist's link, or highlight their name", "error");
     return;
   }
+  toast(tab, `Tagging #${who.author}…`, "");
   try {
     await lensTag(who.author, who.site, who.post || info.href || "");
     toast(tab, `Tagged #${who.author} in On-Screen Notes`, "ok");

@@ -198,6 +198,7 @@ impl OnScreenNotesApp {
         let (pan, zoom) = { let c = self.canvases.active(); (c.pan, c.zoom) };
         let (canvas, sel) = crate::canvas::canvas::Canvas::with_objects(strokes, shapes, pan, zoom);
         let idx = self.canvases.push_canvas(canvas);
+        self.view_placed();
         self.ws.tool.kind = crate::tools::ToolKind::Select;
         self.ws.tool.select.gesture = None;
         self.ws.tool.select.sel = sel;
@@ -323,6 +324,7 @@ impl OnScreenNotesApp {
         // They land on `to`'s view where they showed on this one, so the
         // switch leaves them under the pointer, still selected.
         self.canvases.go_to(to);
+        self.view_placed();
         if self.canvases.active_index() == to {
             self.ws.tool.kind = crate::tools::ToolKind::Select;
             self.ws.tool.select.sel = placed;

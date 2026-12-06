@@ -24,6 +24,8 @@ impl OnScreenNotesApp {
         self.crop_frame_start();
 
         // ---- Zoom to fit / selection: glide and peek ----------------------
+        // A slide just gone to, fitted before it is drawn (if asked for).
+        self.fit_new_slide(ctx);
         self.update_peek(ctx);
         self.step_view_glide(ctx);
 
@@ -109,11 +111,10 @@ impl OnScreenNotesApp {
                     &mut self.config.pressure_curve,
                     &mut self.config.ui_scale,
                     &mut self.config.accent,
+                    &mut self.config.fit_on_slide_change,
                     (&mut self.config.shape_snap, &mut self.config.smart_guides, &mut self.config.keep_proportions),
                     (&mut self.config.beside_fit, &mut self.config.beside_side),
                     (&mut self.config.picture_search, picture_status.as_str(), &mut self.config.browser_link, browser_status.as_str(), &mut forget_browsers),
-                    &mut self.pinned_hwnd,
-                    &mut self.pin_picking,
                     &mut insert_media,
                     &mut quit,
                     &mut self.media_filter,

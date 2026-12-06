@@ -5,7 +5,7 @@
 //! offered only, never put on by themselves.
 
 use super::*;
-use crate::browser_link::{ArtistInfo, Directory, Event, Extra, Link, Source};
+use crate::browser_link::{sent_number, ArtistInfo, Copies, CopiesTagged, Directory, Event, Extra, Link, Source, TagList};
 use crate::tools::similar::Print;
 use crate::persistence::artist_tags::ArtistTags;
 use crate::persistence::sources::Sources;
@@ -42,7 +42,10 @@ pub(super) struct BrowserState {
     texts: Vec<(String, Extra, String, Instant)>,
     /// "Already on a slide?" questions: the picture, where the answer
     /// goes, and when it was asked.
-    checks: Vec<(Print, std::sync::mpsc::Sender<Vec<(usize, String)>>, Instant)>,
+    checks: Vec<(Print, std::sync::mpsc::Sender<Copies>, Instant)>,
+    /// "Tag the copies already on the slides": the picture, who posted
+    /// it, where the answer goes, and when it was asked.
+    tag_asks: Vec<(Print, Source, std::sync::mpsc::Sender<CopiesTagged>, Instant)>,
     /// Every picture's print on the slides, where it is, and when taken.
     prints: Option<(Instant, Arc<Vec<PrintSpot>>)>,
     /// Which tags name an artist; read once needed.
@@ -69,9 +72,14 @@ pub(super) struct BrowserState {
     /// said to repost others' art.
     never_offer: Option<NeverOffer>,
     /// Pictures sent from the browser this run, newest last: their slide,
-    /// `shape_key` and file's address (`Source::media`), for tagging one
-    /// after it was sent (`Event::TagSent`).
-    recent_sent: Vec<(usize, String, String)>,
+    /// `shape_key`, file's address (`Source::media`) and the number
+    /// `/v1/media` answered (`sent_number`), for tagging one after it was
+    /// sent (`Event::TagSent`).
+    recent_sent: Vec<(usize, String, String, Option<u64>)>,
+    /// Who made a picture still on its way in (by its file in
+    /// `incoming`), typed in the browser before it got here: it is tagged
+    /// so once it is on its slide.
+    artist_for_sent: HashMap<PathBuf, Source>,
     /// "Install yt-dlp?" is showing (a stream video was sent without it).
     offer_ytdlp: bool,
     /// The user said not now: not asked again this run.
@@ -193,6 +201,11 @@ fn spelled_alike(index: &[crate::canvas::TagCount], tag: &str) -> Option<String>
     like.next().is_none().then(|| first.tag.clone())
 }
 
+/// Whether `shape` carries one of `artists`' tags (`tag_key`s).
+fn has_artist(shape: &Shape, artists: &HashSet<String>) -> bool {
+    shape.tags().iter().any(|t| artists.contains(&crate::canvas::units::tag_key(t)))
+}
+
 /// What `shape` is known by in the sources (`browser_link::shape_key`),
 /// the bytes of a picture kept in its slide hashed only once.
 fn key_of(shape: &Shape, cache: &mut HashMap<(usize, usize), String>) -> Option<String> {
@@ -235,11 +248,17 @@ impl OnScreenNotesApp {
                     self.start_media_import(path, None);
                 }
                 Event::Check { print, reply } => self.browser.checks.push((print, reply, Instant::now())),
-                Event::Find(path) => {
+                Event::TagCopies { print, source, reply } => self.browser.tag_asks.push((print, source, reply, Instant::now())),
+                Event::Find { path, print } => {
                     crate::platform::reclaim_foreground(self.osn_hwnd);
                     self.ws.commands.close();
-                    self.find_like_file(path);
-                    self.toast = Some(("Looking for pictures like it on your slides…".to_string(), Instant::now()));
+                    // One copy only: straight to it.
+                    if let Some(spot) = print.and_then(|p| self.only_copy(&p)) {
+                        self.show_spot(spot, ctx);
+                    } else {
+                        self.find_like_file(path);
+                        self.toast = Some(("Looking for pictures like it on your slides…".to_string(), Instant::now()));
+                    }
                 }
                 Event::Pair { client, reply } => {
                     if self.browser.asking.is_some() {
@@ -265,12 +284,32 @@ impl OnScreenNotesApp {
                     let n = self.set_never_artist(&author, never, undo);
                     let _ = reply.send(n);
                 }
-                Event::TagSent { source, reply } => {
-                    let found = self.browser.recent_sent.iter().rev().find(|e| e.2 == source.media).map(|e| (e.0, e.1.clone()));
-                    let _ = reply.send(found.is_some());
+                Event::TagSent { source, sent, reply } => {
+                    let found = self
+                        .browser
+                        .recent_sent
+                        .iter()
+                        .rev()
+                        .find(|e| if sent.is_some() { e.3 == sent } else { e.2 == source.media })
+                        .map(|e| (e.0, e.1.clone()));
                     if let Some((slide, key)) = found {
+                        let _ = reply.send(true);
                         self.tag_found_artist(slide, &key, source);
+                    } else {
+                        // Still on its way in: tagged once it is on its slide.
+                        let coming = sent.and_then(|n| self.browser.sent.keys().find(|p| sent_number(p) == Some(n)).cloned());
+                        let _ = reply.send(coming.is_some());
+                        if let Some(path) = coming {
+                            self.browser.artist_for_sent.insert(path, source);
+                        }
                     }
+                }
+                Event::LinkArtist { author, tag, reply } => {
+                    let d = self.link_artist(&author, &tag);
+                    let _ = reply.send(d);
+                }
+                Event::ArtistTags { reply } => {
+                    let _ = reply.send(self.artist_tag_list());
                 }
                 Event::NeedYtdlp => {
                     if !self.browser.ytdlp_declined && self.browser.ytdlp_install.is_none() {
@@ -280,8 +319,10 @@ impl OnScreenNotesApp {
             }
         }
         self.offer_slides();
-        self.answer_checks();
+        // Seeded first: the checks tell artists' tags from the rest.
         self.seed_artists();
+        self.answer_checks();
+        self.answer_tag_asks();
         let waiting = std::mem::take(&mut self.browser.waiting);
         for (path, imported, name, since) in waiting {
             self.insert_sent(&path, imported, &name, false, canvas_rect, ctx.pixels_per_point(), Some(since));
@@ -367,13 +408,93 @@ impl OnScreenNotesApp {
             self.browser.checks.retain(|c| c.2.elapsed() < std::time::Duration::from_secs(25));
             return;
         };
+        let artists = self.browser.artist_set().unwrap_or_default();
         for (print, reply, _) in std::mem::take(&mut self.browser.checks) {
-            let mut slides: Vec<usize> = list.iter().filter(|p| print.duplicate_of(&p.print)).map(|p| p.slide).collect();
+            let copies: Vec<&PrintSpot> = list.iter().filter(|p| print.duplicate_of(&p.print)).collect();
+            let untagged = copies.iter().filter(|p| self.spot_shape(p).is_some_and(|s| !has_artist(s, &artists))).count();
+            let mut slides: Vec<usize> = copies.iter().map(|p| p.slide).collect();
             slides.sort_unstable();
             slides.dedup();
-            let named = slides.into_iter().take(5).map(|s| (s, self.canvases.name(s).to_string())).collect();
-            let _ = reply.send(named);
+            let slides = slides.into_iter().take(5).map(|s| (s, self.canvases.name(s).to_string())).collect();
+            let _ = reply.send(Copies { slides, copies: copies.len(), untagged });
         }
+    }
+
+    /// The shape a print was taken of, if it is still there.
+    fn spot_shape(&self, p: &PrintSpot) -> Option<&Shape> {
+        self.canvases.slide(p.slide)?.layers.get(p.layer)?.shapes.get(p.shape)
+    }
+
+    /// Answer "tag the copies already on the slides", once the slides'
+    /// prints are in.
+    fn answer_tag_asks(&mut self) {
+        if self.browser.tag_asks.is_empty() {
+            return;
+        }
+        if self.slide_prints(false).is_none() {
+            self.browser.tag_asks.retain(|c| c.3.elapsed() < std::time::Duration::from_secs(25));
+            return;
+        }
+        for (print, source, reply, _) in std::mem::take(&mut self.browser.tag_asks) {
+            let done = self.tag_untagged_copies(&print, source);
+            let _ = reply.send(done);
+        }
+    }
+
+    /// Tag each copy of `print` on the slides that has no artist's tag
+    /// with who posted it (`source.author`), as "Send, tagged" tags what
+    /// it sends: the site's spelling but for case, linked to a tag spelled
+    /// like it but for dots and dashes. One undo step each; "isn't the
+    /// artist" takes them off again, as it does what was sent tagged.
+    fn tag_untagged_copies(&mut self, print: &Print, source: Source) -> CopiesTagged {
+        let author = source.author.clone();
+        if self.browser.artists().is_never(&author) {
+            return CopiesTagged { never: true, ..Default::default() };
+        }
+        let Some(prints) = self.slide_prints(true) else { return CopiesTagged::default() };
+        let tag = self.spell_tags(std::slice::from_ref(&author)).into_iter().next().unwrap_or_else(|| author.clone());
+        let artists = self.browser.artist_set().unwrap_or_default();
+        let mut out = CopiesTagged { tag: tag.clone(), ..Default::default() };
+        let mut first_slide = None;
+        for p in prints.iter().filter(|p| print.duplicate_of(&p.print)) {
+            // (Not `spot_shape`: the keys are borrowed beside it.)
+            let Some(s) = self.canvases.slide(p.slide).and_then(|c| c.layers.get(p.layer)?.shapes.get(p.shape)) else { continue };
+            if has_artist(s, &artists) {
+                continue;
+            }
+            let key = key_of(s, &mut self.browser.keys);
+            if self.canvases.is_locked(p.slide) {
+                out.locked += 1;
+                continue;
+            }
+            if !self.canvases.add_tag(p.slide, p.layer, p.shape, &tag) {
+                continue;
+            }
+            out.tagged += 1;
+            first_slide.get_or_insert(p.slide);
+            if let Some(key) = key {
+                self.browser.auto_tagged.push((p.slide, key.clone(), tag.clone(), author.clone()));
+                let sources = self.browser.sources.get_or_insert_with(Sources::load);
+                if sources.get(&key).is_none() {
+                    sources.put(key, source.clone());
+                }
+            }
+        }
+        let Some(slide) = first_slide else { return out };
+        self.browser.artists().set(&tag, true);
+        let (index, _) = self.canvases.tag_index();
+        let alike = spelled_alike(&index, &tag).filter(|other| self.browser.artists().link(&tag, other));
+        self.browser.artists_changed();
+        let mut text = if out.tagged == 1 {
+            format!("Tagged #{tag} on the copy already on slide {} (undo takes it off)", slide + 1)
+        } else {
+            format!("Tagged #{tag} on the {} copies already on your slides (undo takes it off)", out.tagged)
+        };
+        if let Some(other) = alike {
+            text.push_str(&format!(" (#{tag} and #{other}: the same artist now)"));
+        }
+        self.toast = Some((text, Instant::now()));
+        out
     }
 
     /// Where a file sent with `extra` goes: the slide asked for (found by
@@ -594,6 +715,52 @@ impl OnScreenNotesApp {
         crate::platform::reclaim_foreground(self.osn_hwnd);
         self.ws.commands.close();
         self.ws.find.find_words(format!("#{tag}"));
+    }
+
+    /// The picture's copy on the slides when there is exactly one (and the
+    /// slides are all read), for "Show in app" to go straight to it.
+    fn only_copy(&mut self, print: &Print) -> Option<PrintSpot> {
+        let list = self.slide_prints(false)?;
+        let mut copies = list.iter().filter(|p| print.duplicate_of(&p.print));
+        let one = *copies.next()?;
+        copies.next().is_none().then_some(one)
+    }
+
+    /// Go to the picture at `spot` on its slide and flash it, as find's
+    /// rows do.
+    fn show_spot(&mut self, spot: PrintSpot, ctx: &egui::Context) {
+        let Some(l) = self.canvases.slide(spot.slide).and_then(|c| c.layers.get(spot.layer)) else { return };
+        let found = crate::ui::find_bar::Found::Tagged { strokes: Vec::new(), shapes: vec![spot.shape], what: "Picture".to_string() };
+        let hit = crate::ui::find_bar::Hit { slide: spot.slide, layer: spot.layer, found, snippet: String::new(), marks: Vec::new(), hidden: !l.visible };
+        self.go_to_find_hit(&hit, ctx);
+        if !hit.hidden {
+            let n = self.canvases.name(spot.slide);
+            let name = if n.is_empty() { String::new() } else { format!(" · {n}") };
+            self.toast = Some((format!("Its copy, on slide {}{name}", spot.slide + 1), Instant::now()));
+        }
+    }
+
+    /// "Same artist as #tag", from the browser: the handle `author` and the
+    /// tag the slides have (`known_tag` spells it) name one artist. What
+    /// the app knows of `author` now; None when no slide has the tag.
+    fn link_artist(&mut self, author: &str, tag: &str) -> Option<Directory> {
+        let (index, _) = self.canvases.tag_index();
+        let tag = known_tag(&index, tag)?.tag.clone();
+        if self.browser.artists().link(author, &tag) {
+            self.toast = Some((format!("@{author} and #{tag} are the same artist now — find shows both"), Instant::now()));
+        }
+        self.browser.artists_changed();
+        Some(self.artist_directory(&[author.to_string()]))
+    }
+
+    /// The artists' tags on the slides, as spelled there, most used first.
+    fn artist_tag_list(&mut self) -> TagList {
+        use crate::canvas::units::tag_key;
+        let (index, unread) = self.canvases.tag_index();
+        let artists = self.browser.artists();
+        let mut tags: Vec<(String, usize)> = index.into_iter().filter(|t| artists.artists().contains(&tag_key(&t.tag))).map(|t| (t.tag, t.objects)).collect();
+        tags.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+        TagList { tags, unread }
     }
 
     /// The account `author` posts other people's art (`never`), or not
@@ -1111,6 +1278,7 @@ impl OnScreenNotesApp {
     /// to the media folder by now.
     pub(super) fn browser_import_done(&mut self, path: &Path, key: Option<String>, name: &str, slide: usize) {
         let Some((source, extra)) = self.browser.sent.remove(path) else { return };
+        let artist = self.browser.artist_for_sent.remove(path);
         if let Some(key) = key {
             let mut text = format!("Inserted {name}");
             if slide != self.canvases.active_index() {
@@ -1124,16 +1292,23 @@ impl OnScreenNotesApp {
                 text.push_str(&format!(" — posted by @{}{site}", source.author));
             }
             self.toast = Some((text, Instant::now()));
+            // Known by its address or the number its send was answered
+            // with, to be tagged later.
+            let sent = sent_number(path);
+            if !source.media.is_empty() || sent.is_some() {
+                let recent = &mut self.browser.recent_sent;
+                if recent.len() >= 64 {
+                    recent.remove(0);
+                }
+                recent.push((slide, key.clone(), source.media.clone(), sent));
+            }
             // A file from the clipboard came from nowhere the app knows.
             if source != Source::default() {
-                if !source.media.is_empty() {
-                    let recent = &mut self.browser.recent_sent;
-                    if recent.len() >= 64 {
-                        recent.remove(0);
-                    }
-                    recent.push((slide, key.clone(), source.media.clone()));
-                }
-                self.browser.sources.get_or_insert_with(Sources::load).put(key, source);
+                self.browser.sources.get_or_insert_with(Sources::load).put(key.clone(), source);
+            }
+            // Its artist, typed in the browser while it was on its way.
+            if let Some(artist) = artist {
+                self.tag_found_artist(slide, &key, artist);
             }
         }
         // Its folder goes once empty: a download can bring several files.

@@ -557,8 +557,6 @@ pub struct ToolbarSection {
     pub highlight_tagged: String,
     /// Select what is highlighted, ready to arrange.
     pub select_highlighted: String,
-    /// Pin the overlay to a window (then click it), or unpin it.
-    pub pin_to_window: String,
     /// Background opacity up / down by 10 %.
     pub background_up: String,
     pub background_down: String,
@@ -845,7 +843,6 @@ pub struct ToolbarBindings {
     pub highlight_groups: Option<Binding>,
     pub highlight_tagged: Option<Binding>,
     pub select_highlighted: Option<Binding>,
-    pub pin_to_window: Option<Binding>,
     pub background_up: Option<Binding>,
     pub background_down: Option<Binding>,
     pub reset_background: Option<Binding>,
@@ -1051,7 +1048,6 @@ impl HotkeysConfig {
                 highlight_groups: p("toolbar.highlight_groups", &tb.highlight_groups),
                 highlight_tagged: p("toolbar.highlight_tagged", &tb.highlight_tagged),
                 select_highlighted: p("toolbar.select_highlighted", &tb.select_highlighted),
-                pin_to_window:      p("toolbar.pin_to_window",      &tb.pin_to_window),
                 background_up:      p("toolbar.background_up",      &tb.background_up),
                 background_down:    p("toolbar.background_down",    &tb.background_down),
                 reset_background:   p("toolbar.reset_background",   &tb.reset_background),
@@ -1459,7 +1455,6 @@ fn note(section: &str, key: &str) -> Option<String> {
         ("toolbar", "highlight_groups")   => "Highlight the slide's groups, or stop",
         ("toolbar", "highlight_tagged")   => "Highlight everything tagged on the slide, or stop",
         ("toolbar", "select_highlighted") => "Select what is highlighted, ready to arrange",
-        ("toolbar", "pin_to_window")      => "Pin the overlay to a window (then click it), or unpin it",
         ("toolbar", "background_up")      => "Background opacity +10 %",
         ("toolbar", "background_down")    => "Background opacity -10 %",
         ("toolbar", "reset_background")   => "Black background",

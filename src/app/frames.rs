@@ -35,9 +35,6 @@ impl OnScreenNotesApp {
             || self.ws.middle_pan_anchor.is_some()
             || self.region_select.is_some()
             || self.loupe.is_some()
-            // Polls the mouse button itself while the overlay is
-            // click-through, so it gets no input events.
-            || self.pin_picking
             || self.pen_near()
             || !self.ws.tool.laser_strokes.is_empty()
             // The lasso's dashes march.

@@ -586,6 +586,14 @@ pub fn value_label(ui: &mut egui::Ui, text: impl Into<String>, width: f32) {
     ui.painter().text(rect.right_center(), egui::Align2::RIGHT_CENTER, text.into(), egui::FontId::proportional(12.0), TEXT_MUTED);
 }
 
+/// The id of popup `name` made in `ui`, this window's own. egui keeps
+/// one open popup for all the windows (`Memory::popup`), and the main
+/// window and the slide windows draw the same bars, so an id of the
+/// widget path alone opened that menu in every window showing the bar.
+pub fn popup_id(ui: &egui::Ui, name: &str) -> egui::Id {
+    ui.make_persistent_id(name).with(ui.ctx().viewport_id())
+}
+
 /// A popup under `response`, open while `id` is (`Memory::toggle_popup`):
 /// its right edge under the widget's when `right` (for a button at the
 /// end of a bar), else its left. Closes on Esc or a click outside both.

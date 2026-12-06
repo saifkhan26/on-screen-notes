@@ -145,6 +145,7 @@ $("shortcuts").addEventListener("click", async () => {
 
 $("dup").addEventListener("change", () => api.storage.local.set({ dupMode: $("dup").value }));
 $("post-chip").addEventListener("change", () => api.storage.local.set({ postChip: $("post-chip").checked }));
+$("answer-in").addEventListener("change", () => api.storage.local.set({ answerIn: $("answer-in").value }));
 
 // ---- Never the artist (kept by the app) ----------------------------------
 
@@ -182,10 +183,11 @@ $("never-add-btn").addEventListener("click", async () => {
 });
 
 (async () => {
-  const s = await api.storage.local.get({ port: DEFAULT_PORT, dupMode: "ask", postChip: false });
+  const s = await api.storage.local.get({ port: DEFAULT_PORT, dupMode: "ask", postChip: false, answerIn: "browser" });
   $("port").value = s.port;
   $("dup").value = s.dupMode;
   $("post-chip").checked = !!s.postChip;
+  $("answer-in").value = s.answerIn === "app" ? "app" : "browser";
   await loadKeys();
   drawKeys();
   refresh();

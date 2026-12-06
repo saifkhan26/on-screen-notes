@@ -256,18 +256,21 @@ pub fn round_corners(hwnd_raw: isize) {
     }
 }
 
-/// Make `owner` own the top-level window `hwnd`: Windows then keeps
-/// `hwnd` above `owner` and hides it with it, without making it
-/// always-on-top.
-pub fn set_owner(hwnd: isize, owner: isize) {
-    use windows::Win32::UI::WindowsAndMessaging::{SetWindowLongPtrW, GWLP_HWNDPARENT};
-    if hwnd == 0 || owner == 0 {
+/// Put the top-level window `hwnd` on top of the windows that are not
+/// always-on-top, without activating it: back over the overlay that was
+/// just activated. (The slide and pins windows used to be owned by the
+/// overlay, which kept them above it, but Windows then switched to the
+/// owned window last used whenever Alt+Tab or the taskbar picked the
+/// overlay, so the keys went there.)
+pub fn raise_window(hwnd: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE};
+    if hwnd == 0 {
         return;
     }
-    // SAFETY: both are our own windows; `GWLP_HWNDPARENT` on a top-level
-    // window sets its owner.
+    // SAFETY: `hwnd` is one of our own windows; the call takes it by
+    // value and moves nothing but its place in the z-order.
     unsafe {
-        SetWindowLongPtrW(HWND(hwnd), GWLP_HWNDPARENT, owner);
+        let _ = SetWindowPos(HWND(hwnd), HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
 }
 

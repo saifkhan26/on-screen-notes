@@ -127,6 +127,7 @@ impl OnScreenNotesApp {
         if hit.slide != self.canvases.active_index() {
             self.canvases.go_to(hit.slide);
         }
+        self.view_placed();
         let c = self.canvases.active();
         let Some(layer) = c.layers.get(hit.layer) else { return };
         let (b, least) = match &hit.found {
@@ -180,6 +181,7 @@ impl OnScreenNotesApp {
         } else {
             self.canvases.go_to(start.slide);
             self.canvases.set_view(start.slide, view.0, view.1);
+            self.view_placed();
         }
     }
 

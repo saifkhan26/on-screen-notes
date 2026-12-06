@@ -107,16 +107,6 @@ impl OnScreenNotesApp {
                     self.step_out(ctx);
                 }
             }
-            K::PinToWindow => {
-                if self.pinned_hwnd.is_some() {
-                    self.pinned_hwnd = None;
-                } else if self.pin_picking {
-                    self.pin_picking = false;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(false));
-                } else {
-                    self.pin_picking = true;
-                }
-            }
             K::Background(n) => {
                 self.config.bg_opacity = (self.config.bg_opacity + 0.1 * f32::from(n)).clamp(0.0, 1.0);
             }

@@ -132,6 +132,12 @@ impl OverlayCache {
         self.last_canvas_rect.unwrap_or_else(|| ctx.screen_rect())
     }
 
+    /// The canvas has been drawn: `canvas_rect` is where it is, not a
+    /// guess, and the bars round it have their places.
+    pub fn has_canvas_rect(&self) -> bool {
+        self.last_canvas_rect.is_some()
+    }
+
     /// Ensure a thumbnail texture exists for the given layer. Returns
     /// `None` for empty layers (no strokes / shapes / image) so the
     /// hover popup can render a placeholder instead. Fingerprint =

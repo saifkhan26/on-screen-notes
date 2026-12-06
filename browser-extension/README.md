@@ -19,10 +19,13 @@ browsers (Manifest V3).
   "Send all pictures of the post, tagged" has a key too (none by default).
 - **Is this artist on my slides?**: `Alt+Shift+W` (or the right-click menu)
   over a post, a link to an artist, or their page — or with their name
-  highlighted, or a right-clicked link whose text is their name — and
-  On-Screen Notes comes to the front with find open on their tag; the page
-  says how many things carry it, or that none do yet. Names match your tags
-  whatever the case and punctuation (`Kaizin.Art` finds `#kaizin_art`).
+  highlighted, or a right-clicked link whose text is their name. A note on
+  the page says how many things carry their tag, on how many slides; **Show
+  in app** (or the same key again) brings On-Screen Notes to the front with
+  find open on it. None yet: type a tag you have in the note's box (*Same
+  artist as #…*, offered as you type) to link the handle to it, or send the
+  post under the pointer tagged. Names match your tags whatever the case and
+  punctuation (`Kaizin.Art` finds `#kaizin_art`).
 - **Accounts that are never the artist** (reposters, aggregator pages, pinners):
   add one from the note after a tagged send (*@x isn't the artist* — it also
   takes the tag off what you just sent), from the app (right-click a
@@ -36,9 +39,21 @@ browsers (Manifest V3).
   pointer rests on a post; a click opens them in the app's find).
 - **Tagged in the picker and the grid**: `Alt+T` in the picker turns tagging
   with the poster on or off; the grid has a *Tag with poster* switch.
+- **Notes on the page**: each thing you do gets its own card, bottom right,
+  with the picture it is about. It shows at once with a spinner ("Sending to
+  On-Screen Notes…", "Sending 2 of 5…") and turns into what came of it (it
+  pulses then). Cards stay in the order you started things — the bottom one
+  is the latest; finished older ones are dimmed. Errors and warnings (red)
+  stay until you close them (×) or use a button on them; the rest go by
+  themselves, and the pointer over them holds them. More than four: the ones
+  that went fine go first. They are left out of screen grabs.
 - **Already on a slide?** Sending a picture you have asks first: the same key
   again sends it anyway (or *Send it anyway* / *Show it* on the note). Several
   at once leave copies out and say how many. Options: Ask / Skip / Send.
+  When the copy on your slides has no artist's tag, the note offers
+  *Tag it #handle*: who posted it goes on that copy (every copy without an
+  artist's tag) instead of sending it again. *Send, tagged* does that by
+  itself. Several at once: *Tag the 3 untagged*.
 - **Screenshot an area**: `Alt+Shift+C` (or the right-click menu). The part
   under the pointer is outlined — the wheel picks a bigger or smaller one,
   a click takes it — or drag your own box (hold `Space` to move it while
@@ -60,7 +75,18 @@ browsers (Manifest V3).
 - **Send all pictures in this post**: an X post's pictures, an Instagram
   carousel (stepped through), a Bluesky or Tumblr post's.
 - **Send this video frame**: the frame a paused (or playing) video shows.
-- **Look in my slides**: the app's find opens with pictures like this one.
+- **Look in my slides** (a key in the options, or the right-click menu): a
+  note says where the picture's copies are (slide numbers and names) and how
+  many have no artist's tag — with *Tag it #x* or a box to type who made it.
+  **Show in app** (or the same key again) goes to its copy when there is
+  one, else opens the app's find with pictures like it. Not on a slide: send
+  it from the note. The options can make both lookups go to the app at once.
+- **Sent with no artist found** (no poster on the page, or a reposter's post
+  that credits no one): the note has a box — type who made it (your artist
+  tags are offered as you type; ↑/↓ and Tab pick one) and Enter tags it in
+  the app, its copies too. `Alt+Shift+T` (*Tag as the artist*) puts the
+  highlighted name, or the link under the pointer, in the box, or moves the
+  keyboard to it.
 - **Send to** (right-click menu): the open slide, or one of the last visited —
   everything goes there until you change it back.
 - **Tags for what you send…** (right-click menu): type some tags once; everything
@@ -166,6 +192,29 @@ Firefox only keeps extensions that Mozilla has signed.
   ```powershell
   .\sign-firefox.ps1
   ```
+
+  It signs a copy made for Firefox, without the manifest's Chrome-only
+  `background.service_worker`. To check that copy as Mozilla will, with no
+  keys and no new version:
+
+  ```powershell
+  .\sign-firefox.ps1 -Check
+  ```
+
+  Mozilla sometimes holds a version for a person to review ("Awaiting
+  Review" on the add-on's page), even one not listed: that can take days.
+
+- **Firefox Developer Edition or Nightly** can keep it unsigned, with no
+  Mozilla step: set `xpinstall.signatures.required` to `false` in
+  `about:config` (once), then build an unsigned `.xpi` — no keys, no new
+  version — which opens in Developer Edition to install:
+
+  ```powershell
+  .\sign-firefox.ps1 -Unsigned
+  ```
+
+  It lands in `web-ext-artifacts` as `…-unsigned.xpi`; build again after each
+  change. Regular Firefox and Zen ignore that setting and refuse it.
 
 ### Chrome, Edge, Brave
 

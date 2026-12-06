@@ -36,7 +36,6 @@ pub enum KeyAction {
     /// Highlight everything tagged, or stop.
     HighlightTagged,
     SelectHighlighted,
-    PinToWindow,
     /// Background opacity 10 % up (+1) or down (−1).
     Background(i8),
     ResetBackground,
@@ -164,7 +163,6 @@ pub fn collect(key: egui::Key, mods: egui::Modifiers, keys: &ParsedHotkeys, out:
         (t.select_highlighted, KeyAction::SelectHighlighted),
         (t.highlight_groups, KeyAction::HighlightGroups),
         (t.highlight_tagged, KeyAction::HighlightTagged),
-        (t.pin_to_window, KeyAction::PinToWindow),
         (t.background_up, KeyAction::Background(1)),
         (t.background_down, KeyAction::Background(-1)),
         (t.reset_background, KeyAction::ResetBackground),
