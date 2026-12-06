@@ -19,10 +19,13 @@ browsers (Manifest V3).
   "Send all pictures of the post, tagged" has a key too (none by default).
 - **Is this artist on my slides?**: `Alt+Shift+W` (or the right-click menu)
   over a post, a link to an artist, or their page — or with their name
-  highlighted, or a right-clicked link whose text is their name — and
-  On-Screen Notes comes to the front with find open on their tag; the page
-  says how many things carry it, or that none do yet. Names match your tags
-  whatever the case and punctuation (`Kaizin.Art` finds `#kaizin_art`).
+  highlighted, or a right-clicked link whose text is their name. A note on
+  the page says how many things carry their tag, on how many slides; **Show
+  in app** (or the same key again) brings On-Screen Notes to the front with
+  find open on it. None yet: type a tag you have in the note's box (*Same
+  artist as #…*, offered as you type) to link the handle to it, or send the
+  post under the pointer tagged. Names match your tags whatever the case and
+  punctuation (`Kaizin.Art` finds `#kaizin_art`).
 - **Accounts that are never the artist** (reposters, aggregator pages, pinners):
   add one from the note after a tagged send (*@x isn't the artist* — it also
   takes the tag off what you just sent), from the app (right-click a
@@ -72,7 +75,18 @@ browsers (Manifest V3).
 - **Send all pictures in this post**: an X post's pictures, an Instagram
   carousel (stepped through), a Bluesky or Tumblr post's.
 - **Send this video frame**: the frame a paused (or playing) video shows.
-- **Look in my slides**: the app's find opens with pictures like this one.
+- **Look in my slides** (a key in the options, or the right-click menu): a
+  note says where the picture's copies are (slide numbers and names) and how
+  many have no artist's tag — with *Tag it #x* or a box to type who made it.
+  **Show in app** (or the same key again) goes to its copy when there is
+  one, else opens the app's find with pictures like it. Not on a slide: send
+  it from the note. The options can make both lookups go to the app at once.
+- **Sent with no artist found** (no poster on the page, or a reposter's post
+  that credits no one): the note has a box — type who made it (your artist
+  tags are offered as you type; ↑/↓ and Tab pick one) and Enter tags it in
+  the app, its copies too. `Alt+Shift+T` (*Tag as the artist*) puts the
+  highlighted name, or the link under the pointer, in the box, or moves the
+  keyboard to it.
 - **Send to** (right-click menu): the open slide, or one of the last visited —
   everything goes there until you change it back.
 - **Tags for what you send…** (right-click menu): type some tags once; everything
