@@ -56,8 +56,6 @@ pub fn show(
     // off, where it is, and "Disconnect all" (set when clicked), in the
     // settings popup.
     services: (&mut bool, &str, &mut bool, &str, &mut bool),
-    pinned_hwnd: &mut Option<isize>,
-    pin_picking: &mut bool,
     // Set when the "Insert video / GIF" button is clicked.
     insert_media: &mut bool,
     // Set when the close button (the bar's last) is clicked.
@@ -156,13 +154,12 @@ pub fn show(
                     }
                     theme::divider(ui, BTN_SIZE);
 
-                    // Media, pins, the window pin.
+                    // Media and pins.
                     interacted |= insert_media_btn(ui, insert_media, keys.toolbar.insert_media);
                     interacted |= filter_btn(ui, media_filter, media_counts, select_filtered);
                     if let Some(hidden) = pins_hidden {
                         interacted |= pins_btn(ui, hidden);
                     }
-                    interacted |= pin_btn(ui, pinned_hwnd, pin_picking, keys.toolbar.pin_to_window);
                     theme::divider(ui, BTN_SIZE);
 
                     // Settings and the keys.
@@ -729,7 +726,6 @@ fn help_sections(keys: &ParsedHotkeys) -> Vec<HelpSection> {
             ("Highlight GIFs",           tb.highlight[1]),
             ("Highlight videos",         tb.highlight[2]),
             ("Select the highlighted",   tb.select_highlighted),
-            ("Pin to a window / unpin",  tb.pin_to_window),
             ("Background opacity up",    tb.background_up),
             ("Background opacity down",  tb.background_down),
             ("Black background",         tb.reset_background),
@@ -899,7 +895,7 @@ fn fixed_help_sections(keys: &ParsedHotkeys) -> Vec<HelpSection> {
             ("Erase while drawing",         s("hold Ctrl")),
             ("Pick a colour",               s("hold Shift + tap")),
             ("Recolour a swatch",           s("right-click it")),
-            ("Pin to a window",             s("pin button")),
+            ("Resize the window",           s("drag an edge or corner")),
         ]),
         ("Global (from any app)", vec![
             ("Show / hide overlay",         k(g.toggle_overlay)),
@@ -997,34 +993,6 @@ fn text_box_btn(ui: &mut egui::Ui, tool: &mut ActiveTool, key: Option<Binding>) 
     };
     if response.clicked() {
         tool.text_box = !tool.text_box;
-        return true;
-    }
-    touched(&response)
-}
-
-/// Pin-to-window toolbar button. Three states:
-///   * No pin set, no picking → plain.
-///   * Pin picking armed → on.
-///   * Pinned to a window → on.
-///
-/// Click semantics: idle → arm picking; picking → cancel; pinned →
-/// unpin. The actual pick-and-follow logic lives in `app.rs`.
-fn pin_btn(ui: &mut egui::Ui, pinned_hwnd: &mut Option<isize>, pin_picking: &mut bool, key: Option<Binding>) -> bool {
-    let on = pinned_hwnd.is_some() || *pin_picking;
-    let response = theme::icon_button(ui, egui::Image::new(egui::include_image!("../../assets/icons/pin.svg")), BTN_SIZE, Look::on(on));
-    let response = if *pin_picking {
-        tip(response, "Pick a window", key, "Click any window to follow it — Esc cancels")
-    } else if pinned_hwnd.is_some() {
-        tip(response, "Pinned to a window", key, "The overlay follows that window. Click to unpin")
-    } else {
-        tip(response, "Pin to a window", key, "Click, then click any window: the overlay follows it")
-    };
-    if response.clicked() {
-        if pinned_hwnd.is_some() {
-            *pinned_hwnd = None;
-        } else {
-            *pin_picking = !*pin_picking;
-        }
         return true;
     }
     touched(&response)
@@ -1385,7 +1353,7 @@ mod tests {
         crate::ui::theme::set_accent(ctx, cfg.accent);
         let keys = HotkeysConfig::default().parsed();
         let mut palette = cfg.palette.clone();
-        let (mut pin, mut picking, mut insert, mut quit, mut select) = (None, false, false, false, false);
+        let (mut insert, mut quit, mut select) = (false, false, false);
         let mut filter = MediaFilter::default();
         let counts = media_filter::Counts::default();
         let pad_open = tool.pad_open;
@@ -1404,8 +1372,6 @@ mod tests {
             (&mut cfg.shape_snap, &mut cfg.smart_guides, &mut cfg.keep_proportions),
             (&mut cfg.beside_fit, &mut cfg.beside_side),
             (&mut cfg.picture_search, "Reading pictures: 12 of 340", &mut cfg.browser_link, "Listening on 127.0.0.1:47823 · connected: Firefox", &mut false),
-            &mut pin,
-            &mut picking,
             &mut insert,
             &mut quit,
             &mut filter,

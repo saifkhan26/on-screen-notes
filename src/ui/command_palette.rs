@@ -237,7 +237,6 @@ pub fn entries(cx: &Context) -> Vec<Entry> {
     add("Background opacity up", v, tb.background_up, C::Key(K::Background(1)));
     add("Background opacity down", v, tb.background_down, C::Key(K::Background(-1)));
     add("Black background", v, tb.reset_background, C::Key(K::ResetBackground));
-    add("Pin the overlay to a window / unpin", v, tb.pin_to_window, C::Key(K::PinToWindow));
 
     let sl = "Slide";
     add("New slide", sl, c.new_slide, C::Key(K::NewSlide));

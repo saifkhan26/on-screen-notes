@@ -49,8 +49,6 @@ const BTN_ROUND: f32 = theme::CONTROL_ROUNDING;
 /// The pins window's title: not shown, Alt+Tab and the handle search use
 /// it. Not starting "Slide ", which the slide window's search looks for.
 const PINS_TITLE: &str = "Pins window";
-/// Width of the band along each edge that resizes the window.
-const EDGE: f32 = 6.0;
 /// Frames to look for the window's handle after it opens.
 const FIND_FRAMES: u32 = 120;
 /// The window's size when it first opens on a slide, and the least it
@@ -521,7 +519,7 @@ pub fn chrome(
     palette: &[[u8; 4]],
     parts: &mut crate::config::SlideWindowUi,
 ) -> (bool, Option<[u8; 4]>) {
-    resize_edges(ctx);
+    super::window_edges::resize_edges(ctx);
     if !card_shown || (parts.bar_autohide && !bar_wanted(ctx)) {
         return (true, None);
     }
@@ -917,43 +915,6 @@ fn square_corners(ctx: &egui::Context) -> bool {
 fn zoom_label(zoom: f32) -> String {
     let pct = zoom * 100.0;
     if pct < 10.0 { format!("{pct:.1}%") } else { format!("{pct:.0}%") }
-}
-
-/// Bands along the window's edges and corners that resize it, as a frame
-/// would: each a small area of its own over everything else, so presses
-/// anywhere else still reach the canvas.
-fn resize_edges(ctx: &egui::Context) {
-    use egui::{CursorIcon as C, ResizeDirection as D};
-    let rect = ctx.screen_rect();
-    let (l, r, t, b) = (rect.min.x, rect.max.x, rect.min.y, rect.max.y);
-    // Corners take twice the band, so they are easy to catch.
-    let c = EDGE * 2.0;
-    let band = |x0: f32, y0: f32, x1: f32, y1: f32| egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
-    let zones = [
-        (band(l, t, l + c, t + c), D::NorthWest, C::ResizeNorthWest),
-        (band(r - c, t, r, t + c), D::NorthEast, C::ResizeNorthEast),
-        (band(l, b - c, l + c, b), D::SouthWest, C::ResizeSouthWest),
-        (band(r - c, b - c, r, b), D::SouthEast, C::ResizeSouthEast),
-        (band(l + c, t, r - c, t + EDGE), D::North, C::ResizeNorth),
-        (band(l + c, b - EDGE, r - c, b), D::South, C::ResizeSouth),
-        (band(l, t + c, l + EDGE, b - c), D::West, C::ResizeWest),
-        (band(r - EDGE, t + c, r, b - c), D::East, C::ResizeEast),
-    ];
-    for (i, (zone, dir, cursor)) in zones.into_iter().enumerate() {
-        egui::Area::new(egui::Id::new(("osn_slide_window_edge", i)))
-            .order(egui::Order::Foreground)
-            .fixed_pos(zone.min)
-            .constrain(false)
-            .show(ctx, |ui| {
-                let (_, response) = ui.allocate_exact_size(zone.size(), egui::Sense::drag());
-                if response.hovered() || response.dragged() {
-                    ui.ctx().set_cursor_icon(cursor);
-                }
-                if response.drag_started_by(egui::PointerButton::Primary) {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
-                }
-            });
-    }
 }
 
 /// Where a window popped out over `region` (points, like `screen`)

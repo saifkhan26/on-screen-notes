@@ -115,8 +115,6 @@ impl OnScreenNotesApp {
                     (&mut self.config.shape_snap, &mut self.config.smart_guides, &mut self.config.keep_proportions),
                     (&mut self.config.beside_fit, &mut self.config.beside_side),
                     (&mut self.config.picture_search, picture_status.as_str(), &mut self.config.browser_link, browser_status.as_str(), &mut forget_browsers),
-                    &mut self.pinned_hwnd,
-                    &mut self.pin_picking,
                     &mut insert_media,
                     &mut quit,
                     &mut self.media_filter,

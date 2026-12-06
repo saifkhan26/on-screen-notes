@@ -248,84 +248,13 @@ impl OnScreenNotesApp {
         (pen_events, client_origin)
     }
 
-    /// Pin to window: pick the target window with a click through the overlay,
-    /// then keep the overlay over it. Esc also cancels the pick, closes the layer
-    /// preview and lets go of a selected pin.
-    pub(super) fn follow_pinned_window(&mut self, ctx: &egui::Context) {
-        // ---- Pin-to-window follow ---------------------------------------
-        // Two phases:
-        //   (a) `pin_picking` — overlay is click-through so the user
-        //       can target a window; the next external LMB-down
-        //       captures the top-level HWND under the cursor.
-        //   (b) `pinned_hwnd` is Some — each frame we read the
-        //       target's rect and reposition the overlay to match.
-        //       If the rect query fails (window minimised or
-        //       destroyed), we drop the pin and toast the user.
-        if self.pin_picking {
-            // Esc cancels pin-picking without locking us into
-            // click-through mode forever.
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.pin_picking = false;
-                ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(false));
-            }
-        }
-        // Esc also closes the layer-preview popup, and lets go of a pin.
+    /// Esc closes the layer preview and lets go of a selected pin.
+    pub(super) fn escape_closes(&mut self, ctx: &egui::Context) {
         if self.ws.show_layer_preview && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.ws.show_layer_preview = false;
         }
         if !self.ws.pin_tool.selected.is_empty() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.ws.pin_tool.clear();
-        }
-        if self.pin_picking {
-            // Force click-through so the visible click lands on the
-            // target window, not on OSN.
-            ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(true));
-            let lmb_now = crate::platform::lmb_down();
-            if lmb_now && !self.pin_prev_lmb {
-                if let Some((cx, cy)) = crate::platform::cursor_pos() {
-                    let hwnd = crate::platform::top_level_window_at(cx, cy);
-                    // Our own windows are no pin targets.
-                    if hwnd != 0 && !self.is_app_window(hwnd) {
-                        self.pinned_hwnd = Some(hwnd);
-                        self.pinned_last_rect = None;
-                        self.toast = Some((
-                            "Pinned to window".to_string(),
-                            std::time::Instant::now(),
-                        ));
-                    }
-                }
-                self.pin_picking = false;
-                // Restore normal click handling.
-                ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(false));
-            }
-            self.pin_prev_lmb = lmb_now;
-        } else {
-            self.pin_prev_lmb = false;
-        }
-
-        if let Some(hwnd) = self.pinned_hwnd {
-            match crate::platform::window_rect(hwnd) {
-                None => {
-                    self.pinned_hwnd = None;
-                    self.pinned_last_rect = None;
-                    self.toast = Some((
-                        "Pin lost: target window minimised or closed".to_string(),
-                        std::time::Instant::now(),
-                    ));
-                }
-                Some(rect) => {
-                    if Some(rect) != self.pinned_last_rect {
-                        let ppp = ctx.pixels_per_point().max(0.01);
-                        let (l, t, r, b) = rect;
-                        let w = (r - l).max(1) as f32 / ppp;
-                        let h = (b - t).max(1) as f32 / ppp;
-                        let pos = egui::pos2(l as f32 / ppp, t as f32 / ppp);
-                        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
-                        self.pinned_last_rect = Some(rect);
-                    }
-                }
-            }
         }
     }
 

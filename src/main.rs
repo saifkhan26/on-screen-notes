@@ -76,7 +76,8 @@ fn main() -> Result<()> {
             .with_decorations(false)
             // Transparent: lets the desktop show through unpainted pixels.
             .with_transparent(true)
-            // Resizable: edge-drag to resize even without a title bar.
+            // Resizable. With no frame, Windows gives the window no edge
+            // to drag: the app draws its own (`ui::window_edges`).
             .with_resizable(true)
             // Initial size: large but not full-screen. User can resize.
             .with_inner_size([1200.0, 800.0])

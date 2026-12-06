@@ -121,7 +121,6 @@ layers.
   each layer can be panned / zoomed on its own with `Shift+Space`)
 - **Global hotkey screenshot** — saved PNG contains background + ink
 - **Screen recording** — GIF (built-in) or MP4 (if ffmpeg on PATH)
-- **Pin to window** — overlay follows another window's position
 - **Pins** — keep objects on screen as you pan and zoom their slide,
   or on every slide, each pin moved and sized on its own. See
   [Pinning](#pinning)
