@@ -364,54 +364,248 @@
 
   // ---- Notes on the page ----------------------------------------------
 
-  let toastHost = null;
-  let toastTimer = 0;
-  // `actions`: buttons under the text, each `{ label, msg }`; a click
-  // sends `msg` to background.js (as if this script had) and closes it.
-  function toast(text, kind, actions = []) {
-    if (!top) return;
-    if (!toastHost || !toastHost.isConnected) {
-      toastHost = document.createElement("osn-toast");
-      toastHost.style.cssText = "all: initial; position: fixed; right: 16px; bottom: 16px; z-index: 2147483647;";
-      const root = toastHost.attachShadow({ mode: "open" });
-      root.innerHTML =
-        '<style>.box{font:13px/1.4 system-ui,sans-serif;color:#f4f4f5;background:#18181b;border:1px solid #3f3f46;' +
-        "border-radius:8px;padding:8px 12px;max-width:360px;box-shadow:0 4px 16px rgba(0,0,0,.35)}" +
-        ".box.error{border-color:#ef4444}.box.ok{border-color:#a1a1aa}" +
-        ".acts{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}.acts:empty{display:none}" +
-        "button{font:12px/1.3 system-ui,sans-serif;color:#f4f4f5;background:#27272a;border:1px solid #52525b;border-radius:6px;padding:3px 9px;cursor:pointer}" +
-        'button:hover{background:#3f3f46}</style><div class="box"><div class="text"></div><div class="acts"></div></div>';
-      (document.body || document.documentElement).appendChild(toastHost);
+  // Each note is a card of its own, stacked at the bottom right: the
+  // newest slides up from below into the bottom place, the ones before it
+  // move up, dimmed, and each goes when its own time is up (the pointer
+  // over the stack holds them; an error or warning stays until it is
+  // closed, or a button on it is used). A note of something still under way
+  // (`kind` "": "Sending…", "Sending 2 of 5…", a recording's clock) has a
+  // spinner; one thing done (a send, from the key press to what it came
+  // to) is one card, known by its `id` (`opId()`), so two sends at once
+  // keep their own, in the order they were started. What it came to
+  // taking it over makes it pulse where it is.
+  const MAX_CARDS = 4;
+  const STACK_CSS =
+    ":host{all:initial}" +
+    ".stack{display:flex;flex-direction:column;align-items:flex-end;gap:8px}" +
+    ".card{position:relative;display:flex;gap:10px;align-items:flex-start;font:13px/1.4 system-ui,sans-serif;color:#f4f4f5;background:#18181b;" +
+    "border:1px solid #3f3f46;border-radius:8px;padding:8px 26px 8px 12px;max-width:360px;box-shadow:0 4px 16px rgba(0,0,0,.35);" +
+    "transition:opacity .2s;animation:osn-in .22s cubic-bezier(.2,.8,.2,1)}" +
+    ".card.error{border-color:#ef4444}.card.ok{border-color:#a1a1aa}.card.live{border-style:dashed}" +
+    ".spin{display:inline-block;width:9px;height:9px;margin-right:7px;vertical-align:-1px;border:2px solid #52525b;border-top-color:#f4f4f5;border-radius:50%;animation:osn-spin .8s linear infinite}" +
+    "@keyframes osn-spin{to{transform:rotate(360deg)}}" +
+    ".card.old.ok{opacity:.62}.stack:hover .card{opacity:1}" +
+    ".card.pulse{animation:osn-pulse .4s ease-out}.card.out{animation:osn-out .18s ease-in forwards}" +
+    "@keyframes osn-in{from{transform:translateY(24px);opacity:0}to{transform:none;opacity:1}}" +
+    "@keyframes osn-out{to{transform:translateX(32px);opacity:0}}" +
+    "@keyframes osn-pulse{0%{transform:scale(1.04)}100%{transform:none}}" +
+    "@media (prefers-reduced-motion:reduce){.card,.card.pulse,.card.out{animation-duration:1ms}.spin{animation-duration:2.4s}}" +
+    ".pics{position:relative;flex:none}.pics:empty{display:none}" +
+    ".pics img{display:block;width:44px;height:44px;object-fit:cover;border-radius:5px;background:#27272a}" +
+    ".more{position:absolute;right:-4px;bottom:-4px;font-size:11px;line-height:1;padding:2px 4px;border-radius:5px;background:#3f3f46;color:#f4f4f5}" +
+    ".body{min-width:0}" +
+    ".acts{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}.acts:empty{display:none}" +
+    "button{font:12px/1.3 system-ui,sans-serif;color:#f4f4f5;background:#27272a;border:1px solid #52525b;border-radius:6px;padding:3px 9px;cursor:pointer}" +
+    "button:hover{background:#3f3f46}" +
+    "button.x{position:absolute;top:4px;right:4px;border:0;background:none;color:#a1a1aa;padding:0 4px;font-size:15px;line-height:1;opacity:0}" +
+    ".card:hover button.x,.card.error button.x{opacity:1}button.x:hover{color:#f4f4f5;background:none}";
+  let stack = null; // { host, list, cards: [{ el, id, live, sticky, timer, due, left }], held }
+  let ops = 0;
+  // This frame's own, so ids from other frames' notes never clash.
+  const OPS_FROM = Math.random().toString(36).slice(2, 8);
+  // A new card's id, for one thing done.
+  function opId() {
+    return `${OPS_FROM}-${++ops}`;
+  }
+
+  function noteStack() {
+    if (stack && stack.host.isConnected) return stack;
+    const host = document.createElement("osn-toast");
+    host.style.cssText = "all: initial; position: fixed; right: 16px; bottom: 16px; z-index: 2147483647;";
+    const root = host.attachShadow({ mode: "open" });
+    const style = document.createElement("style");
+    style.textContent = STACK_CSS;
+    const list = document.createElement("div");
+    list.className = "stack";
+    root.append(style, list);
+    (document.body || document.documentElement).appendChild(host);
+    stack = { host, list, cards: [], held: false };
+    list.addEventListener("mouseenter", () => holdCards(true));
+    list.addEventListener("mouseleave", () => holdCards(false));
+    return stack;
+  }
+
+  // The pointer over the stack holds every card; off it, each has what
+  // it had left (a moment at least).
+  function holdCards(hold) {
+    const s = stack;
+    if (!s) return;
+    s.held = hold;
+    for (const c of s.cards) {
+      clearTimeout(c.timer);
+      if (c.sticky) continue;
+      if (hold) c.left = Math.max(0, c.due - Date.now());
+      else timeCard(c, Math.max(c.left || 0, 1500));
     }
-    const root = toastHost.shadowRoot;
-    const box = root.querySelector(".box");
-    root.querySelector(".text").textContent = text;
-    box.className = `box ${kind || ""}`;
-    const acts = root.querySelector(".acts");
-    acts.textContent = "";
+  }
+
+  // `ms` 0: it stays until it is closed.
+  function timeCard(c, ms) {
+    clearTimeout(c.timer);
+    c.sticky = !ms;
+    if (c.sticky) return;
+    c.due = Date.now() + ms;
+    c.left = ms;
+    if (!stack.held) c.timer = setTimeout(() => dropCard(c), ms);
+  }
+
+  // Change the stack, the cards that stay gliding to their new places.
+  function glide(change) {
+    const list = stack.list;
+    const before = new Map([...list.children].map((el) => [el, el.getBoundingClientRect().top]));
+    change();
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    for (const el of list.children) {
+      const was = before.get(el);
+      const dy = was === undefined ? 0 : was - el.getBoundingClientRect().top;
+      if (dy && el.animate) el.animate([{ transform: `translateY(${dy}px)` }, { transform: "none" }], { duration: 220, easing: "cubic-bezier(.2,.8,.2,1)" });
+    }
+  }
+
+  function dropCard(c) {
+    const s = stack;
+    if (!s || !s.cards.includes(c)) return;
+    clearTimeout(c.timer);
+    s.cards = s.cards.filter((k) => k !== c);
+    c.el.classList.add("out");
+    setTimeout(() => {
+      glide(() => c.el.remove());
+      markOld();
+    }, 180);
+  }
+
+  // Cards stay in the order things were started: the bottom one is the
+  // latest. The ones done before it are dimmed.
+  function markOld() {
+    const cards = stack.cards;
+    cards.forEach((c, i) => c.el.classList.toggle("old", i < cards.length - 1));
+  }
+
+  function fillCard(c, text, kind, actions, pics) {
+    const el = c.el;
+    el.className = `card ${kind || "live"}`;
+    el.textContent = "";
+    const strip = document.createElement("div");
+    strip.className = "pics";
+    const shown = (pics || []).filter(Boolean);
+    if (shown.length) {
+      const img = document.createElement("img");
+      img.alt = "";
+      img.addEventListener("error", () => strip.remove());
+      img.src = shown[0];
+      strip.appendChild(img);
+      if (shown.length > 1) {
+        const more = document.createElement("span");
+        more.className = "more";
+        more.textContent = `+${shown.length - 1}`;
+        strip.appendChild(more);
+      }
+    }
+    const body = document.createElement("div");
+    body.className = "body";
+    const words = document.createElement("div");
+    words.className = "text";
+    if (!kind) {
+      const spin = document.createElement("span");
+      spin.className = "spin";
+      words.appendChild(spin);
+    }
+    words.appendChild(document.createTextNode(text));
+    const acts = document.createElement("div");
+    acts.className = "acts";
     for (const a of actions || []) {
       const b = document.createElement("button");
       b.textContent = a.label;
       b.addEventListener("click", (e) => {
         e.preventDefault();
         e.stopPropagation();
-        toastHost.style.display = "none";
+        dropCard(c);
         if (a.run) a.run();
         else api.runtime.sendMessage(a.msg).catch(() => {});
       });
       acts.appendChild(b);
     }
-    toastHost.style.display = "block";
-    clearTimeout(toastTimer);
-    const ms = actions && actions.length ? 9000 : kind === "error" ? 6000 : 3000;
-    toastTimer = setTimeout(() => (toastHost.style.display = "none"), ms);
+    const x = document.createElement("button");
+    x.className = "x";
+    x.title = "Close";
+    x.textContent = "×";
+    x.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      dropCard(c);
+    });
+    body.append(words, acts);
+    el.append(strip, body, x);
+  }
+
+  // A note: `actions` are buttons under the text, each `{ label, msg }` (a
+  // click sends `msg` to background.js, as if this script had) or
+  // `{ label, run }`; a click closes the card too. `pics`: addresses of
+  // the pictures it is about, the first shown small beside it. `id`: the
+  // card of the thing done it is about; without one, it takes over the
+  // newest card without one that is under way (the background's notes:
+  // "Connecting…", then what came of it).
+  function toast(text, kind, actions = [], pics = [], id = "") {
+    if (!top) return;
+    const s = noteStack();
+    s.host.style.display = "";
+    const live = !kind;
+    // What came of something under way, or how far it is now.
+    let c = id ? s.cards.find((k) => k.id === id) : [...s.cards].reverse().find((k) => k.live && !k.id);
+    if (c) {
+      const was = c.el.className;
+      fillCard(c, text, kind, actions, pics);
+      if (!live && was.includes("live")) {
+        c.el.classList.add("pulse");
+        c.el.addEventListener("animationend", () => c.el.classList.remove("pulse"), { once: true });
+      }
+    } else {
+      c = { el: document.createElement("div"), id, live, sticky: false, timer: 0, due: 0, left: 0 };
+      fillCard(c, text, kind, actions, pics);
+      s.cards.push(c);
+      glide(() => s.list.appendChild(c.el));
+      // Too many: what went fine goes first, then the oldest.
+      let over = s.cards.length - MAX_CARDS;
+      for (const k of [...s.cards.filter((k) => !k.live && !k.sticky), ...s.cards]) {
+        if (over <= 0) break;
+        if (k === c || !s.cards.includes(k)) continue;
+        dropCard(k);
+        over--;
+      }
+    }
+    c.live = live;
+    // Something done: what the background said was under way meanwhile
+    // ("Connecting…") is over too.
+    if (!live) for (const k of s.cards.filter((k) => k.live && !k.id && k !== c)) dropCard(k);
+    markOld();
+    // Something under way stays until what it came to takes its place
+    // (or a while, if that never comes); an error or warning until it is
+    // closed.
+    const ms = live ? 20000 : kind === "error" ? 0 : actions && actions.length ? 9000 : 4500;
+    timeCard(c, ms);
+  }
+
+  // Hide the notes (a screen grab is taken: they are not the page's), or
+  // show them again.
+  function showNotes(show) {
+    if (stack && stack.host.isConnected) stack.host.style.display = show ? "" : "none";
   }
 
   // A note in the top frame, wherever this frame is. An action that runs
   // here (`run`) can't go to another frame: those are left out there.
-  function note(text, kind, actions = []) {
-    if (top) toast(text, kind, actions);
-    else api.runtime.sendMessage({ type: "osn-relay-toast", text, kind, actions: actions.filter((a) => a.msg) }).catch(() => {});
+  function note(text, kind, actions = [], pics = [], id = "") {
+    if (top) toast(text, kind, actions, pics, id);
+    else api.runtime.sendMessage({ type: "osn-relay-toast", text, kind, actions: actions.filter((a) => a.msg), pics, id }).catch(() => {});
+  }
+
+  // The address of what `m` shows, for a note's picture: a video's
+  // poster, nothing for a canvas.
+  function picOf(m) {
+    if (!m) return "";
+    if (m.kind === "image") return m.el.currentSrc || m.el.src || "";
+    if (m.kind === "background") return m.url || "";
+    if (m.kind === "video") return m.el.poster || "";
+    return "";
   }
 
   // ---- Videos that only stream ----------------------------------------
@@ -422,7 +616,7 @@
 
   // Record `v` from its start to its end (or `MAX_RECORD_S`, or Esc) as
   // it plays: a WebM of its pictures, without sound.
-  async function recordVideo(v) {
+  async function recordVideo(v, id = "") {
     const capture = v.captureStream ? () => v.captureStream() : v.mozCaptureStream ? () => v.mozCaptureStream() : null;
     if (!capture || typeof MediaRecorder === "undefined") throw new Error("This browser can't record videos");
     const types = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"];
@@ -469,7 +663,7 @@
       const timer = setInterval(() => {
         const t = v.currentTime;
         const total = Number.isFinite(v.duration) ? `${secs(v.duration)} s` : "?";
-        note(`Recording the video as it plays — ${secs(t)} of ${total} · Esc stops early`, "");
+        note(`Recording the video as it plays — ${secs(t)} of ${total} · Esc stops early`, "", [], [v.poster], id);
         const elapsed = (performance.now() - started) / 1000;
         // Past its end, gone back to its start (the site loops it), or long enough.
         if (failed || t + 0.05 < last || (Number.isFinite(v.duration) && t >= v.duration - 0.06) || elapsed > MAX_RECORD_S) done();
@@ -565,7 +759,9 @@
     return "";
   }
 
-  const checked = new Map(); // what a picture is known by → Promise of the slides with it (null: unknown)
+  // What a picture is known by → Promise of the slides with it (null:
+  // unknown); the list's `untagged`: how many copies have no artist's tag.
+  const checked = new Map();
   function checkMedia(m) {
     const key = keyOf(m);
     if (!key || (m.kind === "video" && !m.el.poster)) return Promise.resolve(null);
@@ -578,7 +774,7 @@
             checked.delete(key);
             return null;
           }
-          return r.found;
+          return Object.assign(r.found, { untagged: r.untagged || 0 });
         })(),
       );
     }
@@ -639,7 +835,7 @@
   // download brings all of a post's videos). `tagged`: with who posted it
   // as a tag (the app spells it as the artist's tag it has). `{ ok,
   // message }` or `{ ok: false, error }`.
-  async function sendOne(m, record = false, links = new Set(), tagged = false) {
+  async function sendOne(m, record = false, links = new Set(), tagged = false, id = "") {
     let d = await describe(m);
     let after = "";
     let actions = [];
@@ -650,7 +846,7 @@
       actions = t.actions;
     }
     let r;
-    if (m.kind === "video" && (record || d.stream)) r = await sendStream(m, d, record, links);
+    if (m.kind === "video" && (record || d.stream)) r = await sendStream(m, d, record, links, id);
     else if (m.blob) r = await uploadBlob(m.blob, d);
     else r = await api.runtime.sendMessage({ type: "osn-send", desc: d });
     if (r && r.ok && (after || actions.length)) r = { ...r, message: `${r.message}${after}`, actions };
@@ -701,7 +897,7 @@
     }
   }
 
-  async function sendStream(m, d, record, links) {
+  async function sendStream(m, d, record, links, id = "") {
     const link = d.post || (S.isFeedUrl(d.page) ? "" : d.page);
     if (!record && link && links.has(link)) return { ok: true, message: "Coming with the post's download" };
     if (!record && link) {
@@ -711,11 +907,11 @@
       if (r && r.ok) return r;
       if (r && !r.fallback) return r;
     }
-    note("Recording the video as it plays…", "");
+    note("Recording the video as it plays…", "", [], [picOf(m)], id);
     try {
-      const blob = await recordVideo(m.el);
+      const blob = await recordVideo(m.el, id);
       d.name = `${d.author || "video"}-recording`;
-      note("Sending the recording…", "");
+      note("Sending the recording…", "", [], [picOf(m)], id);
       return await uploadBlob(blob, d);
     } catch (e) {
       return { ok: false, error: e.message || String(e) };
@@ -940,19 +1136,22 @@
   // Send each of `list`: `mode` is "send", "tagged" (with who posted it
   // as a tag), "record" (a video as it plays), "frame" (a video's frame
   // now), "look" (look for it in the app) or "artist" (find the artist on
-  // Lens, then send).
-  async function sendAll(list, mode = "send", force = false) {
+  // Lens, then send). `id`: the card it shows on, from the start ("Sending
+  // to On-Screen Notes…") to what came of it.
+  async function sendAll(list, mode = "send", force = false, id = opId()) {
+    if (!list.length) return;
+    const many = list.length > 1;
+    note(many ? `Sending ${list.length} to On-Screen Notes…` : UNDER_WAY[mode] || "Working on it…", "", [], list.map(picOf), id);
     // The picker's frame must be gone from the screen before a screen
     // grab could be taken.
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     let skipped = [];
     if ((mode === "send" || mode === "tagged") && !force && dupMode !== "send") {
-      const kept = await leaveCopiesOut(list, mode);
+      const kept = await leaveCopiesOut(list, mode, id);
       if (!kept) return;
       skipped = list.filter((m) => !kept.includes(m));
       list = kept;
     }
-    if (!list.length) return;
     let sent = 0;
     let last = null;
     const links = new Set();
@@ -960,10 +1159,10 @@
       if (mode === "frame") return sendFrame(m);
       if (mode === "look") return lookFor(m);
       if (mode === "artist") return findArtist(m);
-      return sendOne(m, mode === "record" && m.kind === "video", links, mode === "tagged");
+      return sendOne(m, mode === "record" && m.kind === "video", links, mode === "tagged", id);
     };
-    for (const m of list) {
-      if (list.length > 1) note(`Sending ${sent + 1} of ${list.length}…`, "");
+    for (const [i, m] of list.entries()) {
+      if (list.length > 1) note(`Sending ${i + 1} of ${list.length}…`, "", [], [picOf(m)], id);
       const r = await one(m).catch((e) => ({ ok: false, error: String(e?.message || e) }));
       last = r;
       if (r && r.ok) {
@@ -971,12 +1170,83 @@
         // On a slide now: asked again next time.
         checked.delete(keyOf(m));
       }
-      else note((r && r.error) || "Couldn't send it", "error");
+      // One of several: its own card, the lot's goes on.
+      else note((r && r.error) || "Couldn't send it", "error", [], [picOf(m)], list.length > 1 ? "" : id);
     }
-    const left = skipped.length ? ` · left out ${skipped.length} already on your slides` : "";
-    const again = skipped.length ? [{ label: "Send those anyway", run: () => sendAll(skipped, mode, true) }] : [];
-    if (list.length === 1 && last && last.ok) note(`${last.message}${left}`, "ok", [...(last.actions || []), ...again]);
-    else if (list.length > 1) note(`Sent ${sent} of ${list.length} to On-Screen Notes${left}`, sent === list.length ? "ok" : "error", again);
+    const out = skipped.length ? await leftOut(skipped, mode, id) : { tagged: "", again: [] };
+    const left = skipped.length ? ` · left out ${skipped.length} already on your slides${out.tagged}` : "";
+    if (list.length === 1 && last && last.ok) note(`${last.message}${left}`, "ok", [...(last.actions || []), ...out.again], [picOf(list[0])], id);
+    else if (list.length > 1) note(`Sent ${sent} of ${list.length} to On-Screen Notes${left}`, sent === list.length ? "ok" : "error", out.again, list.map(picOf), id);
+    else if (!list.length) note(`Not sent: all ${skipped.length} are on your slides already${out.tagged}`, out.tagged ? "ok" : "error", out.again, skipped.map(picOf), id);
+  }
+
+  // What a send's card says from the start, by `sendAll`'s mode.
+  const UNDER_WAY = {
+    send: "Sending to On-Screen Notes…",
+    tagged: "Sending, tagged with who posted it…",
+    record: "Getting the video…",
+    frame: "Sending the video's frame…",
+    look: "Looking for it in your slides…",
+    artist: "Opening Google Lens…",
+  };
+
+  // Pictures left out as on a slide already: what the note adds of them
+  // (`tagged`), and its buttons — send them anyway, and tag their copies
+  // with no artist's tag with who posted each (done at once for "Send,
+  // tagged").
+  async function leftOut(skipped, mode, id) {
+    const again = [{ label: "Send those anyway", run: () => sendAll(skipped, mode, true) }];
+    const found = await Promise.all(skipped.map(onSlides));
+    const bare = skipped.filter((_, i) => found[i] && found[i].untagged);
+    let tagged = "";
+    if (bare.length && mode === "tagged") {
+      note(`Tagging the ${bare.length} already on your slides…`, "", [], bare.map(picOf), id);
+      const n = await tagEach(bare);
+      if (n) tagged = ` (tagged ${n} there)`;
+    } else if (bare.length) {
+      again.push({
+        label: bare.length === 1 ? "Tag the untagged one" : `Tag the ${bare.length} untagged`,
+        run: async () => {
+          const tid = opId();
+          note(`Tagging ${bare.length} on your slides with who posted ${bare.length === 1 ? "it" : "them"}…`, "", [], bare.map(picOf), tid);
+          const n = await tagEach(bare);
+          if (n) note(`Tagged ${n} already on your slides with who posted ${n === 1 ? "it" : "them"}`, "ok", [], bare.map(picOf), tid);
+          else note("Nothing tagged: no one to tag them with, or they have an artist's tag already", "error", [], bare.map(picOf), tid);
+        },
+      });
+    }
+    return { tagged, again };
+  }
+
+  // Tag the copies on the slides of each of `list` that have no artist's
+  // tag, as "Send, tagged" would tag it; how many pictures were tagged.
+  async function tagEach(list) {
+    let n = 0;
+    for (const m of list) {
+      // A post's pictures were described as found (some are gone since).
+      const d = m.desc || (await describe(m, true).catch(() => null));
+      const t = d && (await taggedOrNull(m, d));
+      if (!t) continue;
+      const r = await tagCopiesOf(m, t);
+      if (r.ok && r.tagged) n++;
+    }
+    return n;
+  }
+
+  // What "Send, tagged" would tag `m` (described as `d`) with, as
+  // `taggedBy` says; null when it would tag it with no one.
+  async function taggedOrNull(m, d) {
+    const t = await taggedBy(m, d).catch(() => null);
+    return t && (t.desc.tags || []).includes(t.desc.author) ? t : null;
+  }
+
+  // Tag `m`'s copies on the slides that have no artist's tag with who
+  // `t` (`taggedBy`'s answer) says. `{ ok, tagged, tag, message }`.
+  async function tagCopiesOf(m, t) {
+    const r = await api.runtime.sendMessage({ type: "osn-tag-copies", desc: t.desc }).catch((e) => ({ ok: false, error: String(e?.message || e) }));
+    // Asked again next time: its copies have a tag now.
+    checked.delete(keyOf(m));
+    return r || { ok: false, error: "Couldn't tag it" };
   }
 
   // ---- Already on a slide? (before sending) ------------------------------
@@ -999,7 +1269,7 @@
 
   // `list` without what is on a slide already, as "Already on a slide"
   // asks; null when nothing is to be sent now (one picture, asked about).
-  async function leaveCopiesOut(list, mode) {
+  async function leaveCopiesOut(list, mode, id) {
     const found = await Promise.all(list.map(onSlides));
     const kept = list.filter((_, i) => !(found[i] && found[i].length));
     if (list.length > 1 || kept.length === 1) return kept;
@@ -1014,11 +1284,35 @@
     const actions = [{ label: "Send it anyway", run: () => sendAll([m], mode, true) }];
     const d = await describe(m, true).catch(() => null);
     if (d) actions.push({ label: "Show it", msg: { type: "osn-look", desc: d } });
+    // Its copies have no artist's tag: who posted it can go on them — at
+    // once for "Send, tagged", else from a button.
+    let done = "";
+    const pics = [picOf(m)];
+    const t = d && found[0].untagged ? await taggedOrNull(m, d) : null;
+    if (t && mode === "tagged") {
+      note(`Already ${where} — tagging it #${t.desc.author} there…`, "", [], pics, id);
+      const r = await tagCopiesOf(m, t);
+      if (r.ok && r.tagged) {
+        done = ` — tagged it #${r.tag} there`;
+        actions.push(...t.actions);
+      } else if (!r.ok) done = ` (${r.error})`;
+    } else if (t) {
+      actions.unshift({
+        label: `Tag it #${t.desc.author}`,
+        run: async () => {
+          const tid = opId();
+          note(`Tagging it #${t.desc.author} on your slides…`, "", [], pics, tid);
+          const r = await tagCopiesOf(m, t);
+          note(r.ok ? r.message : r.error, r.ok ? "ok" : "error", r.ok && r.tagged ? t.actions : [], pics, tid);
+        },
+      });
+    }
+    const kind = done.startsWith(" — tagged") ? "ok" : "error";
     if (dupMode === "ask") {
       sendAnyway = { key, until: Date.now() + 3000 };
-      note(`Already ${where} — press again to send it anyway`, "error", actions);
+      note(`Already ${where}${done} — press again to send it anyway`, kind, actions, pics, id);
     } else {
-      note(`Not sent: it's ${where}`, "error", actions);
+      note(`Not sent: it's ${where}${done}`, kind, actions, pics, id);
     }
     return null;
   }
@@ -1046,10 +1340,11 @@
       return { none: true, frame: !!(under && under.tagName === "IFRAME") };
     }
     if (mode === "post" || mode === "post-tagged") {
-      note("Gathering the post's pictures…", "");
+      const id = opId();
+      note("Gathering the post's pictures…", "", [], [picOf(m)], id);
       mediaInPost(m.el).then((all) => {
-        if (!all.length) note("No post around it — try All media on this page", "error");
-        else sendAll(all, mode === "post" ? "send" : "tagged");
+        if (!all.length) note("No post around it — try All media on this page", "error", [], [], id);
+        else sendAll(all, mode === "post" ? "send" : "tagged", false, id);
       });
     } else {
       sendAll([m], mode);
@@ -1117,8 +1412,10 @@
       note("No artist to look for there — point at a post, an artist's link or their page, or highlight their name", "error");
       return;
     }
+    const id = opId();
+    note(`Looking for @${who.author} on your slides…`, "", [], [], id);
     const r = await api.runtime.sendMessage({ type: "osn-check-artist", author: who.author }).catch((e) => ({ ok: false, error: String(e?.message || e) }));
-    note(r && r.ok ? r.message : (r && r.error) || "Couldn't ask On-Screen Notes", r && r.ok ? "ok" : "error");
+    note(r && r.ok ? r.message : (r && r.error) || "Couldn't ask On-Screen Notes", r && r.ok ? "ok" : "error", [], [], id);
   }
 
   // ---- Highlighted text -----------------------------------------------
@@ -1129,8 +1426,10 @@
       note("Highlight some text first", "error");
       return;
     }
+    const id = opId();
+    note("Sending the text…", "", [], [], id);
     const r = await api.runtime.sendMessage({ type: "osn-send-text", text, page: location.href }).catch((e) => ({ ok: false, error: String(e?.message || e) }));
-    note(r && r.ok ? r.message : (r && r.error) || "Couldn't send the text", r && r.ok ? "ok" : "error");
+    note(r && r.ok ? r.message : (r && r.error) || "Couldn't send the text", r && r.ok ? "ok" : "error", [], [], id);
   }
 
   // ---- Screenshot of an area ------------------------------------------
@@ -1406,7 +1705,9 @@
     stopShot();
     lastShot = { ...rect };
     // Nothing of the extension's own may be in the picture.
-    if (toastHost) toastHost.style.display = "none";
+    const shotId = opId();
+    note("Sending the screenshot…", "", [], [], shotId);
+    showNotes(false);
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     await new Promise((r) => setTimeout(r, 30));
     const who = S.authorFromUrl(location.href) || {};
@@ -1426,7 +1727,7 @@
       topFrame: true,
     };
     const r = await api.runtime.sendMessage({ type: "osn-send-shot", desc: d }).catch((e) => ({ ok: false, error: String(e?.message || e) }));
-    note(r && r.ok ? r.message : (r && r.error) || "Couldn't send the screenshot", r && r.ok ? "ok" : "error");
+    note(r && r.ok ? r.message : (r && r.error) || "Couldn't send the screenshot", r && r.ok ? "ok" : "error", [], [], shotId);
   }
 
   // ---- Keys ------------------------------------------------------------
@@ -1560,8 +1861,14 @@
       sendResponse({ ok: true });
       return;
     }
+    if (msg.type === "osn-notes" && top) {
+      showNotes(msg.show);
+      // Answered once the page is painted without them.
+      requestAnimationFrame(() => requestAnimationFrame(() => sendResponse({ ok: true })));
+      return true;
+    }
     if (msg.type === "osn-toast" && top) {
-      toast(msg.text, msg.kind, msg.actions || []);
+      toast(msg.text, msg.kind, msg.actions || [], msg.pics || [], msg.id || "");
       sendResponse({ ok: true });
       return;
     }
@@ -1631,10 +1938,12 @@
     b.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
+      const id = opId();
+      note(`Looking for @${who.author} on your slides…`, "", [], [], id);
       api.runtime
         .sendMessage({ type: "osn-check-artist", author: who.author })
-        .then((res) => note(res && res.ok ? res.message : (res && res.error) || "Couldn't ask On-Screen Notes", res && res.ok ? "ok" : "error"))
-        .catch(() => {});
+        .then((res) => note(res && res.ok ? res.message : (res && res.error) || "Couldn't ask On-Screen Notes", res && res.ok ? "ok" : "error", [], [], id))
+        .catch((e) => note(String(e?.message || e), "error", [], [], id));
     });
     (document.body || document.documentElement).appendChild(host);
     chip = { host, box, author: who.author };

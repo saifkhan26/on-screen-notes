@@ -36,9 +36,13 @@ pub enum Event {
     /// folder, under its own name), where it came from, and what the user
     /// asked for with it.
     Media { path: PathBuf, source: Source, extra: Extra },
-    /// Which slides hold a copy of this picture (`Print::duplicate_of`):
-    /// their indexes and names go back on `reply`.
-    Check { print: crate::tools::similar::Print, reply: Sender<Vec<(usize, String)>> },
+    /// Which slides hold a copy of this picture (`Print::duplicate_of`),
+    /// and how many copies have no artist's tag, go back on `reply`.
+    Check { print: crate::tools::similar::Print, reply: Sender<Copies> },
+    /// Tag the copies of this picture on the slides that have no artist's
+    /// tag with who posted it (`source.author`); what was done goes back
+    /// on `reply`.
+    TagCopies { print: crate::tools::similar::Print, source: Source, reply: Sender<CopiesTagged> },
     /// Find pictures like the one saved at `path`, in the app's find.
     Find(PathBuf),
     /// An extension asks to connect, calling itself `client`; the user's
@@ -68,6 +72,26 @@ pub enum Event {
     /// address, `source.media`), picked on Lens after it was sent untagged:
     /// tag it so. Whether it was found goes back on `reply`.
     TagSent { source: Source, reply: Sender<bool> },
+}
+
+/// `Event::Check`'s answer: the slides holding a copy (index and name, at
+/// most five), and how many copies have no artist's tag.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Copies {
+    pub slides: Vec<(usize, String)>,
+    pub untagged: usize,
+}
+
+/// `Event::TagCopies`' answer.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CopiesTagged {
+    /// The tag, as spelled on the slides.
+    pub tag: String,
+    /// Copies tagged, and copies not tagged because their slide is locked.
+    pub tagged: usize,
+    pub locked: usize,
+    /// The account is never the artist: nothing was tagged.
+    pub never: bool,
 }
 
 /// What the app knows of one handle.
@@ -334,6 +358,7 @@ fn answer(req: &Request, stream: &mut impl Read, shared: &Arc<Shared>, taken: &m
         ("POST", "/v1/link") => link(req, stream, shared, taken).into(),
         ("GET", "/v1/slides") => (200, shared.slides.lock().unwrap_or_else(|e| e.into_inner()).clone()).into(),
         ("POST", "/v1/check") => check(req, stream, shared, taken).into(),
+        ("POST", "/v1/tag-copies") => tag_copies(req, stream, shared, taken).into(),
         ("POST", "/v1/find") => find(req, stream, shared, taken).into(),
         ("POST", "/v1/paste") => paste(req, shared).into(),
         ("POST", "/v1/text") => text(req, stream, shared, taken).into(),
@@ -514,7 +539,9 @@ fn picture_body(req: &Request, stream: &mut impl Read, taken: &mut bool) -> Resu
     Ok(body)
 }
 
-/// Is this picture on a slide already? `{"found":[{"index":3,"name":"…"}]}`.
+/// Is this picture on a slide already?
+/// `{"found":[{"index":3,"name":"…"}],"untagged":1}` (`untagged`: copies
+/// with no artist's tag).
 fn check(req: &Request, stream: &mut impl Read, shared: &Shared, taken: &mut bool) -> (u16, String) {
     let body = match picture_body(req, stream, taken) {
         Ok(b) => b,
@@ -526,10 +553,35 @@ fn check(req: &Request, stream: &mut impl Read, shared: &Shared, taken: &mut boo
         return (503, http::error_json("app closing"));
     }
     match rx.recv_timeout(CHECK_WAIT) {
-        Ok(found) => {
-            let list: Vec<String> = found.iter().map(|(i, n)| format!("{{\"index\":{i},\"name\":{}}}", http::json_str(n))).collect();
-            (200, format!("{{\"found\":[{}]}}", list.join(",")))
+        Ok(c) => {
+            let list: Vec<String> = c.slides.iter().map(|(i, n)| format!("{{\"index\":{i},\"name\":{}}}", http::json_str(n))).collect();
+            (200, format!("{{\"found\":[{}],\"untagged\":{}}}", list.join(","), c.untagged))
         }
+        Err(_) => (503, http::error_json("still reading the slides")),
+    }
+}
+
+/// Tag the copies of this picture on the slides that have no artist's tag
+/// with who posted it (`X-OSN-Author`, and `-Site`, `-Post`, `-Page`,
+/// `-Media` for where it came from). `{"tag":"…","tagged":2,"locked":0}`;
+/// 409 when the account is never the artist.
+fn tag_copies(req: &Request, stream: &mut impl Read, shared: &Shared, taken: &mut bool) -> (u16, String) {
+    let source = source_of(req);
+    if source.author.is_empty() {
+        return (400, http::error_json("no name"));
+    }
+    let body = match picture_body(req, stream, taken) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    let Some(print) = crate::tools::similar::Print::of_bytes(&body) else { return (415, http::error_json("not a picture")) };
+    let (tx, rx) = mpsc::channel();
+    if !tell(shared, Event::TagCopies { print, source, reply: tx }) {
+        return (503, http::error_json("app closing"));
+    }
+    match rx.recv_timeout(CHECK_WAIT) {
+        Ok(t) if t.never => (409, http::error_json("never the artist")),
+        Ok(t) => (200, format!("{{\"tag\":{},\"tagged\":{},\"locked\":{}}}", http::json_str(&t.tag), t.tagged, t.locked)),
         Err(_) => (503, http::error_json("still reading the slides")),
     }
 }
@@ -1183,6 +1235,39 @@ mod tests {
         }
         assert!(asker.join().unwrap().contains("404"));
         assert!(post("/v1/tag-sent", "X-OSN-Author: x\r\n", b"").contains("400"), "which picture?");
+
+        // On a slide already: where, and how many copies have no artist.
+        let mut png = Vec::new();
+        image::RgbaImage::from_fn(32, 24, |x, y| image::Rgba([(x * 8) as u8, (y * 10) as u8, 90, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let (ask, pic) = (post.clone(), png.clone());
+        let asker = std::thread::spawn(move || ask("/v1/check", "Content-Type: image/png\r\n", &pic));
+        match next_event(&link) {
+            Some(Event::Check { reply, .. }) => reply.send(Copies { slides: vec![(2, "refs".into())], untagged: 1 }).unwrap(),
+            _ => panic!("no check"),
+        }
+        assert!(asker.join().unwrap().ends_with("{\"found\":[{\"index\":2,\"name\":\"refs\"}],\"untagged\":1}"));
+        // …so its copies are tagged with who posted it.
+        let (ask, pic) = (post.clone(), png.clone());
+        let asker = std::thread::spawn(move || ask("/v1/tag-copies", "X-OSN-Author: %40kaizin.art\r\nX-OSN-Site: Instagram\r\nX-OSN-Post: https%3A%2F%2Fwww.instagram.com%2Fp%2Fx%2F\r\n", &pic));
+        match next_event(&link) {
+            Some(Event::TagCopies { source, reply, .. }) => {
+                assert_eq!((source.author.as_str(), source.site.as_str(), source.post.as_str()), ("kaizin.art", "Instagram", "https://www.instagram.com/p/x/"));
+                reply.send(CopiesTagged { tag: "kaizin.art".into(), tagged: 2, locked: 1, never: false }).unwrap();
+            }
+            _ => panic!("no tag-copies"),
+        }
+        assert!(asker.join().unwrap().ends_with("{\"tag\":\"kaizin.art\",\"tagged\":2,\"locked\":1}"));
+        let (ask, pic) = (post.clone(), png.clone());
+        let asker = std::thread::spawn(move || ask("/v1/tag-copies", "X-OSN-Author: artdaily\r\n", &pic));
+        match next_event(&link) {
+            Some(Event::TagCopies { reply, .. }) => reply.send(CopiesTagged { never: true, ..Default::default() }).unwrap(),
+            _ => panic!("no tag-copies"),
+        }
+        assert!(asker.join().unwrap().contains("409"), "never the artist");
+        assert!(post("/v1/tag-copies", "", &png).contains("400"), "tagged with whom?");
+        assert!(post("/v1/tag-copies", "X-OSN-Author: x\r\n", b"not a picture").contains("415"));
 
         let extra = Extra { tags: vec!["shot".into()], slide: None };
         let rgba = [255u8, 0, 0, 255].repeat(6);

@@ -5,7 +5,7 @@
 //! offered only, never put on by themselves.
 
 use super::*;
-use crate::browser_link::{ArtistInfo, Directory, Event, Extra, Link, Source};
+use crate::browser_link::{ArtistInfo, Copies, CopiesTagged, Directory, Event, Extra, Link, Source};
 use crate::tools::similar::Print;
 use crate::persistence::artist_tags::ArtistTags;
 use crate::persistence::sources::Sources;
@@ -42,7 +42,10 @@ pub(super) struct BrowserState {
     texts: Vec<(String, Extra, String, Instant)>,
     /// "Already on a slide?" questions: the picture, where the answer
     /// goes, and when it was asked.
-    checks: Vec<(Print, std::sync::mpsc::Sender<Vec<(usize, String)>>, Instant)>,
+    checks: Vec<(Print, std::sync::mpsc::Sender<Copies>, Instant)>,
+    /// "Tag the copies already on the slides": the picture, who posted
+    /// it, where the answer goes, and when it was asked.
+    tag_asks: Vec<(Print, Source, std::sync::mpsc::Sender<CopiesTagged>, Instant)>,
     /// Every picture's print on the slides, where it is, and when taken.
     prints: Option<(Instant, Arc<Vec<PrintSpot>>)>,
     /// Which tags name an artist; read once needed.
@@ -193,6 +196,11 @@ fn spelled_alike(index: &[crate::canvas::TagCount], tag: &str) -> Option<String>
     like.next().is_none().then(|| first.tag.clone())
 }
 
+/// Whether `shape` carries one of `artists`' tags (`tag_key`s).
+fn has_artist(shape: &Shape, artists: &HashSet<String>) -> bool {
+    shape.tags().iter().any(|t| artists.contains(&crate::canvas::units::tag_key(t)))
+}
+
 /// What `shape` is known by in the sources (`browser_link::shape_key`),
 /// the bytes of a picture kept in its slide hashed only once.
 fn key_of(shape: &Shape, cache: &mut HashMap<(usize, usize), String>) -> Option<String> {
@@ -235,6 +243,7 @@ impl OnScreenNotesApp {
                     self.start_media_import(path, None);
                 }
                 Event::Check { print, reply } => self.browser.checks.push((print, reply, Instant::now())),
+                Event::TagCopies { print, source, reply } => self.browser.tag_asks.push((print, source, reply, Instant::now())),
                 Event::Find(path) => {
                     crate::platform::reclaim_foreground(self.osn_hwnd);
                     self.ws.commands.close();
@@ -280,8 +289,10 @@ impl OnScreenNotesApp {
             }
         }
         self.offer_slides();
-        self.answer_checks();
+        // Seeded first: the checks tell artists' tags from the rest.
         self.seed_artists();
+        self.answer_checks();
+        self.answer_tag_asks();
         let waiting = std::mem::take(&mut self.browser.waiting);
         for (path, imported, name, since) in waiting {
             self.insert_sent(&path, imported, &name, false, canvas_rect, ctx.pixels_per_point(), Some(since));
@@ -367,13 +378,93 @@ impl OnScreenNotesApp {
             self.browser.checks.retain(|c| c.2.elapsed() < std::time::Duration::from_secs(25));
             return;
         };
+        let artists = self.browser.artist_set().unwrap_or_default();
         for (print, reply, _) in std::mem::take(&mut self.browser.checks) {
-            let mut slides: Vec<usize> = list.iter().filter(|p| print.duplicate_of(&p.print)).map(|p| p.slide).collect();
+            let copies: Vec<&PrintSpot> = list.iter().filter(|p| print.duplicate_of(&p.print)).collect();
+            let untagged = copies.iter().filter(|p| self.spot_shape(p).is_some_and(|s| !has_artist(s, &artists))).count();
+            let mut slides: Vec<usize> = copies.iter().map(|p| p.slide).collect();
             slides.sort_unstable();
             slides.dedup();
-            let named = slides.into_iter().take(5).map(|s| (s, self.canvases.name(s).to_string())).collect();
-            let _ = reply.send(named);
+            let slides = slides.into_iter().take(5).map(|s| (s, self.canvases.name(s).to_string())).collect();
+            let _ = reply.send(Copies { slides, untagged });
         }
+    }
+
+    /// The shape a print was taken of, if it is still there.
+    fn spot_shape(&self, p: &PrintSpot) -> Option<&Shape> {
+        self.canvases.slide(p.slide)?.layers.get(p.layer)?.shapes.get(p.shape)
+    }
+
+    /// Answer "tag the copies already on the slides", once the slides'
+    /// prints are in.
+    fn answer_tag_asks(&mut self) {
+        if self.browser.tag_asks.is_empty() {
+            return;
+        }
+        if self.slide_prints(false).is_none() {
+            self.browser.tag_asks.retain(|c| c.3.elapsed() < std::time::Duration::from_secs(25));
+            return;
+        }
+        for (print, source, reply, _) in std::mem::take(&mut self.browser.tag_asks) {
+            let done = self.tag_untagged_copies(&print, source);
+            let _ = reply.send(done);
+        }
+    }
+
+    /// Tag each copy of `print` on the slides that has no artist's tag
+    /// with who posted it (`source.author`), as "Send, tagged" tags what
+    /// it sends: the site's spelling but for case, linked to a tag spelled
+    /// like it but for dots and dashes. One undo step each; "isn't the
+    /// artist" takes them off again, as it does what was sent tagged.
+    fn tag_untagged_copies(&mut self, print: &Print, source: Source) -> CopiesTagged {
+        let author = source.author.clone();
+        if self.browser.artists().is_never(&author) {
+            return CopiesTagged { never: true, ..Default::default() };
+        }
+        let Some(prints) = self.slide_prints(true) else { return CopiesTagged::default() };
+        let tag = self.spell_tags(std::slice::from_ref(&author)).into_iter().next().unwrap_or_else(|| author.clone());
+        let artists = self.browser.artist_set().unwrap_or_default();
+        let mut out = CopiesTagged { tag: tag.clone(), ..Default::default() };
+        let mut first_slide = None;
+        for p in prints.iter().filter(|p| print.duplicate_of(&p.print)) {
+            // (Not `spot_shape`: the keys are borrowed beside it.)
+            let Some(s) = self.canvases.slide(p.slide).and_then(|c| c.layers.get(p.layer)?.shapes.get(p.shape)) else { continue };
+            if has_artist(s, &artists) {
+                continue;
+            }
+            let key = key_of(s, &mut self.browser.keys);
+            if self.canvases.is_locked(p.slide) {
+                out.locked += 1;
+                continue;
+            }
+            if !self.canvases.add_tag(p.slide, p.layer, p.shape, &tag) {
+                continue;
+            }
+            out.tagged += 1;
+            first_slide.get_or_insert(p.slide);
+            if let Some(key) = key {
+                self.browser.auto_tagged.push((p.slide, key.clone(), tag.clone(), author.clone()));
+                let sources = self.browser.sources.get_or_insert_with(Sources::load);
+                if sources.get(&key).is_none() {
+                    sources.put(key, source.clone());
+                }
+            }
+        }
+        let Some(slide) = first_slide else { return out };
+        self.browser.artists().set(&tag, true);
+        let (index, _) = self.canvases.tag_index();
+        let alike = spelled_alike(&index, &tag).filter(|other| self.browser.artists().link(&tag, other));
+        self.browser.artists_changed();
+        let mut text = if out.tagged == 1 {
+            format!("Tagged #{tag} on the copy already on slide {} (undo takes it off)", slide + 1)
+        } else {
+            format!("Tagged #{tag} on the {} copies already on your slides (undo takes it off)", out.tagged)
+        };
+        if let Some(other) = alike {
+            text.push_str(&format!(" (#{tag} and #{other}: the same artist now)"));
+        }
+        self.toast = Some((text, Instant::now()));
+        out
     }
 
     /// Where a file sent with `extra` goes: the slide asked for (found by

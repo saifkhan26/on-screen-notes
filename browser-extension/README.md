@@ -36,9 +36,21 @@ browsers (Manifest V3).
   pointer rests on a post; a click opens them in the app's find).
 - **Tagged in the picker and the grid**: `Alt+T` in the picker turns tagging
   with the poster on or off; the grid has a *Tag with poster* switch.
+- **Notes on the page**: each thing you do gets its own card, bottom right,
+  with the picture it is about. It shows at once with a spinner ("Sending to
+  On-Screen Notes…", "Sending 2 of 5…") and turns into what came of it (it
+  pulses then). Cards stay in the order you started things — the bottom one
+  is the latest; finished older ones are dimmed. Errors and warnings (red)
+  stay until you close them (×) or use a button on them; the rest go by
+  themselves, and the pointer over them holds them. More than four: the ones
+  that went fine go first. They are left out of screen grabs.
 - **Already on a slide?** Sending a picture you have asks first: the same key
   again sends it anyway (or *Send it anyway* / *Show it* on the note). Several
   at once leave copies out and say how many. Options: Ask / Skip / Send.
+  When the copy on your slides has no artist's tag, the note offers
+  *Tag it #handle*: who posted it goes on that copy (every copy without an
+  artist's tag) instead of sending it again. *Send, tagged* does that by
+  itself. Several at once: *Tag the 3 untagged*.
 - **Screenshot an area**: `Alt+Shift+C` (or the right-click menu). The part
   under the pointer is outlined — the wheel picks a bigger or smaller one,
   a click takes it — or drag your own box (hold `Space` to move it while
@@ -166,6 +178,29 @@ Firefox only keeps extensions that Mozilla has signed.
   ```powershell
   .\sign-firefox.ps1
   ```
+
+  It signs a copy made for Firefox, without the manifest's Chrome-only
+  `background.service_worker`. To check that copy as Mozilla will, with no
+  keys and no new version:
+
+  ```powershell
+  .\sign-firefox.ps1 -Check
+  ```
+
+  Mozilla sometimes holds a version for a person to review ("Awaiting
+  Review" on the add-on's page), even one not listed: that can take days.
+
+- **Firefox Developer Edition or Nightly** can keep it unsigned, with no
+  Mozilla step: set `xpinstall.signatures.required` to `false` in
+  `about:config` (once), then build an unsigned `.xpi` — no keys, no new
+  version — which opens in Developer Edition to install:
+
+  ```powershell
+  .\sign-firefox.ps1 -Unsigned
+  ```
+
+  It lands in `web-ext-artifacts` as `…-unsigned.xpi`; build again after each
+  change. Regular Firefox and Zen ignore that setting and refuse it.
 
 ### Chrome, Edge, Brave
 
