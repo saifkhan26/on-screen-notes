@@ -501,7 +501,10 @@ fn from_post_chips(ui: &mut egui::Ui, from_post: &[FromPost]) -> Option<BarActio
     }
     let mut out = None;
     ui.add_space(2.0);
-    ui.scope(|ui| {
+    // Ids of this window's own: egui keeps one open right-click menu for
+    // all the windows, shown at the chip whose id it was opened on, and
+    // the main and slide windows draw this bar alike.
+    ui.push_id(ui.ctx().viewport_id(), |ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
         for fp in from_post.iter().take(3) {
@@ -748,7 +751,7 @@ pub fn show_pin(ctx: &egui::Context, info: &PinBarInfo, apart: &mut bool, pack: 
 /// like the slide window's picker; `key` presses it, and `open_now` is
 /// it pressed. The slide picked, if one was.
 fn move_btn(ui: &mut egui::Ui, slides: &CanvasManager, key: Option<Binding>, open_now: bool) -> Option<usize> {
-    let popup = ui.make_persistent_id("osn_move_to_slide");
+    let popup = theme::popup_id(ui, "osn_move_to_slide");
     let others = slides.count() > 1;
     if open_now && others {
         ui.memory_mut(|m| m.open_popup(popup));
@@ -812,7 +815,7 @@ fn pack_icon(mode: PackMode) -> egui::ImageSource<'static> {
 /// The arrow beside Pack: a list of the ways it can pack, the one in
 /// use marked. The pick stays until another is made (it is saved).
 fn pack_mode_menu(ui: &mut egui::Ui, mode: &mut PackMode) {
-    let popup = ui.make_persistent_id("osn_pack_mode");
+    let popup = theme::popup_id(ui, "osn_pack_mode");
     let open = ui.memory(|m| m.is_popup_open(popup));
     let (rect, response) = ui.allocate_exact_size(Vec2::new(14.0, BTN), egui::Sense::click());
     let bg = if open {

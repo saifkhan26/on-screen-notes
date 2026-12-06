@@ -369,6 +369,17 @@ impl OnScreenNotesApp {
     /// board, is the active one meanwhile (`CanvasManager::enter_view`,
     /// `enter_board`), so its tools and keys are the overlay's.
     pub(super) fn show_windows(&mut self, ctx: &egui::Context) {
+        // The main window was activated (a click, Alt+Tab, the taskbar):
+        // the windows not "On top" go back over it, as they always stay
+        // above it. They are not owned by it, which would keep them there
+        // but sent the keys of an Alt+Tab to the main window to them.
+        let focused = ctx.input(|i| i.focused);
+        let was = std::mem::replace(&mut self.main_focused, focused);
+        if focused && !was {
+            for s in self.seconds_mut().filter(|s| !s.win.on_top()) {
+                crate::platform::raise_window(s.win.hwnd());
+            }
+        }
         if self.slide_windows.is_empty() && self.pins_window.is_none() {
             return;
         }

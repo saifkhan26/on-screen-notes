@@ -195,6 +195,9 @@ pub struct OnScreenNotesApp {
     window_cycle: Option<(Option<WindowKind>, bool)>,
     /// Waiting for a click on the slide window this should show in.
     window_pick: Option<second::OpenTarget>,
+    /// The main window had the keyboard last frame: when it gets it, the
+    /// second windows not "On top" are put back over it.
+    main_focused: bool,
     /// The toolbar filter's counts, and the slide state they were counted
     /// for (`media_counts`).
     media_counts: Option<(MediaCountsKey, ui::media_filter::Counts)>,
@@ -615,6 +618,7 @@ impl OnScreenNotesApp {
             window_close: false,
             window_cycle: None,
             window_pick: None,
+            main_focused: false,
             media_counts: None,
             main_canvas: None,
             main_select: None,

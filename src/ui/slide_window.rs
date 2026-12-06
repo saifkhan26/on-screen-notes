@@ -244,6 +244,11 @@ impl SlideWindow {
         self.hwnd
     }
 
+    /// Above every window ("On top"), not only the overlay.
+    pub fn on_top(&self) -> bool {
+        self.on_top
+    }
+
     /// The pins window.
     pub fn shows_pins(&self) -> bool {
         self.pins
@@ -402,8 +407,11 @@ impl SlideWindow {
     }
 
     /// The window exists once its viewport was shown: find its handle and
-    /// hand it to the overlay (`owner`), which keeps it above itself and
-    /// lends it its icon, for Alt+Tab and the taskbar.
+    /// give it the overlay's (`owner`'s) icon, for Alt+Tab and the
+    /// taskbar. It is not owned by the overlay: Windows switches to an
+    /// owner's last used owned window when Alt+Tab or the taskbar picks
+    /// the owner, so keys pressed in the overlay went here
+    /// (`platform::raise_window` keeps it above the overlay instead).
     /// `known` are the other windows' handles: of several slide windows,
     /// the new one is the one not known yet.
     pub fn find_handle(&mut self, owner: isize, known: &[isize]) {
@@ -411,7 +419,6 @@ impl SlideWindow {
             self.find_tries += 1;
             self.hwnd = crate::platform::own_window_titled(if self.pins { PINS_TITLE } else { "Slide " }, owner, known);
             if self.hwnd != 0 {
-                crate::platform::set_owner(self.hwnd, owner);
                 crate::platform::copy_icons(owner, self.hwnd);
                 // Rounded corners, like the overlay and any Windows 11 window.
                 crate::platform::round_corners(self.hwnd);
@@ -527,10 +534,22 @@ pub fn chrome(
 }
 
 /// An auto-hiding bar shows: the pointer is near the window's top (where
-/// the bar was), or one of its menus is open.
+/// the bar was), or one of its menus is open. (egui keeps one open popup
+/// for all the windows, so another window's menu does not count.)
 fn bar_wanted(ctx: &egui::Context) -> bool {
     let reach = bar_bottom(ctx).unwrap_or(56.0) + 24.0;
-    ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| p.y <= reach) || ctx.memory(|m| m.any_popup_open())
+    ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| p.y <= reach)
+        || ctx.memory(|m| BAR_MENUS.iter().any(|&name| m.is_popup_open(bar_menu_id(ctx, name))))
+}
+
+/// The bar's menus: the slide picker, the palette, the ⋯ menu.
+const BAR_MENUS: [&str; 3] = ["osn_slide_window_picker", "osn_slide_window_palette", "osn_slide_window_more"];
+
+/// The id of the bar menu `name` in this window. egui keeps the open
+/// popup for every window in one place, and every window's bar has the
+/// same menus, so an id of the name alone opened one in all of them.
+fn bar_menu_id(ctx: &egui::Context, name: &str) -> egui::Id {
+    egui::Id::new(name).with(ctx.viewport_id())
 }
 
 /// The bar's area id: the toolbar's, so the arrange bar, find and the
@@ -602,7 +621,7 @@ const PICKER_BTN_W: f32 = 52.0;
 /// if one was.
 fn slide_picker(ui: &mut egui::Ui, current: usize, manager: &CanvasManager) -> Option<usize> {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(PICKER_BTN_W, BTN), egui::Sense::click());
-    let popup = ui.make_persistent_id("osn_slide_window_picker");
+    let popup = bar_menu_id(ui.ctx(), BAR_MENUS[0]);
     let open = ui.memory(|m| m.is_popup_open(popup));
     let bg = if open {
         theme::on_fill()
@@ -720,7 +739,7 @@ fn card(
 /// The colour picked there, if one was. Slots are edited on the main
 /// toolbar (right-click a colour there).
 fn colour_button(ui: &mut egui::Ui, colour: [u8; 4], palette: &[[u8; 4]]) -> Option<[u8; 4]> {
-    let popup = ui.make_persistent_id("osn_slide_window_palette");
+    let popup = bar_menu_id(ui.ctx(), BAR_MENUS[1]);
     let open = ui.memory(|m| m.is_popup_open(popup));
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(BTN), egui::Sense::click());
     let bg = if open {
@@ -773,7 +792,7 @@ fn colour_dot(ui: &egui::Ui, centre: egui::Pos2, colour: [u8; 4], ring: bool) {
 /// window shows (kept in the config, so a window opened later looks the
 /// same).
 fn more_menu(ui: &mut egui::Ui, win: &mut SlideWindow, parts: &mut crate::config::SlideWindowUi) {
-    let popup = ui.make_persistent_id("osn_slide_window_more");
+    let popup = bar_menu_id(ui.ctx(), BAR_MENUS[2]);
     let open = ui.memory(|m| m.is_popup_open(popup));
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(BTN), egui::Sense::click());
     let bg = if open {
