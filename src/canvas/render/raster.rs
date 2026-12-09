@@ -316,15 +316,16 @@ pub(super) fn color_image_pixmap(img: &egui::ColorImage) -> Option<tiny_skia::Pi
 }
 
 /// A pad's paper grain `g` (`canvas::grain`) over its paper `rect` (slide
-/// units), drawn through `t`, the paper at opacity `paper_a`. Off screen
-/// what `paint_shape`'s grain is on it: the same levels for the same size
-/// in pixels, so a screenshot matches the view and a small thumbnail
-/// shows little of it.
-fn draw_grain(pixmap: &mut PixmapMut<'_>, rect: tiny_skia::Rect, g: &crate::canvas::grain::Grain, t: Transform, paper_a: f32) {
+/// units), the pad's pixels `unit` slide units (`pad::unit_per_px`),
+/// drawn through `t`, the paper at opacity `paper_a`. Off screen what
+/// `paint_shape`'s grain is on it: the same levels for the same size in
+/// pixels, so a screenshot matches the view and a small thumbnail shows
+/// little of it.
+fn draw_grain(pixmap: &mut PixmapMut<'_>, rect: tiny_skia::Rect, g: &crate::canvas::grain::Grain, unit: f32, t: Transform, paper_a: f32) {
     // Output pixels per slide unit (`t` is a turn, a uniform scale and a
     // move).
     let out = (t.sx * t.sx + t.ky * t.ky).sqrt();
-    for p in crate::canvas::grain::plan(g, out) {
+    for p in crate::canvas::grain::plan(g, unit, out) {
         let Some(tile) = grain_pixmaps(p.tile).get(p.level) else { continue };
         // Texel (i, j) of the level drawn lands `level_texel` slide units
         // apart, the tile starting `offset` texels before the corner.
@@ -498,8 +499,8 @@ pub(super) fn draw_shape(
                 let a = (p[3] as f32 * opacity).round() as u8;
                 if let Some(rect) = tiny_skia::Rect::from_xywh(pos[0], pos[1], size[0], size[1]) {
                     pixmap.fill_rect(rect, &rgba_paint([p[0], p[1], p[2], a]), t, None);
-                    if let Some(g) = grain {
-                        draw_grain(pixmap, rect, g, t, a as f32 / 255.0);
+                    if let (Some(g), Some(unit)) = (grain, crate::canvas::pad::unit_per_px(shape)) {
+                        draw_grain(pixmap, rect, g, unit, t, a as f32 / 255.0);
                     }
                 }
             }
