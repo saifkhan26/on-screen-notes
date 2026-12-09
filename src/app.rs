@@ -901,12 +901,14 @@ fn select_cursor(
     use egui::CursorIcon as C;
     let resize = |x: i8, y: i8| resize_cursor(state.handle_direction(x, y, canvas));
     match state.gesture {
-        Some(Gesture::Move { .. }) | Some(Gesture::Rotate { .. }) => Some(C::Grabbing),
+        Some(Gesture::Move { .. }) | Some(Gesture::Rotate { .. }) | Some(Gesture::Grab { .. }) => Some(C::Grabbing),
         Some(Gesture::Resize { x, y, .. }) => Some(resize(x, y)),
         Some(Gesture::Marquee { .. }) => Some(C::Crosshair),
         None => match state.hover(p, canvas) {
             Hover::Handle(Handle::Rotate) => Some(C::Grab),
             Hover::Handle(Handle::Scale { x, y }) => Some(resize(x, y)),
+            // On a locked slide a drag from here pans.
+            Hover::Selection if state.view_only => Some(C::Grab),
             Hover::Selection => Some(C::Move),
             Hover::Object => Some(C::PointingHand),
             Hover::Nothing => None,

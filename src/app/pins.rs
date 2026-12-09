@@ -15,6 +15,8 @@ impl OnScreenNotesApp {
         }
         let sel = self.ws.tool.select.sel.clone();
         if self.ws.tool.kind != crate::tools::ToolKind::Select || sel.is_empty() { return; }
+        // Pinning marks the objects: an edit of their slide.
+        if !self.may_edit() { return; }
         let li = self.canvases.active().active_layer;
         if self.selection_pinned() {
             if self.canvases.unpin_objects(li, &sel.strokes, &sel.shapes) {
@@ -74,7 +76,11 @@ impl OnScreenNotesApp {
     }
 
     /// Show the selection's pins on their slide only, or on every slide.
+    /// Not on a locked slide: where its objects show is part of it.
     pub(super) fn set_selection_pin_local(&mut self, local: bool) {
+        if !self.may_edit() {
+            return;
+        }
         for id in self.selection_pin_ids() {
             self.set_pin_local(id, local);
         }
@@ -171,10 +177,9 @@ impl OnScreenNotesApp {
         for m in members.iter().filter(|m| m.layer == li) {
             sel.insert(m.obj);
         }
-        // Only a real layer switch may flag the slide for the autosave.
-        if self.canvases.active().active_layer != li {
-            self.canvases.active_mut().active_layer = li;
-        }
+        // Only a real layer switch may flag the slide for the autosave
+        // (and never a locked one).
+        self.canvases.set_active_layer(li);
         self.ws.tool.kind = crate::tools::ToolKind::Select;
         self.ws.tool.select.gesture = None;
         self.ws.tool.select.sel = sel;

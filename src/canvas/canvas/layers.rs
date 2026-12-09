@@ -203,22 +203,6 @@ impl Canvas {
         }
     }
 
-    /// Cycle the active layer up (toward the top of the stack).
-    /// Stops at the top — does not wrap, so the user can hold the
-    /// shortcut without accidentally jumping back to the bottom.
-    pub fn next_layer(&mut self) {
-        if self.active_layer + 1 < self.layers.len() {
-            self.active_layer += 1;
-        }
-    }
-
-    /// Cycle the active layer down (toward the bottom of the stack).
-    pub fn prev_layer(&mut self) {
-        if self.active_layer > 0 {
-            self.active_layer -= 1;
-        }
-    }
-
     pub(super) fn next_layer_number(&self) -> usize {
         let mut n = self.layers.len() + 1;
         // Probe up until we find a name nobody already uses.

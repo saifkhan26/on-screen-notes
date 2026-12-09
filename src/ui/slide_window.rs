@@ -718,7 +718,7 @@ fn card(
                     }
                     let lock = egui::Image::new(egui::include_image!("../../assets/icons/lock.svg"));
                     let tip = if win.locked {
-                        "Locked — this window is for looking: a drag pans, nothing changes here. Click to edit in it"
+                        "Locked — this window is for looking: nothing changes here, but the Select tool still picks, to zoom to or copy. Click to edit in it"
                     } else {
                         "Unlocked — the tools work here. Click to lock it again"
                     };

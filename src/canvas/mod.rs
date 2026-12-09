@@ -129,7 +129,7 @@ pub struct CanvasManager {
     /// once or more) stands; `None` when no walk is under way.
     recent_walk: Option<usize>,
     /// One flag per slide, always as long as `canvases`: a locked slide
-    /// takes no edits, only panning and zooming. Kept here rather than
+    /// takes no edits, only looking: panning, zooming, selecting. Kept here rather than
     /// on `Canvas` for the same reasons as `names`.
     locks: Vec<bool>,
     /// The locks as `locks.ron` last received them.
@@ -780,7 +780,8 @@ impl CanvasManager {
         }
     }
 
-    /// Slide `idx` is locked: no edits, only panning and zooming.
+    /// Slide `idx` is locked: no edits, only looking (panning, zooming,
+    /// selecting).
     pub fn is_locked(&self, idx: usize) -> bool {
         self.locks.get(idx).copied().unwrap_or(false)
     }
@@ -796,6 +797,31 @@ impl CanvasManager {
     /// The active slide takes edits: it is read and not locked.
     pub fn active_editable(&self) -> bool {
         self.canvases[self.active].is_some() && !self.is_locked(self.active) && !self.view_locked()
+    }
+
+    /// Run an input event on the active slide when it takes no edits
+    /// (locked): the Select tool only picks there (`view_only`), which may
+    /// change the active layer and nothing else, and the slide is never
+    /// flagged for the autosave, so its file is left alone. `None` while
+    /// the slide is still opening.
+    pub fn look_active<R>(&mut self, f: impl FnOnce(&mut Canvas) -> R) -> Option<R> {
+        self.canvases[self.active].as_mut().map(f)
+    }
+
+    /// Make layer `li` the active slide's active layer, where a selection
+    /// is and new ink goes. Saved with the slide when it takes edits; on
+    /// a locked one it is only where the selection is, and the slide's
+    /// file is left alone. Nothing for a slide still opening.
+    pub fn set_active_layer(&mut self, li: usize) {
+        let editable = self.active_editable();
+        let Some(c) = self.canvases[self.active].as_mut() else { return };
+        if li >= c.layers.len() || c.active_layer == li {
+            return;
+        }
+        c.active_layer = li;
+        if editable {
+            c.dirty = true;
+        }
     }
 
     /// Index of the active canvas (for status bar display).
@@ -2636,6 +2662,25 @@ mod view_tests {
         m.go_to(2);
         m.next();
         assert_eq!((m.count(), m.is_locked(3)), (4, false));
+    }
+
+    #[test]
+    fn a_layer_picked_on_a_locked_slide_is_not_saved() {
+        let two_layers = || {
+            let mut c = clean();
+            c.layers.push(crate::canvas::canvas::Layer::default());
+            c
+        };
+        let mut m = CanvasManager::for_tests(vec![two_layers(), two_layers()]);
+        m.set_locked(0, true);
+        m.set_active_layer(1);
+        assert_eq!(m.active().active_layer, 1);
+        assert!(!m.active().dirty, "the locked slide's file is left alone");
+        m.look_active(|c| c.active_layer = 0);
+        assert!(!m.active().dirty);
+        m.go_to(1);
+        m.set_active_layer(1);
+        assert!(m.active().dirty, "where it takes edits the layer is saved");
     }
 
     #[test]

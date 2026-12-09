@@ -71,7 +71,7 @@ impl OnScreenNotesApp {
             .find(|(_, (strokes, shapes))| !strokes.is_empty() || !shapes.is_empty());
         let Some((li, (strokes, shapes))) = found else { return };
         if li != c.active_layer {
-            self.canvases.active_mut().active_layer = li;
+            self.canvases.set_active_layer(li);
         }
         self.ws.tool.kind = crate::tools::ToolKind::Select;
         self.ws.tool.select.gesture = None;
@@ -100,7 +100,7 @@ impl OnScreenNotesApp {
         let layer = &c.layers[li];
         let sel = crate::canvas::hit::Selection { strokes: (0..layer.strokes.len()).collect(), shapes: (0..layer.shapes.len()).collect() };
         if li != c.active_layer {
-            self.canvases.active_mut().active_layer = li;
+            self.canvases.set_active_layer(li);
         }
         self.ws.tool.kind = crate::tools::ToolKind::Select;
         self.ws.tool.select.gesture = None;
@@ -151,9 +151,6 @@ impl OnScreenNotesApp {
             }
             return;
         }
-        if !self.may_edit() {
-            return;
-        }
         let Some(li) = self.layer_to_select() else { return };
         let area = self.fit_area(ctx);
         let c = self.canvases.active();
@@ -161,7 +158,7 @@ impl OnScreenNotesApp {
         let mid = [(area[0] + area[2] * 0.5 - c.pan[0]) / zoom, (area[1] + area[3] * 0.5 - c.pan[1]) / zoom];
         let Some(sel) = crate::tools::hop::nearest(&c.layers[li], mid) else { return };
         if li != c.active_layer {
-            self.canvases.active_mut().active_layer = li;
+            self.canvases.set_active_layer(li);
         }
         self.take_hopped(sel, ctx);
     }
@@ -336,6 +333,9 @@ impl OnScreenNotesApp {
 
     /// Pack, group, align or distribute the selection, as one undo step.
     pub(super) fn arrange_selection(&mut self, op: crate::tools::arrange::Arrange, ctx: &egui::Context) {
+        if !self.may_edit() {
+            return;
+        }
         // Picked pins arrange too (with the pins window's ink).
         if self.arrange_with_pins(op) {
             return;
@@ -553,6 +553,9 @@ impl OnScreenNotesApp {
 
     /// Give the selection one width or height, as one undo step.
     pub(super) fn match_selection_size(&mut self, m: crate::tools::arrange::Match) {
+        if !self.may_edit() {
+            return;
+        }
         if self.match_with_pins(m) {
             return;
         }
@@ -707,6 +710,9 @@ impl OnScreenNotesApp {
         let color = (self.ws.tool.color != prev_color).then_some(self.ws.tool.color);
         let width = ((self.ws.tool.size - prev_size).abs() > 1e-4).then_some(self.ws.tool.size);
         if color.is_none() && width.is_none() { return; }
+        // On a locked slide the pen's colour and size change, not the
+        // selection's.
+        if !self.may_edit() { return; }
         let idx = self.canvases.active_index();
         let sel = self.ws.tool.select.sel.clone();
         let c = self.canvases.active_mut();

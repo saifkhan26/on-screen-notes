@@ -34,8 +34,11 @@ pub fn show(
     manager: &mut CanvasManager,
 ) -> Option<usize> {
     let mut action: Option<LayerAction> = None;
-    // A locked slide, or one still opening, takes no layer changes: the
-    // panel shows dimmed and ignores clicks.
+    // A slide still opening takes nothing: the panel shows dimmed and
+    // ignores clicks. A locked one takes no layer changes: its buttons
+    // show dimmed, but a click on a row still picks the layer to select
+    // on (not saved, `CanvasManager::set_active_layer`).
+    let loaded = manager.opening().is_none();
     let editable = manager.active_editable();
 
     egui::Area::new(egui::Id::new("osn_layer_panel"))
@@ -46,26 +49,31 @@ pub fn show(
             theme::panel_frame()
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
-                ui.add_enabled_ui(editable, |ui| ui.vertical(|ui| {
+                ui.add_enabled_ui(loaded, |ui| ui.vertical(|ui| {
                     // Painting only reads the canvas; the action is
                     // collected here and applied after the panel closes.
                     let canvas = manager.active();
                     let n = canvas.layers.len();
                     for ui_row in 0..n {
                         let li = n - 1 - ui_row;
-                        if let Some(a) = layer_row(ui, cache, canvas_idx, canvas, li) {
+                        if let Some(a) = layer_row(ui, cache, canvas_idx, canvas, li, editable) {
                             action = Some(a);
                         }
                     }
 
                     // Tiny add-layer button under the rows.
-                    if add_row(ui).clicked() {
+                    if ui.add_enabled_ui(editable, add_row).inner.clicked() {
                         action = Some(LayerAction::Add);
                     }
                 }));
             });
         });
 
+    // Picking a layer is not a change of it.
+    if let Some(LayerAction::Select(i)) = action.as_ref().filter(|_| loaded) {
+        manager.set_active_layer(*i);
+        return None;
+    }
     // Only now take the mutable borrow — on the rare frame where the
     // user actually clicked a row.
     if let Some(a) = action.filter(|_| editable) {
@@ -75,7 +83,7 @@ pub fn show(
         let canvas = manager.active_mut();
         match a {
             LayerAction::Add               => canvas.add_layer(),
-            LayerAction::Select(i)         => canvas.active_layer = i,
+            LayerAction::Select(_)         => {}
             LayerAction::ToggleVisible(i)  => canvas.toggle_layer_visible(i),
             LayerAction::Delete(_)         => {}
             LayerAction::MoveUp(i)         => canvas.move_layer(i, i + 1),
@@ -96,8 +104,14 @@ fn layer_row(
     canvas_idx: usize,
     canvas: &Canvas,
     li: usize,
+    // The slide takes edits: the row's buttons work. Off, only a click
+    // on the row does (it picks the layer).
+    editable: bool,
 ) -> Option<LayerAction> {
     let layer = &canvas.layers[li];
+    // A button: clickable, and in its own colour, only when it may act.
+    let sense = |can: bool| if editable && can { egui::Sense::click() } else { egui::Sense::hover() };
+    let tint = |can: bool, on: Color32| if editable && can { on } else { Color32::from_white_alpha(60) };
     let active = canvas.active_layer == li;
     let mut action: Option<LayerAction> = None;
 
@@ -125,7 +139,7 @@ fn layer_row(
         egui::pos2(x + ICON * 0.5, mid_y),
         Vec2::splat(ICON),
     );
-    let eye_resp = ui.interact(eye_rect, ui.id().with(("eye", li)), egui::Sense::click());
+    let eye_resp = ui.interact(eye_rect, ui.id().with(("eye", li)), sense(true));
     paint_svg(
         ui,
         eye_rect.shrink(2.0),
@@ -134,7 +148,7 @@ fn layer_row(
         } else {
             egui::Image::new(egui::include_image!("../../assets/icons/eye-off.svg"))
         },
-        if layer.visible { theme::TEXT_PRIMARY } else { theme::TEXT_MUTED },
+        tint(true, if layer.visible { theme::TEXT_PRIMARY } else { theme::TEXT_MUTED }),
     );
     if eye_resp.on_hover_text(if layer.visible { "Hide layer" } else { "Show layer" }).clicked() {
         action = Some(LayerAction::ToggleVisible(li));
@@ -147,12 +161,12 @@ fn layer_row(
         Vec2::splat(ICON),
     );
     let can_up = li + 1 < canvas.layers.len();
-    let up_resp = ui.interact(up_rect, ui.id().with(("up", li)), egui::Sense::click());
+    let up_resp = ui.interact(up_rect, ui.id().with(("up", li)), sense(can_up));
     paint_svg(
         ui,
         up_rect.shrink(2.0),
         egui::Image::new(egui::include_image!("../../assets/icons/arrow-up.svg")),
-        if can_up { theme::TEXT_PRIMARY } else { Color32::from_white_alpha(60) },
+        tint(can_up, theme::TEXT_PRIMARY),
     );
     if up_resp.on_hover_text("Move layer up").clicked() && can_up {
         action = Some(LayerAction::MoveUp(li));
@@ -165,12 +179,12 @@ fn layer_row(
         Vec2::splat(ICON),
     );
     let can_down = li > 0;
-    let down_resp = ui.interact(down_rect, ui.id().with(("down", li)), egui::Sense::click());
+    let down_resp = ui.interact(down_rect, ui.id().with(("down", li)), sense(can_down));
     paint_svg(
         ui,
         down_rect.shrink(2.0),
         egui::Image::new(egui::include_image!("../../assets/icons/arrow-down.svg")),
-        if can_down { theme::TEXT_PRIMARY } else { Color32::from_white_alpha(60) },
+        tint(can_down, theme::TEXT_PRIMARY),
     );
     if down_resp.on_hover_text("Move layer down").clicked() && can_down {
         action = Some(LayerAction::MoveDown(li));
@@ -183,12 +197,12 @@ fn layer_row(
         Vec2::splat(ICON),
     );
     let can_del = canvas.layers.len() > 1;
-    let del_resp = ui.interact(del_rect, ui.id().with(("del", li)), egui::Sense::click());
+    let del_resp = ui.interact(del_rect, ui.id().with(("del", li)), sense(can_del));
     paint_svg(
         ui,
         del_rect.shrink(2.0),
         egui::Image::new(egui::include_image!("../../assets/icons/trash.svg")),
-        if can_del { theme::TEXT_PRIMARY } else { Color32::from_white_alpha(60) },
+        tint(can_del, theme::TEXT_PRIMARY),
     );
     if del_resp.on_hover_text("Delete layer").clicked() && can_del {
         action = Some(LayerAction::Delete(li));

@@ -266,13 +266,11 @@ impl OnScreenNotesApp {
                     if editable {
                         self.canvases.edit_active(|c| interaction::react_lasso_keys(*key, mods, &mut self.ws.tool, c));
                     }
-                    // Canvas + layer navigation. A slide's active layer is
-                    // part of it, so it stays put on a locked slide.
+                    // Canvas + layer navigation. On a locked slide the active
+                    // layer moves too, for selecting, but is not saved.
                     if !nudged {
                         interaction::react_canvas_nav(*key, mods, &mut self.canvases, keys, self.config.slide_tab_order);
-                        if editable {
-                            interaction::react_layer_nav(*key, mods, &mut self.canvases, keys);
-                        }
+                        interaction::react_layer_nav(*key, mods, &mut self.canvases, keys);
                     }
                     // Toggle floating UI chrome.
                     if let Some(b) = keys.canvas.toggle_ui {

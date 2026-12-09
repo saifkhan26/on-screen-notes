@@ -10,6 +10,11 @@
 //! A selection being moved lines up with the objects around it (smart
 //! guides, `tools::guides`) unless Alt is held or they are switched off.
 //!
+//! On a slide that takes no edits (locked) the tool only picks
+//! (`SelectState::view_only`): a click selects, a box selects, and a drag
+//! from something that would move pans the view instead (`Gesture::Grab`,
+//! panned by the app). Nothing on the slide changes but the active layer.
+//!
 //! Coordinates are canvas-local throughout. Sizes that should look the
 //! same at any zoom (handle size, click slop) are given in screen pixels
 //! and divided by the canvas zoom where they are used.
@@ -25,7 +30,7 @@ use std::collections::HashSet;
 const CLICK_SLOP_PX: f32 = 6.0;
 /// Pointer travel (screen px) before a press on an object turns into a
 /// move. Keeps a tap with a slightly wobbly pen from nudging things.
-const DRAG_SLOP_PX: f32 = 4.0;
+pub const DRAG_SLOP_PX: f32 = 4.0;
 /// Grab radius (screen px) around a handle.
 const HANDLE_GRAB_PX: f32 = 11.0;
 /// Smallest width / height (screen px) of the selection frame. Twice
@@ -70,6 +75,10 @@ pub enum Gesture {
     /// the proportions may change (taken at pen-down, see `begin_gesture`).
     Resize { x: i8, y: i8, frame: Obb, cur: [f32; 2], stretch: bool },
     Rotate { frame: Obb, start: [f32; 2], cur: [f32; 2] },
+    /// `view_only`: a press on what a drag would move. The app pans the
+    /// view while it drags; let go where it pressed, it was a click, which
+    /// selects `click_target` (`None`: the selection stays as it is).
+    Grab { click_target: Option<CanvasHit> },
 }
 
 /// What is under the pointer, for the cursor hint.
@@ -127,6 +136,10 @@ pub struct SelectState {
     /// other things are picked with it (the pins window's pins), which
     /// move along. Pushed in by the app each frame.
     pub move_only: bool,
+    /// The slide takes no edits (locked, or a locked slide window): the
+    /// tool only picks, with no handles, and never moves, resizes, turns
+    /// or turns a plate into a picture. Pushed in by the app each frame.
+    pub view_only: bool,
     /// What the selection being moved can line up with, taken when the
     /// move began.
     guides: Option<Guides>,
@@ -317,7 +330,7 @@ impl SelectState {
     pub fn preview_affine(&self, zoom: f32) -> Option<Affine> {
         let zoom = zoom.max(1e-3);
         let m = match self.gesture? {
-            Gesture::Marquee { .. } => return None,
+            Gesture::Marquee { .. } | Gesture::Grab { .. } => return None,
             Gesture::Move { start, cur } => {
                 let d = [cur[0] - start[0], cur[1] - start[1]];
                 if (d[0] * d[0] + d[1] * d[1]).sqrt() < DRAG_SLOP_PX / zoom { return None; }
@@ -422,7 +435,7 @@ impl SelectState {
             }
         }
         out.objects = self.object_corners(layer, &m);
-        if self.move_only {
+        if self.move_only || self.view_only {
             return out;
         }
 
@@ -548,6 +561,8 @@ impl SelectState {
     /// order `begin` decides in. Runs every frame, so it never decodes
     /// an image to check transparency; until an image has been clicked
     /// once its whole box counts.
+    /// With `view_only`, `Selection` is what a press would grab to pan
+    /// (`grab_at`).
     pub fn hover(&self, p: [f32; 2], canvas: &Canvas) -> Hover {
         let active = canvas.active_layer;
         let Some(layer) = canvas.layers.get(active) else { return Hover::Nothing };
@@ -556,6 +571,13 @@ impl SelectState {
         }
         let tol = CLICK_SLOP_PX / canvas.zoom.max(1e-3);
         let picked = hit::pick(canvas, p, tol, false);
+        if self.view_only {
+            return match (self.grab_at(p, canvas, picked), picked) {
+                (Some(_), _) => Hover::Selection,
+                (None, Some(_)) => Hover::Object,
+                (None, None) => Hover::Nothing,
+            };
+        }
         if let Some(CanvasHit::Object(li, obj)) = picked {
             if li == active && self.sel.contains(obj) { return Hover::Selection; }
             if li == active && !is_raster(canvas, li, obj) { return Hover::Object; }
@@ -621,8 +643,51 @@ impl SelectState {
         Some(Guides::new(start, targets))
     }
 
+    /// `view_only`: whether a press at `p`, landing on `picked`, is on
+    /// what a drag would move where the slide takes edits (`begin_gesture`
+    /// steps 2 to 5) and so grabs the view instead, and if so what a click
+    /// there selects: the object pressed, or `None` to keep the selection
+    /// (a press inside its frame, or on what is selected, as a click there
+    /// changes nothing where it can move either).
+    fn grab_at(&self, p: [f32; 2], canvas: &Canvas, picked: Option<CanvasHit>) -> Option<Option<CanvasHit>> {
+        let active = canvas.active_layer;
+        let layer = canvas.layers.get(active)?;
+        if let Some(CanvasHit::Object(li, obj)) = picked {
+            if li == active && (self.sel.contains(obj) || !is_raster(canvas, li, obj)) {
+                let keep = self.sel.contains(obj) && !self.shift && !self.alt;
+                return Some((!keep).then_some(CanvasHit::Object(li, obj)));
+            }
+        }
+        if !self.shift && self.inside_frame(p, layer, canvas.zoom) {
+            return Some(None);
+        }
+        match picked {
+            Some(CanvasHit::Object(li, obj)) if li == active || !is_raster(canvas, li, obj) => Some(picked),
+            _ => None,
+        }
+    }
+
+    /// `begin_gesture` on a slide that takes no edits: a grab (see
+    /// `grab_at`), else a box, the press's object picked if it does not
+    /// travel. Writes nothing.
+    fn begin_view_only(&mut self, p: [f32; 2], canvas: &Canvas) {
+        let tol = CLICK_SLOP_PX / canvas.zoom.max(1e-3);
+        let picked = hit::pick(canvas, p, tol, true);
+        self.gesture = Some(match self.grab_at(p, canvas, picked) {
+            Some(click_target) => Gesture::Grab { click_target },
+            None => {
+                if !self.shift { self.sel.clear(); }
+                Gesture::Marquee { start: p, cur: p, click_target: picked }
+            }
+        });
+    }
+
     fn begin_gesture(&mut self, p: [f32; 2], canvas: &mut Canvas) {
         self.gesture = None;
+        if self.view_only {
+            self.begin_view_only(p, canvas);
+            return;
+        }
         let active = canvas.active_layer;
         let Some(layer) = canvas.layers.get(active) else { return };
 
@@ -714,7 +779,9 @@ impl SelectState {
             CanvasHit::Plate(li) => {
                 // An old capture / frozen frame stored as the layer's
                 // background: make it an object so it can be selected
-                // like any other image.
+                // like any other image. That is an edit: not on a slide
+                // that takes none.
+                if self.view_only { return; }
                 let Some(i) = canvas.promote_plate(li) else { return };
                 if li == canvas.active_layer {
                     // It went in at the front of the shape list, so the
@@ -739,7 +806,7 @@ impl SelectState {
             | Some(Gesture::Move { cur, .. })
             | Some(Gesture::Resize { cur, .. })
             | Some(Gesture::Rotate { cur, .. }) => *cur = p,
-            None => {}
+            Some(Gesture::Grab { .. }) | None => {}
         }
     }
 
@@ -799,6 +866,14 @@ impl SelectState {
                     self.rebind_here(canvas);
                 }
             }
+            // Let go where it pressed: a click. A grab that panned the
+            // view is dropped by the app before its pen-up gets here.
+            Some(Gesture::Grab { click_target }) => {
+                if let Some(target) = click_target { self.click_select(target, canvas); }
+            }
+            // Nothing moves on a slide that takes no edits, whatever set
+            // the gesture.
+            Some(_) if self.view_only => {}
             Some(gesture) => {
                 // `preview_affine` reads the gesture from `self`.
                 self.gesture = Some(gesture);
@@ -1480,5 +1555,104 @@ mod tests {
         t.sel.insert(ObjRef::Shape(0));
         t.sel.insert(ObjRef::Shape(1));
         assert!(t.chrome(&c).groups.is_empty());
+    }
+
+    /// The tool on a locked slide.
+    fn looking(c: &Canvas) -> SelectState {
+        let mut t = tool(c);
+        t.view_only = true;
+        t
+    }
+
+    #[test]
+    fn on_a_locked_slide_clicks_and_boxes_select_and_nothing_changes() {
+        let mut c = canvas();
+        let mut t = looking(&c);
+        click(&mut t, &mut c, [50.0, 0.0]);
+        assert_eq!(t.sel, Selection { strokes: vec![0], shapes: vec![] });
+        t.shift = true;
+        click(&mut t, &mut c, [350.0, 300.0]);
+        assert_eq!(t.sel, Selection { strokes: vec![0], shapes: vec![0] }, "Shift+click adds");
+        click(&mut t, &mut c, [50.0, 0.0]);
+        assert_eq!(t.sel, Selection { strokes: vec![], shapes: vec![0] }, "and drops");
+        t.shift = false;
+        // A box from empty space.
+        t.begin([-20.0, -20.0], &mut c);
+        assert!(matches!(t.gesture, Some(Gesture::Marquee { .. })));
+        t.end([150.0, 250.0], &mut c);
+        assert_eq!(t.sel, Selection { strokes: vec![0, 1], shapes: vec![] });
+        assert!(c.undo_log.is_empty(), "picking is not an edit");
+    }
+
+    #[test]
+    fn on_a_locked_slide_a_drag_from_an_object_grabs_the_view_and_moves_nothing() {
+        let mut c = canvas();
+        let before = c.layers[0].strokes[0].samples[0].pos;
+        let mut t = looking(&c);
+        // An unselected stroke, the selection, and inside its frame.
+        for p in [[50.0, 0.0], [50.0, 0.0], [350.0, 330.0]] {
+            if p[0] > 300.0 {
+                t.sel.set_only(ObjRef::Shape(0));
+            }
+            t.begin(p, &mut c);
+            assert!(matches!(t.gesture, Some(Gesture::Grab { .. })), "at {p:?}");
+            assert!(t.preview_affine(1.0).is_none());
+            t.drag([p[0] + 80.0, p[1] + 40.0]);
+            assert!(t.preview_affine(1.0).is_none());
+            // The app drops a grab that panned before its pen-up.
+            t.gesture = None;
+            t.end([p[0] + 80.0, p[1] + 40.0], &mut c);
+        }
+        assert_eq!(c.layers[0].strokes[0].samples[0].pos, before);
+        assert!(c.undo_log.is_empty());
+        // A gesture set from outside moves nothing either.
+        t.sel.set_only(ObjRef::Stroke(0));
+        t.gesture = Some(Gesture::Move { start: [50.0, 0.0], cur: [90.0, 0.0] });
+        t.end([90.0, 0.0], &mut c);
+        assert_eq!(c.layers[0].strokes[0].samples[0].pos, before);
+        assert!(c.undo_log.is_empty());
+    }
+
+    #[test]
+    fn on_a_locked_slide_a_click_on_the_selection_keeps_it() {
+        let mut c = canvas();
+        let mut t = looking(&c);
+        t.sel.insert(ObjRef::Stroke(0));
+        t.sel.insert(ObjRef::Stroke(1));
+        click(&mut t, &mut c, [50.0, 0.0]);
+        assert_eq!(t.sel, Selection { strokes: vec![0, 1], shapes: vec![] });
+        // Alt takes the one pressed, as it does where it can move.
+        t.alt = true;
+        click(&mut t, &mut c, [50.0, 0.0]);
+        assert_eq!(t.sel, Selection { strokes: vec![0], shapes: vec![] });
+    }
+
+    #[test]
+    fn on_a_locked_slide_there_are_no_handles() {
+        let c = canvas();
+        let mut t = looking(&c);
+        t.sel.set_only(ObjRef::Shape(0));
+        let ch = t.chrome(&c);
+        assert!(ch.frame.is_some(), "the frame still shows what is selected");
+        assert!(ch.handles.is_empty() && ch.rotate_stem.is_none());
+        // Where a corner handle would be is just the selection.
+        assert_eq!(t.hover([400.0, 360.0], &c), Hover::Selection);
+        assert_eq!(t.hover([900.0, 900.0], &c), Hover::Nothing);
+    }
+
+    #[test]
+    fn on_a_locked_slide_other_layers_are_picked_but_a_plate_stays_a_plate() {
+        let mut c = capture_under_ink();
+        let mut t = looking(&c);
+        click(&mut t, &mut c, [400.0, 400.0]);
+        assert!(c.layers[0].image.is_some() && c.layers[0].shapes.is_empty(), "the plate is left alone");
+        assert!(t.sel.is_empty());
+        assert_eq!(c.active_layer, 1);
+        // A picture on another layer: picked by a click, layer and all.
+        c.layers[0].image = None;
+        c.layers[0].shapes.push(image([300.0, 300.0], [100.0, 100.0]));
+        click(&mut t, &mut c, [350.0, 350.0]);
+        assert_eq!((c.active_layer, &t.sel), (0, &Selection { strokes: vec![], shapes: vec![0] }));
+        assert!(c.undo_log.is_empty());
     }
 }

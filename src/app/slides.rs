@@ -194,6 +194,11 @@ impl OnScreenNotesApp {
     pub(super) fn toggle_lock(&mut self) {
         let i = self.canvases.active_index();
         let locked = !self.canvases.is_locked(i);
+        // A label being typed goes in first: typing on is an edit.
+        if locked && self.ws.tool.in_progress_text.is_some() && self.canvases.active_editable() {
+            let tool = &mut self.ws.tool;
+            self.canvases.edit_active(|c| tool.commit_text(c));
+        }
         self.canvases.set_locked(i, locked);
         if locked {
             // Nothing half-done carries on into the lock: a stroke or
@@ -207,7 +212,7 @@ impl OnScreenNotesApp {
             self.ws.pan_drag_anchor = None;
         }
         let msg = if locked {
-            format!("Slide {} locked — drag to pan, wheel to zoom · {} unlocks", i + 1, self.lock_key())
+            format!("Slide {} locked — nothing on it changes; select, zoom and copy still work · {} unlocks", i + 1, self.lock_key())
         } else {
             format!("Slide {} unlocked", i + 1)
         };
@@ -242,9 +247,17 @@ impl OnScreenNotesApp {
         if capturing || (work.is_none() && !locked) {
             return;
         }
-        // Under the toolbar while it shows.
+        // Under the toolbar while it shows, and under the selection's bar
+        // (drawn earlier this frame) while that shows too.
         let toolbar = ctx.memory(|m| m.area_rect(egui::Id::new("osn_toolbar")));
-        let top = toolbar.filter(|_| self.ws.ui_visible).map_or(12.0, |r| r.max.y + 8.0);
+        let mut top = toolbar.filter(|_| self.ws.ui_visible).map_or(12.0, |r| r.max.y + 8.0);
+        let bar_shown = self.ws.ui_visible
+            && self.ws.tool.kind == crate::tools::ToolKind::Select
+            && !self.ws.tool.select.sel.is_empty()
+            && self.ws.tool.select.gesture.is_none();
+        if let Some(bar) = ctx.memory(|m| m.area_rect(egui::Id::new("osn_arrange_bar"))).filter(|_| bar_shown) {
+            top = top.max(bar.max.y + 8.0);
+        }
         let key = self.lock_key();
         let mut unlock = false;
         egui::Area::new(egui::Id::new("osn_slide_status"))
@@ -270,7 +283,7 @@ impl OnScreenNotesApp {
                                     .fit_to_exact_size(egui::vec2(14.0, 14.0));
                                 ui.add(icon);
                                 ui.label(egui::RichText::new("Locked").color(ui::theme::TEXT_PRIMARY));
-                                ui.label(egui::RichText::new("pan and zoom only").small().color(ui::theme::TEXT_MUTED));
+                                ui.label(egui::RichText::new("view and select only").small().color(ui::theme::TEXT_MUTED));
                             });
                         });
                         let r = ui.interact(r.rect, egui::Id::new("osn_unlock_badge"), egui::Sense::click());

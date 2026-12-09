@@ -48,7 +48,7 @@ impl OnScreenNotesApp {
                 say(self, msg.to_string());
             }
             K::MoveToSlide => {
-                if selecting {
+                if selecting && self.may_edit() {
                     self.ws.move_picker_pending = true;
                 }
             }
@@ -76,16 +76,9 @@ impl OnScreenNotesApp {
                 self.ws.commands.close();
                 self.start_resync(self.canvases.active_index());
             }
-            K::SelectHighlighted => {
-                if self.may_edit() {
-                    self.select_media_matches();
-                }
-            }
-            K::SelectAll => {
-                if self.may_edit() {
-                    self.select_all();
-                }
-            }
+            // Selecting changes nothing: a locked slide selects too.
+            K::SelectHighlighted => self.select_media_matches(),
+            K::SelectAll => self.select_all(),
             K::Hop(dir) => {
                 if selecting {
                     // The way it looks, in a flipped view too.
@@ -215,7 +208,7 @@ impl OnScreenNotesApp {
                 }
             }
             K::Tag => {
-                if selecting {
+                if selecting && self.may_edit() {
                     self.ws.ui_visible = true;
                     self.ws.tag_edit = Some(ui::arrange_bar::TagEdit::new(&self.selection_tags()));
                 }
