@@ -266,6 +266,19 @@ impl PadFrame {
     }
 }
 
+/// Slide units a pixel of picture `shape` covers (the mean of the two
+/// sides', should it be stretched): what its paper grain is sized by
+/// (`canvas::grain`). Its full pixels, as a pad opens them, not the small
+/// preview a stored picture keeps inline. `None` for anything but a
+/// picture, or one with no area or pixels.
+pub fn unit_per_px(shape: &Shape) -> Option<f32> {
+    let Shape::Raster { px_size, picture, .. } = shape else { return None };
+    let [w, h] = picture.as_ref().map_or(*px_size, |p| p.size);
+    let half = shape.obb().half;
+    let unit = (4.0 * half[0] * half[1] / (w as f32 * h as f32)).sqrt();
+    (unit > 0.0 && unit.is_finite()).then_some(unit)
+}
+
 /// How much paper grain each brush's strokes take (`StrokeGrain`), 0..=1;
 /// 0, where each starts, is none. The toolbar's grain slider sets the one
 /// in hand. A setting, not a pad's: nothing of it is saved with a pad but
@@ -377,7 +390,7 @@ impl StrokeGrain {
         }
         let [sx, sy] = px_per_unit;
         let ppu = (sx * sy).sqrt();
-        let plans = grain::plan(&Grain { strength: 1.0, ..*g }, ppu);
+        let plans = grain::plan(&Grain { strength: 1.0, ..*g }, 1.0 / ppu, ppu);
         let first = plans.first()?;
         let bite_px = GRAIN_BITE * first.level_texel() * ppu;
         let tile = grain::TILE as f32;
@@ -655,7 +668,7 @@ pub fn on_grained_paper(img: &mut image::RgbaImage, paper: [u8; 4], g: Option<cr
     // Slide units per image pixel, each way.
     let unit = [size[0].abs() / w.max(1) as f32, size[1].abs() / h.max(1) as f32];
     let plans = match g {
-        Some(g) if unit[0] > 0.0 && unit[1] > 0.0 => grain::plan(&g, 1.0 / unit[0].max(unit[1])),
+        Some(g) if unit[0] > 0.0 && unit[1] > 0.0 => grain::plan(&g, (unit[0] * unit[1]).sqrt(), 1.0 / unit[0].max(unit[1])),
         _ => Vec::new(),
     };
     let rgb = [paper[0], paper[1], paper[2]];
@@ -775,7 +788,7 @@ mod tests {
 
     #[test]
     fn stroke_grain_reads_the_paper_grain_where_the_paper_shows_it() {
-        // 100×50 units, 200×100 pixels: 2 px a unit; texels of 1 unit.
+        // 100×50 units, 200×100 pixels: 2 px a unit; texels of 1 px.
         let g = Grain { scale: 1.0, strength: 0.3, ..Grain::DEFAULT };
         let shape = |flip| picture([10.0, 20.0], [100.0, 50.0], 0.0, flip);
         let f = PadFrame::of(&shape(false), [200, 100]).unwrap();
@@ -783,7 +796,7 @@ mod tests {
         assert_eq!(sg.amount, 0.5);
         // The paper as drawn (whatever its own strength), at a point in
         // slide units from its corner: its dips are the stroke's.
-        let plans = grain::plan(&Grain { strength: 1.0, ..g }, f.px_per_unit());
+        let plans = grain::plan(&Grain { strength: 1.0, ..g }, 1.0 / f.px_per_unit(), f.px_per_unit());
         let paper = |at: [f32; 2]| (-grain::shade_at(&plans, at) / grain::MAX_ALPHA * GRAIN_CONTRAST).clamp(0.0, 1.0);
         let spots = [[0.5, 0.5], [37.3, 81.9], [150.0, 12.25], [199.5, 99.5]];
         for px in spots {
@@ -809,9 +822,18 @@ mod tests {
         let f = PadFrame::of(&picture([0.0, 0.0], [100.0, 50.0], 0.0, false), [200, 100]).unwrap();
         assert!(StrokeGrain::new(&Grain::DEFAULT, &f, 0.0).is_none());
         assert!(StrokeGrain::new(&Grain::DEFAULT, &f, 1.0).is_some());
-        // A picture of 0.01 pixels a unit: the finest grain is far below a pixel.
+        // Grain far finer than a pixel lays none.
+        assert!(StrokeGrain::new(&Grain { scale: 0.01, ..Grain::DEFAULT }, &f, 1.0).is_none());
+        // The grain is in the picture's pixels: one of 0.01 pixels a unit
+        // gets the same grain in its pixels as one of 2.
         let far = PadFrame::of(&picture([0.0, 0.0], [10_000.0, 5_000.0], 0.0, false), [100, 50]).unwrap();
-        assert!(StrokeGrain::new(&Grain { scale: 0.25, ..Grain::DEFAULT }, &far, 1.0).is_none());
+        let g = Grain { scale: 0.25, ..Grain::DEFAULT };
+        let (near, far) = (StrokeGrain::new(&g, &f, 1.0).unwrap(), StrokeGrain::new(&g, &far, 1.0).unwrap());
+        assert!((near.bite_px - far.bite_px).abs() < 1e-4);
+        for (a, b) in near.layers.iter().flatten().zip(far.layers.iter().flatten()) {
+            assert_eq!(a.level, b.level);
+            assert!((a.scale[0] - b.scale[0]).abs() < 1e-7 && (a.scale[1] - b.scale[1]).abs() < 1e-7);
+        }
         // More than all of it is all of it.
         assert_eq!(StrokeGrain::new(&Grain::DEFAULT, &f, 3.0).unwrap().amount, 1.0);
     }

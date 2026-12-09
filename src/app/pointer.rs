@@ -366,6 +366,9 @@ impl OnScreenNotesApp {
         if pins && self.pin_pointer(ev, q, shift, area) {
             return;
         }
+        if self.grab_pan(ev, q) {
+            return;
+        }
         let board = pins && self.canvases.on_board() && self.ws.tool.kind == crate::tools::ToolKind::Select;
         let before = (board && matches!(ev, PenEvent::Down(_))).then(|| self.ws.tool.select.sel.clone());
         let steps = self.canvases.undo_steps();
@@ -379,9 +382,65 @@ impl OnScreenNotesApp {
         } else {
             &mut self.ws.tool
         };
-        self.canvases.edit_active(|c| crate::input::pen::dispatch(ev, target_tool, c));
+        if self.canvases.active_editable() {
+            self.canvases.edit_active(|c| crate::input::pen::dispatch(ev, target_tool, c));
+        } else {
+            // A locked slide: only the tools that change nothing get here
+            // (the Select tool picking, the laser), and it is not flagged
+            // for the autosave.
+            self.canvases.look_active(|c| crate::input::pen::dispatch(ev, target_tool, c));
+        }
         if board {
             self.pins_after_tool(ev, q, shift, before.as_ref(), steps, area);
+        }
+        // A press the Select tool took as a grab: the drag pans from here.
+        if matches!(ev, PenEvent::Down(_)) && self.grabbing() {
+            self.ws.grab_pan = Some(super::workspace::GrabPan { start: q, last: q, far: false });
+        }
+    }
+
+    /// The Select tool holds a grab: a press on a locked slide on what a
+    /// drag would move where it takes edits (`Gesture::Grab`).
+    fn grabbing(&self) -> bool {
+        self.ws.tool.kind == crate::tools::ToolKind::Select
+            && !self.ws.pen_using_eraser
+            && matches!(self.ws.tool.select.gesture, Some(crate::tools::select_tool::Gesture::Grab { .. }))
+    }
+
+    /// Pointer event `ev` (`q` as in `feed_pins_and_tool`) while the Select
+    /// tool holds a grab: once it has gone further than a click, the view
+    /// follows it, and its let-go picks nothing. A let-go that did not
+    /// travel is the tool's (a click: it selects). True when the event was
+    /// the grab's alone.
+    fn grab_pan(&mut self, ev: PenEvent, q: [f32; 2]) -> bool {
+        let g = match self.ws.grab_pan {
+            Some(g) if self.grabbing() && !matches!(ev, PenEvent::Down(_)) => g,
+            _ => {
+                self.ws.grab_pan = None;
+                return false;
+            }
+        };
+        let gone = ((q[0] - g.start[0]).powi(2) + (q[1] - g.start[1]).powi(2)).sqrt();
+        let far = g.far || gone >= crate::tools::select_tool::DRAG_SLOP_PX;
+        if far {
+            // In points as it shows unflipped, as the view's pan is.
+            let (pan, _) = self.canvases.active_view_mut();
+            pan[0] += q[0] - g.last[0];
+            pan[1] += q[1] - g.last[1];
+        }
+        match ev {
+            PenEvent::Up(_) => {
+                self.ws.grab_pan = None;
+                if far {
+                    self.ws.tool.select.gesture = None;
+                }
+                far
+            }
+            _ => {
+                let last = if far { q } else { g.last };
+                self.ws.grab_pan = Some(super::workspace::GrabPan { start: g.start, last, far });
+                true
+            }
         }
     }
 

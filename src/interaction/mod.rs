@@ -186,12 +186,20 @@ pub fn react_layer_nav(
     manager: &mut CanvasManager,
     keys: &ParsedHotkeys,
 ) {
+    // Up or down the stack, stopping at the ends (no wrap, so a held key
+    // does not jump back round). Through `set_active_layer`: on a locked
+    // slide the switch is only where the selection goes, not saved.
+    let (li, n) = (manager.active().active_layer, manager.active().layers.len());
     if let Some(b) = keys.canvas.next_layer { if b.matches(key, mods) {
-        manager.active_mut().next_layer();
+        if li + 1 < n {
+            manager.set_active_layer(li + 1);
+        }
         return;
     }}
     if let Some(b) = keys.canvas.prev_layer { if b.matches(key, mods) {
-        manager.active_mut().prev_layer();
+        if li > 0 {
+            manager.set_active_layer(li - 1);
+        }
     }}
 }
 

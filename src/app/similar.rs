@@ -725,7 +725,7 @@ impl OnScreenNotesApp {
             self.canvases.go_to(slide);
         }
         self.view_placed();
-        self.canvases.active_mut().active_layer = layer;
+        self.canvases.set_active_layer(layer);
         let n = shapes.len();
         self.ws.tool.kind = crate::tools::ToolKind::Select;
         self.ws.tool.select.gesture = None;

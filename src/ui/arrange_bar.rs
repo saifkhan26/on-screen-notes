@@ -231,7 +231,9 @@ fn bar_pos(ctx: &egui::Context) -> egui::Pos2 {
     toolbar.map_or(egui::pos2(ctx.screen_rect().center().x, 62.0), |r| egui::pos2(r.center().x, r.bottom() + 6.0))
 }
 
-/// Draw the bar for a selection of `count` objects; `pinned` when every
+/// Draw the bar for a selection of `count` objects; `editable` unless the
+/// slide is locked, when only what changes nothing shows (zoom, find,
+/// copy, the slide window, the tags to find); `pinned` when every
 /// one of them is in a pin; `slides` for the list "Move to slide" opens.
 /// `apart` is the "keep apart" switch: on, the align buttons slide
 /// objects until they touch rather than piling them up; the bar flips
@@ -250,6 +252,7 @@ fn bar_pos(ctx: &egui::Context) -> egui::Pos2 {
 pub fn show(
     ctx: &egui::Context,
     count: usize,
+    editable: bool,
     pinned: bool,
     // While `pinned`: the pins show on this slide only (`Some(true)`), on
     // every slide (`Some(false)`), or some each way (`None`).
@@ -281,43 +284,19 @@ pub fn show(
                 ui.vertical(|ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    ui.label(egui::RichText::new(format!("{count} selected")).small().color(theme::TEXT_MUTED));
+                    let what = if editable { format!("{count} selected") } else { format!("{count} selected · locked") };
+                    let what = ui.label(egui::RichText::new(what).small().color(theme::TEXT_MUTED));
+                    if !editable {
+                        what.on_hover_text("The slide is locked: what is selected can be looked at, found and copied, not changed");
+                    }
                     ui.add_space(6.0);
-                    if count >= 2 {
+                    if count >= 2 && editable {
                         arrange_buttons(ui, count, !tags.is_empty(), apart, pack, keys, &mut picked);
                         divider(ui);
                     }
                     let k = &keys.arrange;
-                    if count >= 2 {
-                        let tip = with_key("Group — the selection selects, moves and arranges as one (Alt+click takes a single object)", keys.canvas.group);
-                        if icon_btn(ui, egui::include_image!("../../assets/icons/group.svg"), true, &tip) {
-                            picked = Some(BarAction::Group(true));
-                        }
-                    }
-                    if grouped {
-                        let tip = with_key("Ungroup — the objects select and move on their own again", keys.canvas.ungroup);
-                        if icon_btn(ui, egui::include_image!("../../assets/icons/ungroup.svg"), true, &tip) {
-                            picked = Some(BarAction::Group(false));
-                        }
-                    }
-                    if count >= 2 || grouped {
-                        divider(ui);
-                    }
-                    let tip = with_key("Flip left to right — about the selection's middle", k.flip_horizontal);
-                    if icon_btn(ui, egui::include_image!("../../assets/icons/flip-horizontal.svg"), true, &tip) {
-                        picked = Some(BarAction::Flip(false));
-                    }
-                    let tip = with_key("Flip top to bottom — about the selection's middle", k.flip_vertical);
-                    if icon_btn(ui, egui::include_image!("../../assets/icons/flip-vertical.svg"), true, &tip) {
-                        picked = Some(BarAction::Flip(true));
-                    }
-                    let tip = with_key("Turn left 90° — about the selection's middle", k.rotate_left);
-                    if icon_btn(ui, egui::include_image!("../../assets/icons/rotate-ccw.svg"), true, &tip) {
-                        picked = Some(BarAction::Rotate(false));
-                    }
-                    let tip = with_key("Turn right 90° — about the selection's middle", k.rotate_right);
-                    if icon_btn(ui, egui::include_image!("../../assets/icons/rotate-cw.svg"), true, &tip) {
-                        picked = Some(BarAction::Rotate(true));
+                    if editable {
+                        shape_buttons(ui, count, grouped, keys, &mut picked);
                     }
                     let tip = with_key("Zoom to the selection", keys.canvas.zoom_to_selection);
                     if icon_btn(ui, egui::include_image!("../../assets/icons/zoom-selection.svg"), true, &tip) {
@@ -341,7 +320,7 @@ pub fn show(
                             picked = Some(BarAction::FindSimilar);
                         }
                         let tip = with_key("Crop — drag its edges or corners; Enter crops, Esc cancels", k.crop);
-                        if icon_btn(ui, egui::include_image!("../../assets/icons/crop.svg"), true, &tip) {
+                        if editable && icon_btn(ui, egui::include_image!("../../assets/icons/crop.svg"), true, &tip) {
                             picked = Some(BarAction::Crop);
                         }
                     }
@@ -363,8 +342,10 @@ pub fn show(
                     if icon_btn(ui, egui::include_image!("../../assets/icons/copy-to-slide.svg"), true, &tip) {
                         picked = Some(BarAction::CopyToNewSlide);
                     }
-                    if let Some(to) = move_btn(ui, slides, keys.arrange.move_to_slide, open_move) {
-                        picked = Some(BarAction::MoveToSlide(to));
+                    if editable {
+                        if let Some(to) = move_btn(ui, slides, keys.arrange.move_to_slide, open_move) {
+                            picked = Some(BarAction::MoveToSlide(to));
+                        }
                     }
                     let tip = with_key("Show in the slide window — it pops out over the selection, or the open one shows it", k.open_in_window);
                     if icon_btn(ui, egui::include_image!("../../assets/icons/open-in-window.svg"), true, &tip) {
@@ -376,11 +357,11 @@ pub fn show(
                         "Pin — the objects stay here, and the pins window shows them on every slide; or keep the pin to this slide, on the main window, from the choice that comes up"
                     };
                     let tip = with_key(tip, keys.canvas.pin_selection);
-                    if toggle_btn(ui, egui::include_image!("../../assets/icons/pin.svg"), pinned, &tip) {
+                    if editable && toggle_btn(ui, egui::include_image!("../../assets/icons/pin.svg"), pinned, &tip) {
                         picked = Some(BarAction::TogglePin);
                     }
                     // Where a pin of these shows: this slide or every one.
-                    if pinned {
+                    if pinned && editable {
                         let only = with_key("Show the pin on this slide only, here on the main window", keys.canvas.pin_this_slide_only);
                         if ui.selectable_label(pin_local == Some(true), "This slide").on_hover_text(only).clicked() {
                             picked = Some(BarAction::PinScope(true));
@@ -390,16 +371,20 @@ pub fn show(
                             picked = Some(BarAction::PinScope(false));
                         }
                     }
+                    // Locked: the tags show, to find by, but are not typed.
                     let tip = with_key("Tags — words find (Ctrl+F) knows the selection by", k.tag);
-                    let mut open = toggle_btn(ui, egui::include_image!("../../assets/icons/tag.svg"), tag_edit.is_some(), &tip);
+                    let mut open = editable && toggle_btn(ui, egui::include_image!("../../assets/icons/tag.svg"), tag_edit.is_some(), &tip);
+                    if !editable {
+                        *tag_edit = None;
+                    }
                     if !tags.is_empty() && tag_edit.is_none() {
                         match tag_chips(ui, tags) {
                             Some(ChipPick::Find(tag)) => picked = Some(BarAction::FindTag(tag)),
-                            Some(ChipPick::Edit) => open = true,
+                            Some(ChipPick::Edit) => open = editable,
                             None => {}
                         }
                     }
-                    if tag_edit.is_none() {
+                    if tag_edit.is_none() && editable {
                         if let Some(a) = from_post_chips(ui, from_post) {
                             picked = Some(a);
                         }
@@ -430,6 +415,43 @@ pub fn show(
             });
         });
     picked
+}
+
+/// Group and ungroup, then flip and turn: the buttons that change the
+/// selection's shape, for a slide that takes edits.
+fn shape_buttons(ui: &mut egui::Ui, count: usize, grouped: bool, keys: &ParsedHotkeys, picked: &mut Option<BarAction>) {
+    let k = &keys.arrange;
+    if count >= 2 {
+        let tip = with_key("Group — the selection selects, moves and arranges as one (Alt+click takes a single object)", keys.canvas.group);
+        if icon_btn(ui, egui::include_image!("../../assets/icons/group.svg"), true, &tip) {
+            *picked = Some(BarAction::Group(true));
+        }
+    }
+    if grouped {
+        let tip = with_key("Ungroup — the objects select and move on their own again", keys.canvas.ungroup);
+        if icon_btn(ui, egui::include_image!("../../assets/icons/ungroup.svg"), true, &tip) {
+            *picked = Some(BarAction::Group(false));
+        }
+    }
+    if count >= 2 || grouped {
+        divider(ui);
+    }
+    let tip = with_key("Flip left to right — about the selection's middle", k.flip_horizontal);
+    if icon_btn(ui, egui::include_image!("../../assets/icons/flip-horizontal.svg"), true, &tip) {
+        *picked = Some(BarAction::Flip(false));
+    }
+    let tip = with_key("Flip top to bottom — about the selection's middle", k.flip_vertical);
+    if icon_btn(ui, egui::include_image!("../../assets/icons/flip-vertical.svg"), true, &tip) {
+        *picked = Some(BarAction::Flip(true));
+    }
+    let tip = with_key("Turn left 90° — about the selection's middle", k.rotate_left);
+    if icon_btn(ui, egui::include_image!("../../assets/icons/rotate-ccw.svg"), true, &tip) {
+        *picked = Some(BarAction::Rotate(false));
+    }
+    let tip = with_key("Turn right 90° — about the selection's middle", k.rotate_right);
+    if icon_btn(ui, egui::include_image!("../../assets/icons/rotate-cw.svg"), true, &tip) {
+        *picked = Some(BarAction::Rotate(true));
+    }
 }
 
 /// Room for the tags beside the tag button, in characters.

@@ -21,20 +21,22 @@ pub(super) fn col(c: [u8; 4], layer_opacity: f32) -> egui::Color32 {
 
 /// A pad's paper grain `g` (`canvas::grain`) over its paper, one textured
 /// quad per layer: the paper's four screen corners (in `Obb::corners`
-/// order), its width and height in slide units, the view's zoom and the
+/// order), its width and height in slide units, the slide units a pixel
+/// of the pad covers (`pad::unit_per_px`), the view's zoom and the
 /// paper's opacity as drawn.
 fn paint_grain(
     painter: &egui::Painter,
     corners: &[egui::Pos2],
     size: [f32; 2],
     g: &crate::canvas::grain::Grain,
+    unit: f32,
     zoom: f32,
     paper_a: f32,
 ) {
     if corners.len() != 4 {
         return;
     }
-    let plans = crate::canvas::grain::plan(g, zoom * painter.ctx().pixels_per_point());
+    let plans = crate::canvas::grain::plan(g, unit, zoom * painter.ctx().pixels_per_point());
     if plans.is_empty() {
         return;
     }
@@ -103,8 +105,8 @@ pub(super) fn paint_shape(
             let o = shape.obb();
             let corners: Vec<egui::Pos2> = o.corners().into_iter().map(to_screen).collect();
             painter.add(egui::Shape::convex_polygon(corners.clone(), fill, egui::Stroke::NONE));
-            if let Some(g) = grain {
-                paint_grain(painter, &corners, [o.half[0] * 2.0, o.half[1] * 2.0], g, zoom, a);
+            if let (Some(g), Some(unit)) = (grain, crate::canvas::pad::unit_per_px(shape)) {
+                paint_grain(painter, &corners, [o.half[0] * 2.0, o.half[1] * 2.0], g, unit, zoom, a);
             }
         }
     }

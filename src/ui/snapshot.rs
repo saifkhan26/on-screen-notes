@@ -238,7 +238,7 @@ mod tests {
                 (&mut cfg.beside_fit, &mut cfg.beside_side), (&mut cfg.picture_search, "", &mut cfg.browser_link, "", &mut false),
                 &mut insert, &mut quit, &mut filter, &counts, &mut select, None, false, false, &keys, None,
             );
-            crate::ui::arrange_bar::show(ctx, 3, false, None, &m, &mut apart, &mut dim, &mut pack, &keys, false, None, false, &[], &[], false, None, &mut None);
+            crate::ui::arrange_bar::show(ctx, 3, true, false, None, &m, &mut apart, &mut dim, &mut pack, &keys, false, None, false, &[], &[], false, None, &mut None);
             crate::ui::slide_panel::show(ctx, &mut panel, &mut cfg, 10.0, &m);
             crate::ui::layer_panel::show(ctx, &mut cache, 0, &mut m);
             if with_palette {
@@ -304,7 +304,7 @@ mod tests {
         let tags: Vec<(String, bool)> = [("pose", false), ("character", false), ("ref", true), ("hands", false), ("study", false)].iter().map(|(t, s)| (t.to_string(), *s)).collect();
         let mut asked = None;
         let mut draw = |ctx: &egui::Context| {
-            if let Some(a) = crate::ui::arrange_bar::show(ctx, 1, false, None, &m, &mut apart, &mut dim, &mut pack, &keys, false, None, false, &tags, &[], false, Some("https://x.com/kaizin/status/1"), &mut None) {
+            if let Some(a) = crate::ui::arrange_bar::show(ctx, 1, true, false, None, &m, &mut apart, &mut dim, &mut pack, &keys, false, None, false, &tags, &[], false, Some("https://x.com/kaizin/status/1"), &mut None) {
                 asked = Some(a);
             }
         };

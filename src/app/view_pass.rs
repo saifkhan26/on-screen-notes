@@ -55,12 +55,15 @@ impl OnScreenNotesApp {
             // this frame reads it: it is dropped the moment the tool,
             // the slide, the layer or the layer's object count changes
             // underneath it.
-            // A locked slide, or one still opening, keeps no selection.
+            // A slide still opening keeps no selection. A locked one does:
+            // the Select tool only picks there (`view_only`), and only what
+            // changes nothing is offered for what it picked.
             self.ws.tool.select.sync(
-                self.ws.tool.kind == crate::tools::ToolKind::Select && self.canvases.active_editable(),
+                self.ws.tool.kind == crate::tools::ToolKind::Select && self.canvases.opening().is_none(),
                 self.canvases.active_index(),
                 self.canvases.active(),
             );
+            self.ws.tool.select.view_only = !self.canvases.active_editable();
             self.ws.tool.lasso.sync(self.ws.tool.kind, self.canvases.active_index());
             // Pins are picked with the Select tool: leaving it lets go of
             // the pin, and so does unpinning it some other way (an undo).
@@ -160,7 +163,8 @@ impl OnScreenNotesApp {
             } else {
                 Default::default()
             };
-            if select_filtered && self.may_edit() {
+            // Selecting is not an edit: a locked slide selects too.
+            if select_filtered {
                 self.select_media_matches();
             }
             // Arrange bar for a selection (only its copy and pin buttons
@@ -202,9 +206,11 @@ impl OnScreenNotesApp {
                 // In the pins window, pins picked with the ink arrange
                 // with it.
                 let with_pins = if self.canvases.on_board() { self.ws.pin_tool.selected.len() } else { 0 };
+                let editable = self.canvases.active_editable();
                 match ui::arrange_bar::show(
                     ctx,
                     selected_count + with_pins,
+                    editable,
                     pinned,
                     pin_local,
                     &self.canvases,
@@ -443,9 +449,14 @@ impl OnScreenNotesApp {
             //
             // On a slide that takes no edits (locked, or still opening) a
             // plain drag pans too. The laser and the spotlight still work
-            // on a locked slide: they never change it.
+            // on a locked slide: they never change it. So does the Select
+            // tool, which only picks there (`SelectState::view_only`); a
+            // drag from what it would move pans (`grab_pan`).
             let editable = self.canvases.active_editable();
-            let passive_tool = matches!(self.ws.tool.kind, crate::tools::ToolKind::Laser | crate::tools::ToolKind::Spotlight);
+            let passive_tool = matches!(
+                self.ws.tool.kind,
+                crate::tools::ToolKind::Laser | crate::tools::ToolKind::Spotlight | crate::tools::ToolKind::Select
+            );
             let tool_works_here = editable || (passive_tool && self.canvases.opening().is_none());
             let drag_pans = space_held || !tool_works_here;
             let pen_owns_pointer = !pen_events.is_empty()

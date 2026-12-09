@@ -32,6 +32,9 @@ pub(super) struct Workspace {
     /// `pan_drag_anchor`. Kept separate because the Space path clears
     /// that one every frame Space is up.
     pub(super) middle_pan_anchor: Option<egui::Pos2>,
+    /// A press with the Select tool on a locked slide landed on what a
+    /// drag would move there (`Gesture::Grab`): the drag pans the view.
+    pub(super) grab_pan: Option<GrabPan>,
     /// Active **Shift**+Space layer gesture — a drag pans the layer, the
     /// wheel zooms it, and both accumulate into one similarity
     /// transform. `None` means the current Space drag pans the whole
@@ -153,6 +156,19 @@ pub(super) struct Workspace {
     pub(super) flip_slide: usize,
 }
 
+/// A grab's pointer (`Workspace::grab_pan`), in points from the canvas
+/// area's top-left, the view unflipped.
+#[derive(Clone, Copy)]
+pub(super) struct GrabPan {
+    /// Where it pressed.
+    pub(super) start: [f32; 2],
+    /// Where the view last followed it to.
+    pub(super) last: [f32; 2],
+    /// It went further than a click does: it pans, and its let-go picks
+    /// nothing.
+    pub(super) far: bool,
+}
+
 impl Workspace {
     /// A window's state at the start: `tool` as the config has it, and
     /// the eraser Ctrl holds.
@@ -165,6 +181,7 @@ impl Workspace {
             mouse_was_down: false,
             pan_drag_anchor: None,
             middle_pan_anchor: None,
+            grab_pan: None,
             layer_xform: None,
             pen_blocked: false,
             pen_using_eraser: false,

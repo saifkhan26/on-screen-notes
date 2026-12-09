@@ -3,9 +3,11 @@
 //! and sized from the paper bar; `None` is none). It is only drawn: none
 //! of it goes into the pad's pixels.
 //!
-//! Its size is in slide units, not the pad's pixels, so it looks the same
-//! on every pad, however many pixels the pad has (a stored picture keeps
-//! only a small preview inline) and however it has been scaled.
+//! Its size is in the pad's own pixels (`pad::unit_per_px`: the full
+//! picture's, not the small preview a stored one keeps inline), as a
+//! paint program's paper texture is, so it is as fine for its size on a
+//! small pad as on a big one with as many pixels, and scales with the
+//! pad.
 //!
 //! A grain has a texture (`Texture`): drawing paper's fine bumps, or the
 //! plain weave of linen paper. Each is drawn from square tiles that
@@ -28,7 +30,7 @@ use std::sync::OnceLock;
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Grain {
-    /// Slide units per texel of the tile's finest layer, before the
+    /// The pad's pixels per texel of the tile's finest layer, before the
     /// texture's own layer sizes. In `SCALES`.
     pub scale: f32,
     /// How strongly it shows, 0..=1.
@@ -179,17 +181,18 @@ impl Plan {
     }
 }
 
-/// How to draw each layer of `g` at `px_per_unit` pixels per slide unit;
-/// layers too small to show are left out.
-pub fn plan(g: &Grain, px_per_unit: f32) -> Vec<Plan> {
-    if !g.shows() {
+/// How to draw each layer of `g` on a pad whose pixels are `unit` slide
+/// units (`pad::unit_per_px`), seen at `px_per_unit` pixels per slide
+/// unit; layers too small to show are left out.
+pub fn plan(g: &Grain, unit: f32, px_per_unit: f32) -> Vec<Plan> {
+    if !g.shows() || !(unit > 0.0 && unit.is_finite()) {
         return Vec::new();
     }
     g.texture
         .layers()
         .iter()
         .filter_map(|l| {
-            let texel = g.scale * l.size;
+            let texel = g.scale * l.size * unit;
             let (level, fade) = pick(texel * px_per_unit)?;
             let alpha = (g.strength.min(1.0) * MAX_ALPHA * l.weight * fade).clamp(0.0, 1.0);
             let offset = [l.offset[0] * TILE as f32, l.offset[1] * TILE as f32];
@@ -588,27 +591,33 @@ mod tests {
     }
 
     #[test]
-    fn the_size_is_in_slide_units() {
-        // Same grain, same view: the same texels, whatever the pad's pixels.
+    fn the_size_is_in_the_pads_pixels() {
         let g = Grain { scale: 2.0, strength: 1.0, ..Grain::DEFAULT };
         let layers = g.texture.layers();
-        let p = plan(&g, 1.0);
+        let p = plan(&g, 1.0, 1.0);
         assert_eq!(p.len(), layers.len());
         assert_eq!(p[0].texel, 2.0);
         assert_eq!(p[0].level, 0);
         assert!((p[1].texel - 2.0 * layers[1].size).abs() < 1e-6);
         // Zoomed out 8×: a smaller level, same texel size in slide units.
-        let far = plan(&g, 0.125);
+        let far = plan(&g, 1.0, 0.125);
         assert_eq!(far[0].level, 2);
         assert_eq!(far[0].level_texel(), 8.0);
-        // Strength 0, or too far to see: nothing drawn.
-        assert!(plan(&Grain { strength: 0.0, ..g }, 1.0).is_empty());
-        assert!(plan(&g, 1e-4).is_empty());
+        // A small pad, 8 pixels a slide unit, seen 8× closer: its texels
+        // are as many pixels on screen as the big pad's above.
+        let small = plan(&g, 0.125, 8.0);
+        assert_eq!(small[0].texel, 0.25);
+        assert_eq!((small[0].level, small[0].texel * 8.0), (0, 2.0));
+        // Strength 0, too far to see, or a pad of no pixels: nothing drawn.
+        assert!(plan(&Grain { strength: 0.0, ..g }, 1.0, 1.0).is_empty());
+        assert!(plan(&g, 1.0, 1e-4).is_empty());
+        assert!(plan(&g, 0.0, 1.0).is_empty());
+        assert!(plan(&g, f32::INFINITY, 1.0).is_empty());
     }
 
     #[test]
     fn each_texture_draws_its_own_tiles() {
-        let tiles = |texture| plan(&Grain { scale: 1.0, strength: 1.0, texture }, 1.0).iter().map(|p| p.tile).collect::<Vec<_>>();
+        let tiles = |texture| plan(&Grain { scale: 1.0, strength: 1.0, texture }, 1.0, 1.0).iter().map(|p| p.tile).collect::<Vec<_>>();
         assert_eq!(tiles(Texture::Paper), [Tile::Paper, Tile::Paper]);
         assert_eq!(tiles(Texture::Linen), [Tile::Linen, Tile::Mottle]);
     }
@@ -617,7 +626,7 @@ mod tests {
     fn layers_add_up_to_the_strength() {
         for (texture, _) in Texture::ALL {
             let g = Grain { scale: 1.0, strength: 1.0, texture };
-            let total: f32 = plan(&g, 1.0).iter().map(|p| p.alpha * p.alpha).sum::<f32>().sqrt();
+            let total: f32 = plan(&g, 1.0, 1.0).iter().map(|p| p.alpha * p.alpha).sum::<f32>().sqrt();
             assert!((total - MAX_ALPHA).abs() < 1e-3, "{texture:?}: {total}");
         }
     }
@@ -662,7 +671,7 @@ mod tests {
         for (texture, name) in Texture::ALL {
             for &(scale, units) in &views {
                 let mut img = image::RgbaImage::new(w, h);
-                let plans = plan(&Grain { scale, strength: 0.5, texture }, 1.0 / units);
+                let plans = plan(&Grain { scale, strength: 0.5, texture }, 1.0, 1.0 / units);
                 for y in 0..h {
                     for x in 0..w {
                         let at = [(x as f32 + 0.5) * units, (y as f32 + 0.5) * units];

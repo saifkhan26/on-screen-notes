@@ -765,8 +765,9 @@ impl ActiveTool {
         match self.kind {
             ToolKind::Select => {
                 self.select.end(sample.pos, canvas);
-                // A double-click on a label edits its text.
-                if let Some(i) = self.label_double_click(sample.pos, canvas) {
+                // A double-click on a label edits its text; not on a slide
+                // that takes no edits.
+                if let Some(i) = self.label_double_click(sample.pos, canvas).filter(|_| !self.select.view_only) {
                     let li = canvas.active_layer;
                     self.edit_label(canvas, li, i, Some(ToolKind::Select));
                 }

@@ -149,11 +149,20 @@ mod grain_tests {
     /// A 120 × 90 drawing pad on white paper, its pixels `px` big and
     /// clear (no ink), drawn at 1 pixel a slide unit.
     fn pad(px: [u32; 2], grain: Option<Grain>) -> Vec<u8> {
+        stored_pad(px, None, grain)
+    }
+
+    /// `pad`, its pixels stored as a picture `full` big when given, `px`
+    /// being then the preview kept inline.
+    fn stored_pad(px: [u32; 2], full: Option<[u32; 2]>, grain: Option<Grain>) -> Vec<u8> {
         let png = crate::canvas::pad::blank_png(px).unwrap();
+        let picture = full.map(|size| {
+            Box::new(crate::canvas::shape::PictureRef { file: "0123456789abcdef.png".into(), size, crop: None, mirror: false })
+        });
         let shape = Shape::Raster {
             pos: [0.0, 0.0], size: [120.0, 90.0], png: Arc::new(png), px_size: px,
             color: [0; 4], rotation: 0.0, kind: RasterKind::Image, media: None,
-            picture: None,
+            picture,
             pin: 0,
             flip: false,
             group: 0,
@@ -183,12 +192,16 @@ mod grain_tests {
     }
 
     #[test]
-    fn grain_is_the_same_whatever_the_pads_pixels() {
-        // A pad stored as a picture keeps only a small preview inline, its
-        // `px_size` the preview's: the grain must not grow with that.
+    fn grain_is_sized_by_the_pads_own_pixels() {
         for (texture, _) in Texture::ALL {
-            let g = Some(Grain { scale: 1.0, strength: 1.0, texture });
-            assert_eq!(pad([240, 180], g), pad([60, 45], g), "{texture:?}");
+            let g = |scale| Some(Grain { scale, strength: 1.0, texture });
+            // Twice the pixels on the same sheet: grain size 1 there is
+            // grain size 0.5 here, the same in slide units.
+            assert_eq!(pad([240, 180], g(1.0)), pad([120, 90], g(0.5)), "{texture:?}");
+            assert_ne!(pad([240, 180], g(1.0)), pad([120, 90], g(1.0)), "{texture:?}");
+            // A pad stored as a picture keeps only a small preview inline,
+            // its `px_size` the preview's: the grain must not grow with that.
+            assert_eq!(pad([240, 180], g(1.0)), stored_pad([60, 45], Some([240, 180]), g(1.0)), "{texture:?}");
         }
     }
 }
