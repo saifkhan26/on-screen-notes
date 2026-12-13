@@ -504,7 +504,8 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options:
     let pad = 2.0;
     let seg_h = 24.0;
     let natural: f32 = galleys.iter().map(|g| g.size().x + 20.0).sum();
-    let width = if fill { ui.available_width().max(natural) } else { natural } + pad * 2.0;
+    let natural_width = natural + pad * 2.0;
+    let width = if fill { ui.available_width().max(natural_width) } else { natural_width };
     let (rect, track) = ui.allocate_exact_size(egui::vec2(width, seg_h + pad * 2.0), egui::Sense::hover());
     ui.painter().rect_filled(rect, Rounding::same(CONTROL_ROUNDING + pad), SURFACE);
     let extra = (width - pad * 2.0 - natural) / options.len() as f32;
@@ -536,7 +537,7 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options:
 
 /// A small title over a group of settings, in capitals.
 pub fn section(ui: &mut egui::Ui, title: &str) {
-    ui.add_space(4.0);
+    ui.add_space(10.0);
     ui.label(egui::RichText::new(title.to_uppercase()).font(semibold(10.5)).color(TEXT_FAINT).extra_letter_spacing(0.6));
     ui.add_space(-1.0);
 }
@@ -544,35 +545,47 @@ pub fn section(ui: &mut egui::Ui, title: &str) {
 /// A settings row: `title` (and `hint` under it, smaller) on the left,
 /// the control `add` draws on the right.
 pub fn setting_row<R>(ui: &mut egui::Ui, title: &str, hint: Option<&str>, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    // A row as tall as a control to start with: the control centres on
-    // the title's line, and a hint under the title makes the row taller.
-    let size = egui::vec2(ui.available_width(), 26.0);
+    setting_row_more(ui, title, hint, None, add)
+}
+
+/// `setting_row` with the rest of what there is to say about it, `more`,
+/// in a tooltip on the words: the hint stays a line.
+pub fn setting_row_more<R>(ui: &mut egui::Ui, title: &str, hint: Option<&str>, more: Option<&str>, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    // The control centres on the title and a line of hint, or on the
+    // title alone. A longer hint makes the row taller under that.
+    let size = egui::vec2(ui.available_width(), if hint.is_some() { 32.0 } else { 28.0 });
     ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), |ui| {
         let r = add(ui);
         ui.add_space(12.0);
-        let w = ui.available_width();
-        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-            ui.set_width(w);
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(title);
-            if let Some(h) = hint {
-                ui.label(egui::RichText::new(h).small().color(TEXT_MUTED));
-            }
+        let size = egui::vec2(ui.available_width(), size.y);
+        let layout = if hint.is_some() { egui::Layout::top_down(egui::Align::Min) } else { egui::Layout::left_to_right(egui::Align::Center) };
+        ui.allocate_ui_with_layout(size, layout, |ui| {
+            ui.set_width(size.x);
+            setting_words(ui, title, hint, more);
         });
         r
     })
     .inner
 }
 
+/// A setting's `title`, its `hint` under it, and `more` when hovered.
+fn setting_words(ui: &mut egui::Ui, title: &str, hint: Option<&str>, more: Option<&str>) {
+    ui.spacing_mut().item_spacing.y = 1.0;
+    let mut words = ui.label(title);
+    if let Some(h) = hint {
+        words = words.union(ui.label(egui::RichText::new(h).small().color(TEXT_MUTED)));
+    }
+    if let Some(m) = more {
+        words.on_hover_text(m);
+    }
+}
+
 /// A settings block: `title` and `hint` above, the control the full
-/// width under them (for pickers too wide for a row).
-pub fn setting_block<R>(ui: &mut egui::Ui, title: &str, hint: Option<&str>, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+/// width under them (for pickers too wide for a row). `more` as in
+/// `setting_row_more`.
+pub fn setting_block<R>(ui: &mut egui::Ui, title: &str, hint: Option<&str>, more: Option<&str>, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 1.0;
-        ui.label(title);
-        if let Some(h) = hint {
-            ui.label(egui::RichText::new(h).small().color(TEXT_MUTED));
-        }
+        setting_words(ui, title, hint, more);
         ui.add_space(5.0);
         add(ui)
     })
