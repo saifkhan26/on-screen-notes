@@ -34,6 +34,7 @@ mod sel_actions;
 mod view;
 mod slides;
 mod confirm;
+mod data_folder;
 mod dup_check;
 #[cfg(test)]
 pub(crate) use dup_check::snapshot_bar as snapshot_dup_bar;
@@ -231,6 +232,8 @@ pub struct OnScreenNotesApp {
     media_dialog: Option<std::sync::mpsc::Receiver<Vec<std::path::PathBuf>>>,
     /// The dialog asking which PureRef board to resync a slide from.
     resync_dialog: Option<(usize, std::sync::mpsc::Receiver<Vec<std::path::PathBuf>>)>,
+    /// The dialog asking where to move the data folder.
+    data_folder_picking: Option<data_folder::Picking>,
     /// PureRef boards being read, each becoming a new slide.
     pureref_jobs: Vec<crate::media::pureref::OpenJob>,
     /// When the last frame started, for `hold_to_refresh_rate`.
@@ -631,6 +634,7 @@ impl OnScreenNotesApp {
             media_waiting: Vec::new(),
             media_dialog: None,
             resync_dialog: None,
+            data_folder_picking: None,
             pureref_jobs: Vec::new(),
             last_frame_at: None,
             early_pen: Vec::new(),
@@ -728,6 +732,7 @@ impl eframe::App for OnScreenNotesApp {
         }
 
         self.take_in_slides(ctx);
+        self.poll_data_folder();
 
         self.advance_captures(ctx);
 

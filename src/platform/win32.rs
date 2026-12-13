@@ -336,6 +336,24 @@ pub fn client_rect(hwnd_raw: isize) -> Option<(i32, i32, i32, i32)> {
     Some((origin.x, origin.y, origin.x + r.right, origin.y + r.bottom))
 }
 
+/// Bytes this user can still write on the drive `dir` (which exists) is on.
+pub fn free_bytes(dir: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    // SAFETY: `wide` ends in a NUL and outlives the call, which only
+    // writes to `free`.
+    match unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free), None, None) } {
+        Ok(()) => Some(free),
+        Err(e) => {
+            log::warn!("could not read the free space of {}: {e}", dir.display());
+            None
+        }
+    }
+}
+
 /// Refresh rate in Hz of the monitor showing `hwnd_raw`, or `None` when
 /// Windows does not say (it reports 0 or 1 for "hardware default").
 pub fn refresh_rate_hz(hwnd_raw: isize) -> Option<u32> {

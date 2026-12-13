@@ -48,6 +48,48 @@ fn main() -> Result<()> {
     .init();
     log::info!("on-screen-notes booting");
 
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    run(&args)?;
+    // Asked to open again: to move the data folder, or after it.
+    if let Some(args) = persistence::location::take_start_again() {
+        std::process::Command::new(std::env::current_exe()?).args(args).spawn()?;
+    }
+    Ok(())
+}
+
+/// Run the app, or the small window that stands in for it while the data
+/// folder is moved or missing.
+fn run(args: &[std::ffi::OsString]) -> Result<()> {
+    use crate::persistence::location;
+
+    // Before anything is read or written: which folder the slides are in.
+    match location::start() {
+        Ok(location::Start::Ready) => {}
+        Ok(location::Start::Missing(dir)) => return ui::data_move::run_missing(dir),
+        Err(e) => return ui::data_move::run_message("On-Screen Notes can't find your slides", format!("{e:#}. Nothing has been changed.")),
+    }
+    // A run on a folder of its own (`OSN_DATA_DIR`) has no part in moves.
+    let _open = if location::set_by_env() {
+        None
+    } else {
+        if let [flag, to, ..] = args {
+            if flag == ui::data_move::MOVE_ARG {
+                return ui::data_move::run_move(to.into());
+            }
+        }
+        // Held until the app has closed: a move waits for it.
+        match location::hold_open() {
+            Ok(Some(lock)) => Some(lock),
+            Ok(None) => {
+                return ui::data_move::run_message("Your slides are being moved", "Wait for that to finish, then open On-Screen Notes again.".into());
+            }
+            Err(e) => {
+                log::warn!("a move of the data folder would not see this run: {e:#}");
+                None
+            }
+        }
+    };
+
     // Use whichever backend wgpu was compiled with (Vulkan on Windows by
     // default, Metal on macOS, Vulkan/GL on Linux). Earlier we tried to
     // force DX12 on Windows to dodge OBS / NVIDIA Vulkan-layer stalls, but
@@ -97,8 +139,8 @@ fn main() -> Result<()> {
 
     // PureRef boards named on the command line ("Open with" in
     // Explorer) open as new slides once the app is up.
-    let boards: Vec<std::path::PathBuf> = std::env::args_os()
-        .skip(1)
+    let boards: Vec<std::path::PathBuf> = args
+        .iter()
         .map(std::path::PathBuf::from)
         .filter(|p| crate::media::pureref::is_pureref(p))
         .collect();

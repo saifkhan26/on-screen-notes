@@ -23,6 +23,9 @@ pub(super) enum PendingEdit {
     /// Close the app (the toolbar's ×) though slides deleted this run,
     /// kept for undo until then, would be gone for good.
     Quit { deleted: usize },
+    /// Close the app to move the data folder, or open another
+    /// (`data_folder`).
+    MoveData(crate::persistence::location::Plan),
 }
 
 /// How many objects a layer holds, and how many of them are pictures. Its
@@ -49,13 +52,26 @@ pub(super) fn objects_text(objects: usize, pictures: usize) -> String {
 /// button called `yes` and "Keep it". Enter, or the `again` key (the one
 /// that asked), says yes; Esc says no. `None` while it waits.
 pub(super) fn ask(ctx: &egui::Context, id: &str, title: &str, body: &str, note: &str, yes: &str, again: Option<Binding>) -> Option<bool> {
+    question(ctx, id, title, body, note, (yes, "Keep it"), true, again)
+}
+
+/// `ask`, where only a click on the button says yes: Enter does nothing,
+/// so a key pressed by accident (or the Enter that closed the dialog
+/// before it) starts nothing. "Cancel" or Esc says no.
+pub(super) fn ask_click(ctx: &egui::Context, id: &str, title: &str, body: &str, note: &str, yes: &str) -> Option<bool> {
+    question(ctx, id, title, body, note, (yes, "Cancel"), false, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn question(ctx: &egui::Context, id: &str, title: &str, body: &str, note: &str, (yes, no): (&str, &str), enter: bool, again: Option<Binding>) -> Option<bool> {
     let mut decision: Option<bool> = None;
     ctx.input_mut(|i| {
         if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
             decision = Some(false);
-        } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-            || again.is_some_and(|b| i.consume_shortcut(&egui::KeyboardShortcut::new(b.to_modifiers(), b.key)))
-        {
+        } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+            // Taken either way, so it does not press a focused button.
+            decision = enter.then_some(true);
+        } else if again.is_some_and(|b| i.consume_shortcut(&egui::KeyboardShortcut::new(b.to_modifiers(), b.key))) {
             decision = Some(true);
         }
     });
@@ -75,12 +91,13 @@ pub(super) fn ask(ctx: &egui::Context, id: &str, title: &str, body: &str, note: 
                 if ui.add(egui::Button::new(label).fill(ui::theme::accent())).clicked() {
                     decision = Some(true);
                 }
-                if ui.button("Keep it").clicked() {
+                if ui.button(no).clicked() {
                     decision = Some(false);
                 }
             });
             ui.add_space(2.0);
-            ui.label(egui::RichText::new(format!("Enter: {} · Esc: keep it", yes.to_lowercase())).small().color(ui::theme::TEXT_MUTED));
+            let keys = if enter { format!("Enter: {} · Esc: {}", yes.to_lowercase(), no.to_lowercase()) } else { format!("Esc: {}", no.to_lowercase()) };
+            ui.label(egui::RichText::new(keys).small().color(ui::theme::TEXT_MUTED));
         });
     decision
 }
@@ -166,7 +183,7 @@ impl OnScreenNotesApp {
         let Some(pending) = self.ws.confirm_edit.clone() else { return };
         let slide = match &pending {
             PendingEdit::DeleteLayer { slide, .. } | PendingEdit::ClearLayer { slide, .. } | PendingEdit::DeleteObjects { slide, .. } => Some(*slide),
-            PendingEdit::Quit { .. } => None,
+            PendingEdit::Quit { .. } | PendingEdit::MoveData(_) => None,
         };
         // Another slide is shown now (a click on the slide panel): drop it.
         if slide.is_some_and(|s| s != self.canvases.active_index()) {
@@ -240,6 +257,7 @@ impl OnScreenNotesApp {
                     None,
                 )
             }
+            PendingEdit::MoveData(plan) => self.ask_move_data(ctx, plan),
         };
         match asked {
             Some(true) if matches!(pending, PendingEdit::Quit { .. }) => {
@@ -248,7 +266,10 @@ impl OnScreenNotesApp {
             }
             Some(true) => {
                 self.ws.confirm_edit = None;
-                self.do_pending_edit(pending);
+                match pending {
+                    PendingEdit::MoveData(plan) => self.move_data(plan, ctx),
+                    edit => self.do_pending_edit(edit),
+                }
             }
             Some(false) => self.ws.confirm_edit = None,
             None => {}
@@ -290,7 +311,7 @@ impl OnScreenNotesApp {
                 self.toast = Some((msg, Instant::now()));
             }
             // Done where it is answered: it needs no editable slide.
-            PendingEdit::Quit { .. } => {}
+            PendingEdit::Quit { .. } | PendingEdit::MoveData(_) => {}
         }
     }
 }

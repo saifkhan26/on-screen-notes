@@ -95,6 +95,10 @@ impl OnScreenNotesApp {
             let picture_status = self.picture_vectors.status();
             let browser_status = self.browser.status();
             let mut forget_browsers = false;
+            // Asks the disk: only while the settings show it.
+            let in_settings = ctx.memory(|m| m.is_popup_open(egui::Id::new(ui::toolbar::SETTINGS_POPUP)));
+            let data_folder = if in_settings { self.data_folder_label() } else { None };
+            let mut move_data = false;
             // The slide window has no toolbar, only its bar's colours (see
             // `ui::slide_window::chrome`); every tool and action is the
             // keys', the palette's, the arrange bar's, as here.
@@ -118,6 +122,7 @@ impl OnScreenNotesApp {
                     (&mut self.config.shape_snap, &mut self.config.smart_guides, &mut self.config.keep_proportions),
                     (&mut self.config.beside_fit, &mut self.config.beside_side),
                     (&mut self.config.picture_search, picture_status.as_str(), &mut self.config.browser_link, browser_status.as_str(), &mut forget_browsers),
+                    data_folder.as_deref().map(|d| (d, &mut move_data)),
                     &mut insert_media,
                     &mut quit,
                     &mut self.media_filter,
@@ -136,6 +141,9 @@ impl OnScreenNotesApp {
             if forget_browsers {
                 self.browser.forget_browsers();
                 self.toast = Some(("Every browser is disconnected — each asks again (Connect) the next time it sends".to_string(), Instant::now()));
+            }
+            if move_data {
+                self.pick_data_folder();
             }
             if quit {
                 self.request_quit(ctx);

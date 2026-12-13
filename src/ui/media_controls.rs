@@ -445,20 +445,30 @@ impl raw_window_handle::HasWindowHandle for Owner {
 /// blocks instead) and the chosen paths arrive on the returned channel —
 /// empty when cancelled.
 pub fn pick_files(owner: isize, title: &str, filters: &[(&str, &[&str])], multiple: bool) -> Receiver<Vec<PathBuf>> {
-    let (tx, rx) = mpsc::channel();
-    let title = title.to_string();
     let filters: Vec<(String, Vec<String>)> =
         filters.iter().map(|(n, e)| (n.to_string(), e.iter().map(|s| s.to_string()).collect())).collect();
-    let run = move || {
-        let mut d = rfd::FileDialog::new().set_title(&title);
+    dialog(owner, title, move |mut d| {
         for (name, exts) in &filters {
             d = d.add_filter(name, exts);
         }
+        if multiple { d.pick_files().unwrap_or_default() } else { d.pick_file().into_iter().collect() }
+    })
+}
+
+/// As `pick_files`, for one folder.
+pub fn pick_folder(owner: isize, title: &str) -> Receiver<Vec<PathBuf>> {
+    dialog(owner, title, |d| d.pick_folder().into_iter().collect())
+}
+
+fn dialog(owner: isize, title: &str, pick: impl FnOnce(rfd::FileDialog) -> Vec<PathBuf> + Send + 'static) -> Receiver<Vec<PathBuf>> {
+    let (tx, rx) = mpsc::channel();
+    let title = title.to_string();
+    let run = move || {
+        let mut d = rfd::FileDialog::new().set_title(&title);
         if owner != 0 {
             d = d.set_parent(&Owner(owner));
         }
-        let picked = if multiple { d.pick_files().unwrap_or_default() } else { d.pick_file().into_iter().collect() };
-        let _ = tx.send(picked);
+        let _ = tx.send(pick(d));
     };
     if cfg!(target_os = "macos") {
         run();
