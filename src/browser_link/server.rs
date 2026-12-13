@@ -86,13 +86,15 @@ pub enum Event {
 }
 
 /// `Event::Check`'s answer: the slides holding a copy (index and name, at
-/// most five), how many copies there are, and how many have no artist's
-/// tag.
+/// most five), how many copies there are, how many have no artist's tag,
+/// and the artists' tags the others have: a list for each way they are
+/// tagged (at most three), the one on most copies first.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Copies {
     pub slides: Vec<(usize, String)>,
     pub copies: usize,
     pub untagged: usize,
+    pub tags: Vec<Vec<String>>,
 }
 
 /// `Event::ArtistTags`' answer: each artist's tag as the slides spell it,
@@ -647,8 +649,9 @@ fn picture_body(req: &Request, stream: &mut impl Read, taken: &mut bool) -> Resu
 }
 
 /// Is this picture on a slide already?
-/// `{"found":[{"index":3,"name":"…"}],"copies":2,"untagged":1}` (`found`:
-/// at most five slides; `untagged`: copies with no artist's tag).
+/// `{"found":[{"index":3,"name":"…"}],"copies":2,"untagged":1,"tags":[["…"]]}`
+/// (`found`: at most five slides; `untagged`: copies with no artist's tag;
+/// `tags`: the artists' tags of the others, as `Copies` has them).
 fn check(req: &Request, stream: &mut impl Read, shared: &Shared, taken: &mut bool) -> (u16, String) {
     let body = match picture_body(req, stream, taken) {
         Ok(b) => b,
@@ -662,7 +665,8 @@ fn check(req: &Request, stream: &mut impl Read, shared: &Shared, taken: &mut boo
     match rx.recv_timeout(CHECK_WAIT) {
         Ok(c) => {
             let list: Vec<String> = c.slides.iter().map(|(i, n)| format!("{{\"index\":{i},\"name\":{}}}", http::json_str(n))).collect();
-            (200, format!("{{\"found\":[{}],\"copies\":{},\"untagged\":{}}}", list.join(","), c.copies, c.untagged))
+            let tags: Vec<String> = c.tags.iter().map(|way| format!("[{}]", way.iter().map(|t| http::json_str(t)).collect::<Vec<_>>().join(","))).collect();
+            (200, format!("{{\"found\":[{}],\"copies\":{},\"untagged\":{},\"tags\":[{}]}}", list.join(","), c.copies, c.untagged, tags.join(",")))
         }
         Err(_) => (503, http::error_json("still reading the slides")),
     }
@@ -1456,7 +1460,8 @@ mod tests {
         }
         assert!(asker.join().unwrap().ends_with("{\"ok\":true}"));
 
-        // On a slide already: where, and how many copies have no artist.
+        // On a slide already: where, how many copies have no artist, and
+        // who the others are tagged with.
         let mut png = Vec::new();
         image::RgbaImage::from_fn(32, 24, |x, y| image::Rgba([(x * 8) as u8, (y * 10) as u8, 90, 255]))
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
@@ -1464,10 +1469,12 @@ mod tests {
         let (ask, pic) = (post.clone(), png.clone());
         let asker = std::thread::spawn(move || ask("/v1/check", "Content-Type: image/png\r\n", &pic));
         match next_event(&link) {
-            Some(Event::Check { reply, .. }) => reply.send(Copies { slides: vec![(2, "refs".into())], copies: 3, untagged: 1 }).unwrap(),
+            Some(Event::Check { reply, .. }) => reply
+                .send(Copies { slides: vec![(2, "refs".into())], copies: 3, untagged: 1, tags: vec![vec!["kaizin_art".into(), "a\"b".into()], vec!["kzn".into()]] })
+                .unwrap(),
             _ => panic!("no check"),
         }
-        assert!(asker.join().unwrap().ends_with("{\"found\":[{\"index\":2,\"name\":\"refs\"}],\"copies\":3,\"untagged\":1}"));
+        assert!(asker.join().unwrap().ends_with("{\"found\":[{\"index\":2,\"name\":\"refs\"}],\"copies\":3,\"untagged\":1,\"tags\":[[\"kaizin_art\",\"a\\\"b\"],[\"kzn\"]]}"));
         // "Show in app": the picture, and its print to find its one copy.
         let (ask, pic) = (post.clone(), png.clone());
         let asker = std::thread::spawn(move || ask("/v1/find", "Content-Type: image/png\r\n", &pic));

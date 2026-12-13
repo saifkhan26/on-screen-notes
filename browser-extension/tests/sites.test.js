@@ -226,3 +226,15 @@ test("slides are offered by number or name", () => {
   assert.equal(S.slideTitle(all[1]), "Slide 2 · hands");
   assert.equal(S.slideTitle(all[0]), "Slide 1");
 });
+
+test("a copy tagged with someone else says so", () => {
+  const ways = [["kaizin_art"], ["kzn", "antin"]];
+  assert.deepEqual(S.otherTags(ways, ["painter"]), ways);
+  assert.deepEqual(S.otherTags(ways, ["painter", undefined, ""]), ways, "no names say nothing");
+  assert.deepEqual(S.otherTags(ways, ["Kaizin.Art"]), [], "another spelling of it");
+  assert.deepEqual(S.otherTags(ways, ["painter", "", "Antin"]), [], "linked to one of them");
+  assert.deepEqual(S.otherTags([["___"]], ["..."]), [["___"]], "no letters to compare");
+  assert.deepEqual(S.otherTags([], ["painter"]), []);
+  assert.equal(S.tagWords(["kaizin_art"]), "#kaizin_art");
+  assert.equal(S.tagWords(["a", "b", "c", "d"]), "#a #b +2");
+});

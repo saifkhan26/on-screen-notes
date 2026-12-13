@@ -701,15 +701,16 @@ async function smallPicture(desc, side) {
 }
 
 // Which slides hold this picture (five at most), how many copies there
-// are and how many have no artist's tag: `{ ok, found: [{ index, name }],
-// copies, untagged }`. `quiet` (as the pointer moves): never asks to
-// connect.
+// are, how many have no artist's tag and the artists' tags of the rest (a
+// list for each way they are tagged, the commonest first; none from an app
+// from before this): `{ ok, found: [{ index, name }], copies, untagged,
+// tags }`. `quiet` (as the pointer moves): never asks to connect.
 async function checkPicture(desc, quiet = true) {
   try {
     const pic = await smallPicture(desc, 512);
     const j = await appRequest("POST", "/v1/check", { headers: { "Content-Type": "image/jpeg" }, body: pic, quiet });
     const found = j.found || [];
-    return { ok: true, found, copies: Number.isInteger(j.copies) ? j.copies : found.length, untagged: j.untagged || 0 };
+    return { ok: true, found, copies: Number.isInteger(j.copies) ? j.copies : found.length, untagged: j.untagged || 0, tags: j.tags || [] };
   } catch (e) {
     return { ok: false, error: e?.message || String(e) };
   }

@@ -599,17 +599,16 @@
   // typed, `chip` is one's words (plain, then faint), `fill` what Tab puts
   // in the box, and `send` what is sent of one (or of what was typed): the
   // fields to add to the box's `msg`, and what the card says meanwhile.
-  const fold = (t) => String(t).toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
   const LISTS = {
     // The artists' tags the slides have, once something is typed.
     artist: {
       ask: "osn-artist-tags",
       offer(r, typed) {
-        const q = fold(typed.replace(/^[@#]+/, ""));
+        const q = S.fold(typed.replace(/^[@#]+/, ""));
         if (!q) return [];
-        const hits = (r.tags || []).filter((t) => fold(t.tag).includes(q));
+        const hits = (r.tags || []).filter((t) => S.fold(t.tag).includes(q));
         // Those it starts with first, each lot most used first.
-        return [...hits.filter((t) => fold(t.tag).startsWith(q)), ...hits.filter((t) => !fold(t.tag).startsWith(q))].slice(0, 5);
+        return [...hits.filter((t) => S.fold(t.tag).startsWith(q)), ...hits.filter((t) => !S.fold(t.tag).startsWith(q))].slice(0, 5);
       },
       chip: (t) => [`#${t.tag}`, ` ${t.objects}`],
       fill: (t) => t.tag,
@@ -955,13 +954,21 @@
   }
 
   // What a picture is known by → Promise of the slides with it (null:
-  // unknown); the list's `untagged`: how many copies have no artist's tag.
+  // unknown); the list's `untagged`: how many copies have no artist's tag,
+  // `tags`: those of the rest (as `osn-check` answers). Kept a minute: the
+  // slides and their tags change.
   const checked = new Map();
+  const CHECK_KEEP_MS = 60000;
+  function keepCheck(key, found) {
+    checked.set(key, found);
+    setTimeout(() => checked.get(key) === found && checked.delete(key), CHECK_KEEP_MS);
+  }
+  const slidesIn = (r) => Object.assign([...r.found], { untagged: r.untagged || 0, tags: r.tags || [] });
   function checkMedia(m) {
     const key = keyOf(m);
     if (!key || (m.kind === "video" && !m.el.poster)) return Promise.resolve(null);
     if (!checked.has(key)) {
-      checked.set(
+      keepCheck(
         key,
         (async () => {
           const r = await api.runtime.sendMessage({ type: "osn-check", desc: await describe(m, true) }).catch(() => null);
@@ -969,7 +976,7 @@
             checked.delete(key);
             return null;
           }
-          return Object.assign(r.found, { untagged: r.untagged || 0 });
+          return slidesIn(r);
         })(),
       );
     }
@@ -1028,15 +1035,17 @@
   // Send one picture, GIF or video; `record` records a video as it plays
   // whatever it is. `links`: posts asked for already in this lot (one
   // download brings all of a post's videos). `tagged`: with who posted it
-  // as a tag (the app spells it as the artist's tag it has). `slot`: to
-  // that number key's slide. `{ ok, message }` or `{ ok: false, error }`.
+  // as a tag (the app spells it as the artist's tag it has); `m.tags`: with
+  // these instead (its copy's: `withTags`). `slot`: to that number key's
+  // slide. `{ ok, message }` or `{ ok: false, error }`.
   async function sendOne(m, record = false, links = new Set(), tagged = false, id = "", slot = 0) {
     let d = await describe(m);
     if (slot) d = { ...d, slot };
     let after = "";
     let actions = [];
-    let artistless;
-    if (tagged) {
+    let artistless = false;
+    if (m.tags) d = { ...d, tags: [...(d.tags || []), ...m.tags] };
+    else if (tagged) {
       const t = await taggedBy(m, d);
       d = t.desc;
       after = t.note;
@@ -1482,13 +1491,27 @@
   };
 
   // Pictures left out as on a slide already: what the note adds of them
-  // (`tagged`), and its buttons — send them anyway, and tag their copies
-  // with no artist's tag with who posted each (done at once for "Send,
-  // tagged").
+  // (`tagged`), and its buttons — send them anyway (or tagged as their
+  // copies are, where this send would tag them otherwise), and tag their
+  // copies with no artist's tag with who posted each (done at once for
+  // "Send, tagged", but not where another copy names someone else).
   async function leftOut(skipped, mode, id, slot) {
     const again = [{ label: "Send those anyway", run: () => sendAll(skipped, mode, true, opId(), slot) }];
     const found = await Promise.all(skipped.map(onSlides));
-    const bare = skipped.filter((_, i) => found[i] && found[i].untagged);
+    const old = await Promise.all(
+      skipped.map(async (m, i) => {
+        if (!found[i] || !found[i].tags.length) return null;
+        const t = mode === "tagged" ? await taggedOrNull(m) : null;
+        return (await otherTags(found[i], t ? t.desc.author : ""))[0] || null;
+      }),
+    );
+    if (old.some(Boolean)) {
+      const as = old.map((tags) => tags && S.tagWords(tags));
+      const alike = as.every((a) => a && a === as[0]);
+      const list = skipped.map((m, i) => (old[i] ? withTags(m, old[i]) : m));
+      again.unshift({ label: alike ? `Send those as ${as[0]}` : "Send those, tagged as there", run: () => sendAll(list, old.every(Boolean) ? "send" : mode, true, opId(), slot) });
+    }
+    const bare = skipped.filter((_, i) => found[i] && found[i].untagged && !(mode === "tagged" && old[i]));
     let tagged = "";
     if (bare.length && mode === "tagged") {
       note(`Tagging the ${bare.length} already on your slides…`, "", [], bare.map(picOf), id);
@@ -1514,9 +1537,7 @@
   async function tagEach(list) {
     let n = 0;
     for (const m of list) {
-      // A post's pictures were described as found (some are gone since).
-      const d = m.desc || (await describe(m, true).catch(() => null));
-      const t = d && (await taggedOrNull(m, d));
+      const t = await taggedOrNull(m);
       if (!t) continue;
       const r = await tagCopiesOf(m, t);
       if (r.ok && r.tagged) n++;
@@ -1524,10 +1545,12 @@
     return n;
   }
 
-  // What "Send, tagged" would tag `m` (described as `d`) with, as
-  // `taggedBy` says; null when it would tag it with no one.
-  async function taggedOrNull(m, d) {
-    const t = await taggedBy(m, d).catch(() => null);
+  // What "Send, tagged" would tag `m` with, as `taggedBy` says; null when
+  // it would tag it with no one. `d`: `m` described, if it is already (a
+  // post's pictures were as they were found: some are gone since).
+  async function taggedOrNull(m, d = m.desc) {
+    if (!d) d = await describe(m, true).catch(() => null);
+    const t = d && (await taggedBy(m, d).catch(() => null));
     return t && (t.desc.tags || []).includes(t.desc.author) ? t : null;
   }
 
@@ -1538,6 +1561,39 @@
     // Asked again next time: its copies have a tag now.
     checked.delete(keyOf(m));
     return r || { ok: false, error: "Couldn't tag it" };
+  }
+
+  // ---- Its copies' tags, not the new one ---------------------------------
+
+  // `m` to be sent with `tags`, whoever posted it.
+  const withTags = (m, tags) => ({ ...m, tags });
+
+  // How a picture's copies (`found`, as `onSlides` says) are tagged, a list
+  // of artists' tags for each way, when none names `author` (who it would
+  // be tagged with now; "" for no one), nor a tag linked to it as the same
+  // artist. Else none.
+  async function otherTags(found, author) {
+    if (!found || !found.tags.length) return [];
+    if (!author) return found.tags;
+    const a = await artistsOf([author]);
+    const info = (a && a[author.toLowerCase()]) || {};
+    return S.otherTags(found.tags, [author, info.tag, ...(info.aliases || [])]);
+  }
+
+  // "@new and #old are the same artist": the app links them (its find and
+  // counts take them together from then on), and the picture can go on
+  // with the old tag.
+  function sameArtistAction(author, tag, sendOld, pics) {
+    return {
+      label: "Same artist",
+      run: async () => {
+        const id = opId();
+        note(`Linking @${author} to #${tag}…`, "", [], pics, id);
+        const r = await api.runtime.sendMessage({ type: "osn-link-artist", author, tag }).catch((e) => ({ ok: false, error: String(e?.message || e) }));
+        const ok = !!(r && r.ok);
+        note(ok ? r.message : (r && r.error) || "Couldn't link them", ok ? "ok" : "error", [sendOld, ...((ok && r.actions) || [])], pics, id);
+      },
+    };
   }
 
   // ---- Already on a slide? (before sending) ------------------------------
@@ -1573,28 +1629,39 @@
       return list;
     }
     const where = foundText(found[0]).replace(/^ · /, "");
-    const actions = [{ label: "Send it anyway", run: () => sendAll([m], mode, true, opId(), slot) }];
     const d = await describe(m, true).catch(() => null);
-    if (d) actions.push({ label: "Show it", msg: { type: "osn-look", desc: d }, answer: true, busy: "Showing it in On-Screen Notes…" });
-    // Its copies have no artist's tag: who posted it can go on them — at
-    // once for "Send, tagged", else from a button.
-    let done = "";
     const pics = [picOf(m)];
-    const t = d && found[0].untagged ? await taggedOrNull(m, d) : null;
-    if (t && mode === "tagged") {
+    const t = d && (mode === "tagged" || found[0].untagged) ? await taggedOrNull(m, d) : null;
+    // Its copies are tagged otherwise than this send would tag it: it can
+    // go with their tag, or the two names be linked as one artist.
+    const others = t ? await otherTags(found[0], t.desc.author) : [];
+    const now = mode === "tagged" && t ? t.desc.author : "";
+    const old = (now ? others : found[0].tags).slice(0, 2);
+    const actions = old.map((tags) => ({ label: `Send as ${S.tagWords(tags)}`, run: () => sendAll([withTags(m, tags)], "send", true, opId(), slot) }));
+    const asNow = old.length && now ? ` as #${now}` : "";
+    const same = asNow && old.length === 1 && old[0].length === 1 ? sameArtistAction(now, old[0][0], actions[0], pics) : null;
+    actions.push({ label: asNow ? `Send${asNow}` : "Send it anyway", run: () => sendAll([m], mode, true, opId(), slot) });
+    if (same) actions.push(same);
+    if (d) actions.push({ label: "Show it", msg: { type: "osn-look", desc: d }, answer: true, busy: "Showing it in On-Screen Notes…" });
+    // Copies with no artist's tag (and none that names someone else): who
+    // posted it can go on them — at once for "Send, tagged", else from a
+    // button.
+    const bare = t && found[0].untagged && !others.length;
+    let done = old.length ? `, tagged ${old.map(S.tagWords).join(" or ")}` : "";
+    if (bare && mode === "tagged") {
       note(`Already ${where} — tagging it #${t.desc.author} there…`, "", [], pics, id);
       const r = await tagCopiesOf(m, t);
       if (r.ok && r.tagged) {
         done = ` — tagged it #${r.tag} there`;
         actions.push(...t.actions);
       } else if (!r.ok) done = ` (${r.error})`;
-    } else if (t) {
+    } else if (bare) {
       actions.unshift(tagItAction(m, t, pics));
     }
     const kind = done.startsWith(" — tagged") ? "ok" : "error";
     if (dupMode === "ask") {
       sendAnyway = { key, until: Date.now() + 3000 };
-      note(`Already ${where}${done} — press again to send it anyway`, kind, actions, pics, id);
+      note(`Already ${where}${done} — press again to send it ${asNow ? asNow.trim() : "anyway"}`, kind, actions, pics, id);
     } else {
       note(`Not sent: it's ${where}${done}`, kind, actions, pics, id);
     }
@@ -1753,7 +1820,7 @@
       return;
     }
     const k = keyOf(m);
-    if (k) checked.set(k, Promise.resolve(Object.assign([...r.found], { untagged: r.untagged || 0 })));
+    if (k) keepCheck(k, Promise.resolve(slidesIn(r)));
     const showBtn = { label: `Show in app${keyHint("look")}`, msg: show, answer: true, busy: "Showing it in On-Screen Notes…" };
     if (!r.found.length) {
       const sends = [

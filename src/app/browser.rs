@@ -206,6 +206,31 @@ fn has_artist(shape: &Shape, artists: &HashSet<String>) -> bool {
     shape.tags().iter().any(|t| artists.contains(&crate::canvas::units::tag_key(t)))
 }
 
+/// The artists' tags (`artists`, `tag_key`s) on the copies of a picture,
+/// given each one's tags: a list for each way they are tagged, the one on
+/// most copies first (at most three), and how many copies have none.
+fn artists_on<'a>(copies: impl Iterator<Item = &'a [String]>, artists: &HashSet<String>) -> (Vec<Vec<String>>, usize) {
+    use crate::canvas::units::tag_key;
+    // The tags' keys in order, the tags as spelled, how many copies.
+    let mut ways: Vec<(Vec<String>, Vec<String>, usize)> = Vec::new();
+    let mut untagged = 0;
+    for tags in copies {
+        let tags: Vec<String> = tags.iter().filter(|t| artists.contains(&tag_key(t))).cloned().collect();
+        if tags.is_empty() {
+            untagged += 1;
+            continue;
+        }
+        let mut keys: Vec<String> = tags.iter().map(|t| tag_key(t)).collect();
+        keys.sort();
+        match ways.iter_mut().find(|w| w.0 == keys) {
+            Some(w) => w.2 += 1,
+            None => ways.push((keys, tags, 1)),
+        }
+    }
+    ways.sort_by_key(|w| std::cmp::Reverse(w.2));
+    (ways.into_iter().take(3).map(|w| w.1).collect(), untagged)
+}
+
 /// What `shape` is known by in the sources (`browser_link::shape_key`),
 /// the bytes of a picture kept in its slide hashed only once.
 fn key_of(shape: &Shape, cache: &mut HashMap<(usize, usize), String>) -> Option<String> {
@@ -397,7 +422,8 @@ impl OnScreenNotesApp {
     }
 
     /// Answer "already on a slide?": the slides holding a copy of each
-    /// picture asked about (at most five), once the slides' prints are in.
+    /// picture asked about (at most five) and the artists' tags on the
+    /// copies, once the slides' prints are in.
     fn answer_checks(&mut self) {
         if self.browser.checks.is_empty() {
             return;
@@ -410,12 +436,12 @@ impl OnScreenNotesApp {
         let artists = self.browser.artist_set().unwrap_or_default();
         for (print, reply, _) in std::mem::take(&mut self.browser.checks) {
             let copies: Vec<&PrintSpot> = list.iter().filter(|p| print.duplicate_of(&p.print)).collect();
-            let untagged = copies.iter().filter(|p| self.spot_shape(p).is_some_and(|s| !has_artist(s, &artists))).count();
+            let (tags, untagged) = artists_on(copies.iter().filter_map(|p| self.spot_shape(p)).map(Shape::tags), &artists);
             let mut slides: Vec<usize> = copies.iter().map(|p| p.slide).collect();
             slides.sort_unstable();
             slides.dedup();
             let slides = slides.into_iter().take(5).map(|s| (s, self.canvases.name(s).to_string())).collect();
-            let _ = reply.send(Copies { slides, copies: copies.len(), untagged });
+            let _ = reply.send(Copies { slides, copies: copies.len(), untagged, tags });
         }
     }
 
@@ -1497,7 +1523,7 @@ impl OnScreenNotesApp {
 
 #[cfg(test)]
 mod tests {
-    use super::known_tag;
+    use super::{artists_on, known_tag};
     use crate::canvas::TagCount;
 
     fn index(tags: &[&str]) -> Vec<TagCount> {
@@ -1517,5 +1543,20 @@ mod tests {
         assert_eq!(known_tag(&i, "AB").unwrap().tag, "ab");
         assert!(known_tag(&i, "nobody").is_none());
         assert!(known_tag(&i, "...").is_none());
+    }
+
+    #[test]
+    fn copies_say_how_they_are_tagged() {
+        let artists = ["kaizin_art", "kzn", "antin"].iter().map(|t| t.to_string()).collect();
+        let copies: Vec<Vec<String>> = [&["kzn"][..], &["hands"], &["Kaizin_Art", "hands", "antin"], &[], &["antin", "kaizin_art"]]
+            .iter()
+            .map(|tags| tags.iter().map(|t| t.to_string()).collect())
+            .collect();
+        let (ways, untagged) = artists_on(copies.iter().map(Vec::as_slice), &artists);
+        // The way on two copies first, whatever the order and case; what
+        // the picture shows ("hands") is no artist.
+        assert_eq!(ways, [vec!["Kaizin_Art".to_string(), "antin".to_string()], vec!["kzn".to_string()]]);
+        assert_eq!(untagged, 2);
+        assert_eq!(artists_on(std::iter::empty(), &artists), (Vec::new(), 0));
     }
 }

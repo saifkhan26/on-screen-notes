@@ -415,6 +415,26 @@
     return all.map((s) => [rank(s), s]).filter(([r]) => r < 4).sort((a, b) => a[0] - b[0]).slice(0, 8).map(([, s]) => s);
   }
 
+  // A tag's letters and digits alone, to compare it whatever its case,
+  // dots and dashes.
+  function fold(t) {
+    return String(t || "").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+  }
+
+  // "#kaizin_art", "#a #b", "#a #b +2": tags in a button or a note.
+  function tagWords(tags) {
+    const more = tags.length > 2 ? ` +${tags.length - 2}` : "";
+    return tags.slice(0, 2).map((t) => `#${t}`).join(" ") + more;
+  }
+
+  // How a picture's copies are tagged (`ways`: a list of artists' tags for
+  // each way) when none of them is by `names`, spelled one way or another
+  // (who it would be tagged with now); none when one is.
+  function otherTags(ways, names) {
+    const same = new Set(names.map(fold).filter(Boolean));
+    return ways.some((way) => way.some((t) => same.has(fold(t)))) ? [] : ways;
+  }
+
   function defaultKeys() {
     return Object.fromEntries(KEY_ACTIONS.map((a) => [a.id, a.key]));
   }
@@ -478,7 +498,7 @@
   const api = {
     biggerUrls, splitSrcset, largestFromSrcset, authorFromUrl, xPostFromHref, isIgUser, isXUser, bskyHandle, nameFromUrl,
     isFeedUrl, netscapeCookies, unwrapGoogle, authorFromLink, handleFromText, selectionText, creditIn,
-    KEY_ACTIONS, defaultKeys, mergeKeys, keyName, keyCombo, keyCheck, slideTitle, matchSlides,
+    KEY_ACTIONS, defaultKeys, mergeKeys, keyName, keyCombo, keyCheck, slideTitle, matchSlides, fold, tagWords, otherTags,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.OSNSites = api;

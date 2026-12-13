@@ -54,6 +54,11 @@ browsers (Manifest V3).
   *Tag it #handle*: who posted it goes on that copy (every copy without an
   artist's tag) instead of sending it again. *Send, tagged* does that by
   itself. Several at once: *Tag the 3 untagged*.
+  When the copy is tagged with someone else, the note says with whom and
+  lets you choose: *Send as #old* (the tag your copy has), *Send as #new*
+  (the same key again does that), or *Same artist*, which links the two
+  names so find and counts take them together. Several at once: *Send those
+  as #old*, or *Send those, tagged as there* when their tags differ.
 - **Screenshot an area**: `Alt+Shift+C` (or the right-click menu). The part
   under the pointer is outlined — the wheel picks a bigger or smaller one,
   a click takes it — or drag your own box (hold `Space` to move it while
