@@ -56,6 +56,9 @@ pub fn show(
     // off, where it is, and "Disconnect all" (set when clicked), in the
     // settings popup.
     services: (&mut bool, &str, &mut bool, &str, &mut bool),
+    // Where the data folder is, in the settings popup, and "Move…" (set
+    // when clicked); `None` hides the row.
+    data_folder: Option<(&str, &mut bool)>,
     // Set when the "Insert video / GIF" button is clicked.
     insert_media: &mut bool,
     // Set when the close button (the bar's last) is clicked.
@@ -182,6 +185,7 @@ pub fn show(
                         browser_link: services.2,
                         browser_status: services.3,
                         forget_browsers: services.4,
+                        data_folder,
                         keys,
                     };
                     interacted |= settings_btn(ui, settings);
@@ -1018,6 +1022,7 @@ struct Settings<'a> {
     browser_link: &'a mut bool,
     browser_status: &'a str,
     forget_browsers: &'a mut bool,
+    data_folder: Option<(&'a str, &'a mut bool)>,
     keys: &'a ParsedHotkeys,
 }
 
@@ -1097,6 +1102,14 @@ fn general_page(ui: &mut egui::Ui, s: Settings) {
         Some("Zoomed to show all of it, the same on any screen. Off, as you left it"),
         |ui| theme::switch(ui, s.fit_slides),
     );
+    if let Some((folder, move_it)) = s.data_folder {
+        theme::setting_row(ui, "Data folder", Some(folder), |ui| {
+            let tip = "Keep the slides, pictures and videos in another folder or on another drive. Asks before anything is moved";
+            if ui.button("Move…").on_hover_text(tip).clicked() {
+                *move_it = true;
+            }
+        });
+    }
 
     theme::section(ui, "Background");
     theme::setting_row(ui, "Opacity", Some("How much the canvas covers what is behind it"), |ui| {
@@ -1372,6 +1385,7 @@ mod tests {
             (&mut cfg.shape_snap, &mut cfg.smart_guides, &mut cfg.keep_proportions),
             (&mut cfg.beside_fit, &mut cfg.beside_side),
             (&mut cfg.picture_search, "Reading pictures: 12 of 340", &mut cfg.browser_link, "Listening on 127.0.0.1:47823 · connected: Firefox", &mut false),
+            Some((r"C:\Users\Someone\AppData\Roaming\OnScreenNotes\on-screen-notes\data", &mut false)),
             &mut insert,
             &mut quit,
             &mut filter,

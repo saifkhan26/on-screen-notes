@@ -15,7 +15,7 @@
 name        = "on-screen-notes"
 version     = "0.1.0"
 edition     = "2021"               # Rust 2021 edition: stable, widely supported by all our deps.
-rust-version = "1.88"              # Minimum supported Rust version (ort needs 1.88).
+rust-version = "1.89"              # Minimum supported Rust version (`File::try_lock`, 1.89).
 description = "Cross-platform pressure-sensitive on-screen pen-annotation overlay."
 license     = "MIT OR Apache-2.0"
 default-run = "on-screen-notes"
@@ -98,6 +98,8 @@ windows     = { version = "0.56", features = [
     # DwmSetWindowAttribute: Windows 11's rounded corners for our
     # borderless windows, which DWM leaves square unless asked.
     "Win32_Graphics_Dwm",
+    # GetDiskFreeSpaceExW: is there room to move the data folder there?
+    "Win32_Storage_FileSystem",
 ] }
 
 # tiny-skia = a small, pure-Rust 2D rasteriser. We use it to draw our

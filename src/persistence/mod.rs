@@ -11,6 +11,7 @@
 mod blobs;
 pub mod artist_tags;
 pub mod copy_ignores;
+pub mod location;
 pub mod paths;
 pub mod sources;
 pub mod tag_rejections;

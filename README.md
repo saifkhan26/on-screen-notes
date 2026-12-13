@@ -715,8 +715,36 @@ still, and draw with the mouse.
   platform's data dir: `%APPDATA%\OnScreenNotes\on-screen-notes\data\` on
   Windows, `~/.local/share/on-screen-notes/` on Linux,
   `~/Library/Application Support/dev.OnScreenNotes.on-screen-notes/` on
-  macOS. Setting the `OSN_DATA_DIR` environment variable points the app
-  at another folder instead.
+  macOS, unless you move it (below). Setting the `OSN_DATA_DIR`
+  environment variable points the app at another folder instead; that is
+  for scratch and test runs.
+
+### Moving the data folder
+
+Settings → General → **Data folder** → **Move…** keeps the slides,
+pictures and videos in another folder or on another drive. Pick a folder
+(in a drive or folder with other things in it, an `OnScreenNotes` folder
+is made), then confirm: only a click on **Move** starts it, no key does.
+
+- The app closes, copies everything, and compares every file with its
+  original, byte for byte. Only then is the new folder used. Cancelled,
+  failed or cut off part way, the slides stay where they were; moving to
+  the same folder again carries on.
+- The **old folder is never changed or deleted**. Once you have seen that
+  your slides are all there, delete it yourself to free the space.
+- Picking a folder that holds slides already opens those instead,
+  without copying anything.
+- When the folder is not there at the next start (its drive is
+  unplugged), the app says so and waits, rather than open with no slides.
+
+The folder in use is named in `data-folder.txt`, in
+`%APPDATA%\OnScreenNotes\on-screen-notes\config\` on Windows,
+`~/.config/on-screen-notes/` on Linux and
+`~/Library/Preferences/dev.OnScreenNotes.on-screen-notes/` on macOS.
+Deleting that file goes back to the default folder. The picture search
+models stay in the system's cache folder; they can be downloaded again.
+`OSN_HOME` names a scratch folder to stand in for both the default data
+folder and that one, to try a move without your own slides.
 
 ---
 
@@ -965,7 +993,7 @@ src/
 │   └── picker.rs     ─ window-pick helpers
 ├── interaction/      ─ keyboard / mouse dispatch
 ├── media/            ─ video / GIF playback, import, ffmpeg discovery
-├── persistence/      ─ canvas + config load/save (`OSN_DATA_DIR` redirects it)
+├── persistence/      ─ canvas + config load/save, where the data folder is
 ├── platform/         ─ OS-specific window tweaks
 ├── recording.rs      ─ frame capture, GIF / MP4 encode
 ├── screenshot/       ─ xcap composite + PNG write

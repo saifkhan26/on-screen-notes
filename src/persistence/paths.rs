@@ -1,12 +1,12 @@
 //! Cross-platform path resolution.
 //!
-//! `directories::ProjectDirs` returns the right OS-specific config / data
-//! folder for our app:
-//!   * Windows  → `%APPDATA%\com.onscreennotes.OnScreenNotes\`
-//!   * macOS    → `~/Library/Application Support/com.onscreennotes.OnScreenNotes/`
-//!   * Linux    → `$XDG_CONFIG_HOME/on-screen-notes/`  (defaults to `~/.config/…`)
+//! The data folder is the OS's usual one for our app
+//! (`directories::ProjectDirs`):
+//!   * Windows  → `%APPDATA%\OnScreenNotes\on-screen-notes\data\`
+//!   * macOS    → `~/Library/Application Support/dev.OnScreenNotes.on-screen-notes/`
+//!   * Linux    → `~/.local/share/on-screen-notes/`
 //!
-//! These are the conventions OS vendors expect us to follow.
+//! unless the user moved it (`location`).
 
 use crate::error::{anyhow, Result};
 use std::path::PathBuf;
@@ -24,12 +24,15 @@ pub fn data_dir() -> Result<PathBuf> {
         std::fs::create_dir_all(&dir)?;
         return Ok(dir);
     }
-    // ProjectDirs uses a "qualifier.organization.application" tuple to derive
-    // a stable path. Pick a unique qualifier so we don't clash with another
-    // app of the same name.
-    let dirs = directories::ProjectDirs::from("dev", "OnScreenNotes", "on-screen-notes")
-        .ok_or_else(|| anyhow!("could not determine user config directory"))?;
-    let dir = dirs.data_dir().to_path_buf();
+    // The folder the user moved the slides to. Never made here: if it is
+    // gone, so is its drive, and an empty one would look like lost slides.
+    if let Some(dir) = super::location::chosen() {
+        if !dir.is_dir() {
+            return Err(anyhow!("the data folder {} is not there", dir.display()));
+        }
+        return Ok(dir.clone());
+    }
+    let dir = super::location::default_dir()?;
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }
