@@ -22,6 +22,7 @@
     kbd { font: 12px ui-monospace, monospace; border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
     table { width: 100%; border-collapse: collapse; margin: 6px 0 10px; }
     td { padding: 5px 0; border-top: 1px solid var(--line); vertical-align: middle; }
+    #slide-keys select { max-width: 300px; }
     td.key { text-align: right; white-space: nowrap; padding-left: 12px; }
     button.key { min-width: 150px; font: 12px ui-monospace, monospace; }
     button.key.none { color: var(--muted); }
@@ -61,6 +62,9 @@
     <p class="muted">They work on web pages. Click one to change it, then press the new keys — <kbd>Esc</kbd> keeps the old one, <kbd>Backspace</kbd> takes it off. Keys with <kbd>Alt</kbd> or <kbd>Ctrl</kbd> work anywhere on a page; a plain key only while you aren't typing.</p>
     <table id="keys"></table>
     <p class="muted" id="keys-note"></p>
+    <label>Number keys</label>
+    <p class="muted">Each sends what's under the pointer to a slide of its own, tagged with who posted it, whatever slide is open in the app. A key with no slide asks for one the first time.</p>
+    <table id="slide-keys"></table>
     <div class="row">
       <button id="keys-reset">Back to the defaults</button>
       <button id="shortcuts">Browser shortcuts…</button>

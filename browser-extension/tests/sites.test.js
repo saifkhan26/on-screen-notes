@@ -206,3 +206,23 @@ test("file names from addresses", () => {
   assert.equal(S.nameFromUrl("blob:https://e.com/123"), "");
   assert.equal(S.nameFromUrl("https://e.com/"), "");
 });
+
+test("number keys: one per slide, all sending tagged", () => {
+  const keys = S.KEY_ACTIONS.filter((a) => a.slot);
+  assert.deepEqual(keys.map((a) => a.slot), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  assert.ok(keys.every((a) => a.mode === "tagged" && a.where === "pointer"));
+  const press = (code) => S.keyCombo({ code, altKey: true, shiftKey: true });
+  assert.deepEqual(keys.map((a) => a.key), keys.map((a) => press(`Digit${a.slot}`)));
+});
+
+test("slides are offered by number or name", () => {
+  const all = ["", "hands", "poses 1", "Old hands", ...Array(10).fill("")].map((name, index) => ({ index, name }));
+  const numbers = (typed) => S.matchSlides(all, [all[3], all[0]], typed).map((s) => s.index + 1);
+  assert.deepEqual(numbers(""), [4, 1], "the last visited until something is typed");
+  assert.deepEqual(numbers("hands"), [2, 4], "names that start with it first");
+  assert.deepEqual(numbers("1"), [1, 3, 10, 11, 12, 13, 14], "that slide, names with it, then numbers that start with it");
+  assert.deepEqual(numbers("Slide 14"), [14]);
+  assert.deepEqual(numbers("nothing"), []);
+  assert.equal(S.slideTitle(all[1]), "Slide 2 · hands");
+  assert.equal(S.slideTitle(all[0]), "Slide 1");
+});

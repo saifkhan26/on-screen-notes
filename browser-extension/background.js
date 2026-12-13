@@ -30,6 +30,8 @@ const ACTIONS = [
 ];
 // Slides offered to send to, besides "the open one".
 const SLIDE_ITEMS = 10;
+// Number keys that each send to a slide of their own.
+const SLOTS = 9;
 
 function setupMenus() {
   Promise.resolve(api.contextMenus.removeAll())
@@ -48,6 +50,9 @@ function setupMenus() {
       for (let k = 0; k < SLIDE_ITEMS; k++) {
         api.contextMenus.create({ id: `osn-slide-${k}`, parentId: "osn-slides", type: "radio", title: "…", visible: false, contexts: ["all"] });
       }
+      api.contextMenus.create({ id: "osn-keys-sep", parentId: "osn-slides", type: "separator", contexts: ["all"] });
+      api.contextMenus.create({ id: "osn-slots", parentId: "osn-slides", title: "Number keys", contexts: ["all"] });
+      for (let n = 1; n <= SLOTS; n++) api.contextMenus.create({ id: `osn-slot-${n}`, parentId: "osn-slots", title: `${n}: not set…`, contexts: ["all"] });
       api.contextMenus.create({ id: "osn-tags", title: "Tags for what you send…", contexts: ["all"] });
       // Only while "Find artist" is looking a picture up.
       api.contextMenus.create({ id: "osn-lens-tag", title: "Tag as the artist → On-Screen Notes", contexts: ["link", "selection"], visible: false });
@@ -73,6 +78,7 @@ api.contextMenus.onClicked.addListener((info, tab) => {
   else if (id === "osn-tags") askTags(tab);
   else if (id === "osn-lens-tag") tagFromMenu(info, tab);
   else if (id.startsWith("osn-slide-")) pickSlide(id);
+  else if (id.startsWith("osn-slot-")) askSlot(tab, Number(id.slice("osn-slot-".length)));
 });
 
 // The browser's own shortcuts (set in its settings, none by default):
@@ -87,7 +93,7 @@ api.commands.onCommand.addListener(async (command, tab) => {
 function keyAction(id, tab) {
   const action = globalThis.OSNSites.KEY_ACTIONS.find((a) => a.id === id);
   if (!action) return;
-  if (action.where === "pointer") sendHovered(tab, action.mode);
+  if (action.where === "pointer") sendHovered(tab, action.mode, action.slot);
   else if (action.where === "link") tagHovered(tab);
   else if (action.where === "who") whoAt(tab, 0, false);
   else if (action.where === "text") sendSelected(tab, {});
@@ -217,6 +223,27 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     artistTags().then(sendResponse);
     return true;
   }
+  if (msg.type === "osn-target") {
+    targetState(msg.slot || 0).then(sendResponse);
+    return true;
+  }
+  if (msg.type === "osn-slides") {
+    slideList().then(sendResponse);
+    return true;
+  }
+  if (msg.type === "osn-set-slot") {
+    setSlot(msg.slot, msg.slide, msg.by).then(sendResponse);
+    return true;
+  }
+  if (msg.type === "osn-ask-slot") {
+    if (sender.tab) askSlot(sender.tab, msg.slot);
+    return;
+  }
+  if (msg.type === "osn-send-to-open") {
+    api.storage.local.set({ target: null }).then(refreshSlides);
+    if (sender.tab) toast(sender.tab, "What you send goes to the open slide again", "ok");
+    return;
+  }
   if (msg.type === "osn-tag-typed") {
     tagTyped(msg.items || [], msg.author).then(sendResponse);
     return true;
@@ -308,10 +335,10 @@ async function whoAt(tab, frameId, click) {
 }
 
 // A key: act on what is under the pointer (`mode` as content.js's
-// `sendAll` takes it).
-async function sendHovered(tab, mode = "send") {
+// `sendAll` takes it), for the open slide or number key `slot`'s.
+async function sendHovered(tab, mode = "send", slot = 0) {
   if (!(await ensureContent(tab))) return;
-  const answer = await api.tabs.sendMessage(tab.id, { type: "osn-send-hovered", mode }, { frameId: 0 }).catch(() => null);
+  const answer = await api.tabs.sendMessage(tab.id, { type: "osn-send-hovered", mode, slot }, { frameId: 0 }).catch(() => null);
   if (answer && answer.none) {
     toast(tab, answer.frame ? "That's inside an embedded player — right-click it instead" : "Nothing to send under the pointer — point at a picture, GIF or video", "error");
   }
@@ -361,25 +388,27 @@ async function askTags(tab) {
   toast(tab, tags ? `Everything you send now gets ${tagList(tags)}` : "Nothing you send gets tags now", "ok");
 }
 
-let slideOffer = []; // [{ index, name }] as the menu shows them
+let slideOffer = []; // [{ index, name, locked }] as the menu shows them
 
-function slideTitle(s) {
-  return `Slide ${s.index + 1}${s.name ? ` · ${s.name}` : ""}`;
+const slideTitle = (s) => globalThis.OSNSites.slideTitle(s);
+
+// The app's slides: `{ ok, active, slides, all }` — `slides` the ones to
+// offer first (an app from before this gives only those).
+async function slideList() {
+  try {
+    const j = await appRequest("GET", "/v1/slides", { quiet: true });
+    return { ok: true, active: j.active, slides: j.slides || [], all: j.all || j.slides || [] };
+  } catch (e) {
+    return { ok: false, slides: [], all: [], error: e?.message || String(e) };
+  }
 }
 
 async function refreshSlides() {
-  let list = null;
-  try {
-    const { port, token } = await settings();
-    if (token) {
-      const r = await fetch(`http://127.0.0.1:${port}/v1/slides`, { headers: { "X-OSN": "1", "X-OSN-Token": token } });
-      if (r.ok) list = await r.json();
-    }
-  } catch {
-    /* the app isn't running: the menu keeps what it had */
-  }
-  if (list) slideOffer = list.slides || [];
-  const { target } = await api.storage.local.get({ target: null });
+  // With the app not running, the menu keeps what it had.
+  const got = await slideList();
+  const list = got.ok ? got : null;
+  if (list) slideOffer = list.slides;
+  const { target, slots } = await api.storage.local.get({ target: null, slots: {} });
   const update = (id, props) => Promise.resolve(api.contextMenus.update(id, props)).catch(() => {});
   for (let k = 0; k < SLIDE_ITEMS; k++) {
     const s = slideOffer[k];
@@ -387,11 +416,12 @@ async function refreshSlides() {
       update(`osn-slide-${k}`, { visible: false });
       continue;
     }
-    const open = list && s.index === list.active ? " (open now)" : "";
+    const open = (list && s.index === list.active ? " (open now)" : "") + (s.locked ? " (locked)" : "");
     update(`osn-slide-${k}`, { visible: true, title: slideTitle(s) + open, checked: !!target && target.index === s.index && target.name === s.name });
   }
   update("osn-slide-open", { checked: !target });
   update("osn-slides", { title: target ? `Send to: ${slideTitle(target)}` : "Send to: the open slide" });
+  for (let n = 1; n <= SLOTS; n++) update(`osn-slot-${n}`, { title: slots[n] ? `${n}: ${slideTitle(slots[n])}` : `${n}: not set…` });
 }
 
 async function pickSlide(id) {
@@ -401,16 +431,79 @@ async function pickSlide(id) {
   refreshSlides();
 }
 
-// The headers that carry the tags and the slide asked for.
-async function extras(desc) {
-  const { target } = await api.storage.local.get({ target: null });
-  const tags = [await sendTags(), ...(desc.tags || [])].join(" ").trim();
-  const h = {};
-  if (tags) h["X-OSN-Tags"] = enc(tags);
-  if (target) {
-    h["X-OSN-Slide"] = String(target.index);
-    h["X-OSN-Slide-Name"] = enc(target.name);
+// The slide things go to, `{ index, name }`: number key `slot`'s, or with
+// none the one picked under "Send to"; null for the open one (or a key
+// with no slide yet).
+async function slideFor(slot) {
+  const { target, slots } = await api.storage.local.get({ target: null, slots: {} });
+  return (slot ? slots[slot] : target) || null;
+}
+
+function slideHeaders(to) {
+  return to ? { "X-OSN-Slide": String(to.index), "X-OSN-Slide-Name": enc(to.name) } : {};
+}
+
+// Number key `slot` sends to `slide` from now on (to none for null). `by`:
+// the card it was picked on, for the send that waits for it there.
+async function setSlot(slot, slide, by = "") {
+  const { slots } = await api.storage.local.get({ slots: {} });
+  if (slide) slots[slot] = { index: slide.index, name: slide.name || "", by };
+  else delete slots[slot];
+  await api.storage.local.set({ slots });
+  refreshSlides();
+  return { ok: true, message: slide ? `Number key ${slot} sends to ${slideTitle(slide)} now` : `Number key ${slot} has no slide now` };
+}
+
+// Ask on the page which slide number key `slot` sends to.
+async function askSlot(tab, slot) {
+  if (!(await ensureContent(tab))) return;
+  await api.tabs.sendMessage(tab.id, { type: "osn-ask-slot", slot }, { frameId: 0 }).catch(() => {});
+}
+
+// Whether the slide a send is for takes it, asked before anything is
+// fetched or recorded: `{ ok }`, or `{ ok: false, error }` with `unset` (the
+// number key has no slide), `locked` or `gone`. What can't be told here
+// (the app isn't running, or is from before this) the send itself says.
+async function targetState(slot) {
+  const to = await slideFor(slot);
+  if (slot && !to) return { ok: false, unset: true, error: `Number key ${slot} has no slide yet` };
+  try {
+    const { port, token } = await settings();
+    if (!token) return { ok: true };
+    const r = await fetch(`http://127.0.0.1:${port}/v1/target`, { headers: { "X-OSN": "1", "X-OSN-Token": token, ...slideHeaders(to) } });
+    const j = await r.json();
+    if (j.locked || j.gone) return { ok: false, locked: !!j.locked, gone: !!j.gone, error: refusal(j) };
+    // Moved or named since it was picked: kept as it is now.
+    const now = r.ok && to && j.slide;
+    if (now && (now.index !== to.index || now.name !== to.name)) {
+      const slide = { ...to, index: now.index, name: now.name };
+      if (slot) {
+        const { slots } = await api.storage.local.get({ slots: {} });
+        await api.storage.local.set({ slots: { ...slots, [slot]: slide } });
+      } else await api.storage.local.set({ target: slide });
+    }
+  } catch {
+    /* the send says */
   }
+  return { ok: true };
+}
+
+// Why the app turned something down (its answer `j`), when it is about
+// the slide; "" otherwise.
+function refusal(j) {
+  if (j.locked) return `${j.slide ? slideTitle(j.slide) : "That slide"} is locked — unlock it in On-Screen Notes to send there`;
+  if (j.gone) return `${String(j.error).replace(/^s/, "S")} in On-Screen Notes — pick another under Send to`;
+  return "";
+}
+
+// The headers that carry the tags and the slide asked for (`desc.slot`: a
+// number key's).
+async function extras(desc) {
+  const target = await slideFor(desc.slot);
+  if (desc.slot && !target) throw new Error(`Number key ${desc.slot} has no slide yet`);
+  const tags = [await sendTags(), ...(desc.tags || [])].join(" ").trim();
+  const h = slideHeaders(target);
+  if (tags) h["X-OSN-Tags"] = enc(tags);
   return { headers: h, tags, target };
 }
 
@@ -1029,7 +1122,7 @@ async function sendLink(desc, link, tab) {
     const j = await r.json().catch(() => ({}));
     if (r.ok) return { ok: true, message: `Downloading the video in On-Screen Notes — it lands${x.target ? ` on ${slideTitle(x.target)}` : " on the slide"} when done` };
     if (j.error === "ytdlp") return { ok: false, fallback: true, error: "yt-dlp isn't installed" };
-    throw new Error(`On-Screen Notes turned it down: ${j.error || r.status}`);
+    throw new Error(refusal(j) || `On-Screen Notes turned it down: ${j.error || r.status}`);
   } catch (e) {
     return { ok: false, error: e?.message || String(e) };
   }
@@ -1059,7 +1152,7 @@ async function send(desc, tab, blob = null) {
       r = await post(file, desc, token, port, x.headers);
     }
     const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(`On-Screen Notes turned it down: ${j.error || r.status}`);
+    if (!r.ok) throw new Error(refusal(j) || `On-Screen Notes turned it down: ${j.error || r.status}`);
     const who = desc.author && !x.tags ? ` — posted by @${desc.author}` : "";
     const grab = file.grabbed ? " (as shown on screen: the site would not hand over the file)" : "";
     refreshSlides();
@@ -1129,7 +1222,7 @@ async function appRequest(method, path, { headers = {}, body = undefined, blob =
   }
   if (!r.ok) {
     const j = await r.json().catch(() => ({}));
-    throw new Error(j.error || `On-Screen Notes answered ${r.status}`);
+    throw new Error(refusal(j) || j.error || `On-Screen Notes answered ${r.status}`);
   }
   return blob ? r.blob() : r.json();
 }

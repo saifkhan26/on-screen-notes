@@ -101,6 +101,33 @@
     },
     "same-artist": {
       "description": "Same as the last artist (Find artist)"
+    },
+    "slide-1": {
+      "description": "Send what's under the pointer to number key 1's slide, tagged with who posted it"
+    },
+    "slide-2": {
+      "description": "Send what's under the pointer to number key 2's slide, tagged with who posted it"
+    },
+    "slide-3": {
+      "description": "Send what's under the pointer to number key 3's slide, tagged with who posted it"
+    },
+    "slide-4": {
+      "description": "Send what's under the pointer to number key 4's slide, tagged with who posted it"
+    },
+    "slide-5": {
+      "description": "Send what's under the pointer to number key 5's slide, tagged with who posted it"
+    },
+    "slide-6": {
+      "description": "Send what's under the pointer to number key 6's slide, tagged with who posted it"
+    },
+    "slide-7": {
+      "description": "Send what's under the pointer to number key 7's slide, tagged with who posted it"
+    },
+    "slide-8": {
+      "description": "Send what's under the pointer to number key 8's slide, tagged with who posted it"
+    },
+    "slide-9": {
+      "description": "Send what's under the pointer to number key 9's slide, tagged with who posted it"
     }
   },
   "options_ui": {

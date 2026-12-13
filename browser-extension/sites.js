@@ -359,6 +359,8 @@
   // default, empty for none.
   // "who": the artist of what is under the pointer (a post, a link to
   // them, their page); "text": the highlighted text.
+  // "slide-1" … "slide-9", the number keys: to the slide that has that
+  // number (`slots` in storage), whatever "Send to" says.
   const KEY_ACTIONS = [
     { id: "send", label: "Send what's under the pointer", where: "pointer", mode: "send", key: "Alt+Shift+D" },
     { id: "send-tagged", label: "Send what's under the pointer, tagged with who posted it", where: "pointer", mode: "tagged", key: "Alt+Shift+F" },
@@ -380,7 +382,38 @@
     // link under the pointer.
     { id: "tag-artist", label: "Tag as the artist (Find artist): the highlighted name, or the link under the pointer", where: "link", key: "Alt+Shift+T" },
     { id: "same-artist", label: "Same as the last artist (Find artist)", where: "page", key: "" },
+    ...Array.from({ length: 9 }, (_, i) => ({
+      id: `slide-${i + 1}`,
+      label: `Send what's under the pointer to number key ${i + 1}'s slide, tagged with who posted it`,
+      where: "pointer",
+      mode: "tagged",
+      slot: i + 1,
+      key: `Alt+Shift+${i + 1}`,
+    })),
   ];
+
+  // ---- Slides ---------------------------------------------------------
+
+  // A slide (`{ index, name }`) as the app calls it: "Slide 14 · hands".
+  function slideTitle(s) {
+    return `Slide ${s.index + 1}${s.name ? ` · ${s.name}` : ""}`;
+  }
+
+  // The slides to offer for what was typed, eight at most: by number or
+  // name — the number itself first, then names that start with it. With
+  // nothing typed, `recent` (the open one, then the last visited).
+  function matchSlides(all, recent, typed) {
+    const q = String(typed || "").trim().toLowerCase().replace(/^slide\s+(?=\d)/, "");
+    if (!q) return recent.slice(0, 8);
+    const rank = (s) => {
+      const name = (s.name || "").toLowerCase();
+      if (String(s.index + 1) === q) return 0;
+      if (name.startsWith(q)) return 1;
+      if (name.includes(q)) return 2;
+      return String(s.index + 1).startsWith(q) ? 3 : 4;
+    };
+    return all.map((s) => [rank(s), s]).filter(([r]) => r < 4).sort((a, b) => a[0] - b[0]).slice(0, 8).map(([, s]) => s);
+  }
 
   function defaultKeys() {
     return Object.fromEntries(KEY_ACTIONS.map((a) => [a.id, a.key]));
@@ -445,7 +478,7 @@
   const api = {
     biggerUrls, splitSrcset, largestFromSrcset, authorFromUrl, xPostFromHref, isIgUser, isXUser, bskyHandle, nameFromUrl,
     isFeedUrl, netscapeCookies, unwrapGoogle, authorFromLink, handleFromText, selectionText, creditIn,
-    KEY_ACTIONS, defaultKeys, mergeKeys, keyName, keyCombo, keyCheck,
+    KEY_ACTIONS, defaultKeys, mergeKeys, keyName, keyCombo, keyCheck, slideTitle, matchSlides,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.OSNSites = api;

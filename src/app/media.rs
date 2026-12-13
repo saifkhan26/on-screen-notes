@@ -52,8 +52,8 @@ impl OnScreenNotesApp {
         let mut job = crate::media::import::ImportJob::start(path, at);
         // Decided now, not when it lands: several files dropped with
         // nothing selected must not line up behind the first one in
-        // (which is selected once in). Any box with a size asks.
-        job.beside = self.beside_selection([0.0, 0.0, 1.0, 1.0]).is_some();
+        // (which is selected once in).
+        job.beside = self.selected_anchor().is_some();
         self.toast = Some((format!("Inserting {}…", job.file_name()), Instant::now()));
         self.media_imports.push(job);
     }
@@ -157,14 +157,14 @@ impl OnScreenNotesApp {
             let from_browser = self.browser.sent(&path);
             match result {
                 Ok(imported) if from_browser => {
-                    self.insert_sent(&path, imported, &name, beside, canvas_rect, ctx.pixels_per_point(), None);
+                    self.insert_sent(&path, imported, &name, canvas_rect, ctx.pixels_per_point(), None);
                     continue;
                 }
                 Ok(_) if self.canvases.is_locked(self.canvases.active_index()) => {
                     self.toast = Some((format!("Not inserted: this slide is locked — {} unlocks it", self.lock_key()), Instant::now()));
                 }
                 Ok(imported) => {
-                    self.insert_media(imported, at, beside, canvas_rect, ctx.pixels_per_point(), Vec::new());
+                    self.insert_media(imported, at, beside, canvas_rect, ctx.pixels_per_point());
                     self.toast = Some((format!("Inserted {name}"), Instant::now()));
                 }
                 Err(ImportError::NeedsFfmpeg) => {
@@ -403,8 +403,6 @@ impl OnScreenNotesApp {
     /// or video at its size (`beside_selection`) — and select it (a
     /// video's playback bar then shows). Several dropped at once beside
     /// one each go beside the one in before them.
-    /// With `tags` on it from the start (sent from the browser with them).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn insert_media(
         &mut self,
         imported: crate::media::import::Imported,
@@ -412,14 +410,13 @@ impl OnScreenNotesApp {
         beside: bool,
         canvas_rect: egui::Rect,
         pixels_per_point: f32,
-        tags: Vec<String>,
     ) {
         let (pan, zoom) = {
             let c = self.canvases.active();
             (c.pan, c.zoom.max(1e-3))
         };
-        let mut shape = media_shape(imported, at, pan, zoom, canvas_rect, pixels_per_point, tags);
-        if let Some((a, b)) = beside.then(|| self.beside_selection(crate::canvas::canvas::shape_bounds(&shape))).flatten() {
+        let mut shape = media_shape(imported, at, pan, zoom, canvas_rect, pixels_per_point, Vec::new());
+        if let Some((a, b)) = beside.then(|| self.beside_selection(crate::canvas::canvas::shape_bounds(&shape), canvas_rect)).flatten() {
             shape.transform(a, b);
         }
         self.insert_and_select(Vec::new(), vec![shape], [0.0, 0.0]);

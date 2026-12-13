@@ -58,11 +58,9 @@ impl OnScreenNotesApp {
             // A slide still opening keeps no selection. A locked one does:
             // the Select tool only picks there (`view_only`), and only what
             // changes nothing is offered for what it picked.
-            self.ws.tool.select.sync(
-                self.ws.tool.kind == crate::tools::ToolKind::Select && self.canvases.opening().is_none(),
-                self.canvases.active_index(),
-                self.canvases.active(),
-            );
+            let selecting = self.ws.tool.kind == crate::tools::ToolKind::Select && self.canvases.opening().is_none();
+            self.keep_landing(selecting);
+            self.ws.tool.select.sync(selecting, self.canvases.active_index(), self.canvases.active());
             self.ws.tool.select.view_only = !self.canvases.active_editable();
             self.ws.tool.lasso.sync(self.ws.tool.kind, self.canvases.active_index());
             // Pins are picked with the Select tool: leaving it lets go of
@@ -120,7 +118,7 @@ impl OnScreenNotesApp {
                     &mut self.config.accent,
                     &mut self.config.fit_on_slide_change,
                     (&mut self.config.shape_snap, &mut self.config.smart_guides, &mut self.config.keep_proportions),
-                    (&mut self.config.beside_fit, &mut self.config.beside_side),
+                    (&mut self.config.beside_fit, &mut self.config.beside_side, &mut self.config.beside_wrap),
                     (&mut self.config.picture_search, picture_status.as_str(), &mut self.config.browser_link, browser_status.as_str(), &mut forget_browsers),
                     data_folder.as_deref().map(|d| (d, &mut move_data)),
                     &mut insert_media,

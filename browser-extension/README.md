@@ -89,6 +89,20 @@ browsers (Manifest V3).
   keyboard to it.
 - **Send to** (right-click menu): the open slide, or one of the last visited —
   everything goes there until you change it back.
+- **Number keys**, for filling several slides at once: `Alt+Shift+1` … `9` each
+  send what's under the pointer to a slide of their own, tagged with who posted
+  it, whatever slide is open and whatever *Send to* says. The first time, a key
+  asks which slide it is for (type a number or a name, or click one) and then
+  sends the picture there. Change it under *Send to → Number keys* or in the
+  options. A slide that moved is found by its name; one that is gone is asked
+  about again.
+- **Where it lands**: beside the picture selected on that slide, else beside the
+  last one sent there or selected before you left it — so each slide's row goes
+  on by itself, open or not, and wraps at the edge of the view. Esc or a click on
+  nothing in the app lets go of the place: the next one lands mid-view. The app
+  remembers these places until it is closed.
+- **A locked slide** takes nothing: the note says which slide is locked, before
+  anything is fetched or recorded, with *Try again* for once you unlocked it.
 - **Tags for what you send…** (right-click menu): type some tags once; everything
   you send gets them until you clear them.
 - **Who posted it**: on X, Instagram, Bluesky, DeviantArt, Tumblr and

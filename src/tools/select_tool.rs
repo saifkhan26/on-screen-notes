@@ -146,9 +146,44 @@ pub struct SelectState {
     /// Which canvas / layer / object counts `sel` was made against. Its
     /// indices mean nothing once any of these change.
     bound: (usize, usize, usize, usize),
+    /// Esc, or a press on nothing, let go of the selection (or of none):
+    /// see `let_go`.
+    released: bool,
 }
 
 impl SelectState {
+    /// What the next `sync` with these drops only because the window goes
+    /// elsewhere — another tool, slide or layer: the slide and layer the
+    /// selection is on, as the app may remember it. `None` when nothing
+    /// is dropped, or the objects there changed under it (`canvas` gives
+    /// a slide by number).
+    pub fn leaving<'a>(&self, tool_active: bool, canvas_idx: usize, canvas: impl Fn(usize) -> Option<&'a Canvas>) -> Option<(usize, usize)> {
+        if self.sel.is_empty() {
+            return None;
+        }
+        let (slide, li, ..) = self.bound;
+        let was = canvas(slide)?;
+        let now = canvas(canvas_idx).map(|c| Self::binding(canvas_idx, c));
+        if tool_active && now == Some(self.bound) {
+            return None;
+        }
+        let there = was.layers.get(li).map(|l| (slide, li, l.strokes.len(), l.shapes.len()));
+        (there == Some(self.bound)).then_some((slide, li))
+    }
+
+    /// The layer of slide `idx` (`canvas`) something is selected on now,
+    /// if it is there.
+    pub fn picked_on(&self, idx: usize, canvas: &Canvas) -> Option<usize> {
+        (!self.sel.is_empty() && Self::binding(idx, canvas) == self.bound).then_some(self.bound.1)
+    }
+
+    /// Whether the user let go of everything on purpose (Esc, a click on
+    /// nothing) since this was last asked. Not yet while a box is drawn:
+    /// it may pick something.
+    pub fn let_go(&mut self) -> bool {
+        self.gesture.is_none() && std::mem::take(&mut self.released) && self.sel.is_empty()
+    }
+
     /// Called once per frame before input is dispatched. Drops the
     /// selection when the Select tool is not active, or when the canvas,
     /// the active layer or the number of objects on it changed since the
@@ -217,6 +252,7 @@ impl SelectState {
         self.guides = None;
         if self.gesture.take().is_none() {
             self.sel.clear();
+            self.released = true;
         }
     }
 
@@ -676,7 +712,10 @@ impl SelectState {
         self.gesture = Some(match self.grab_at(p, canvas, picked) {
             Some(click_target) => Gesture::Grab { click_target },
             None => {
-                if !self.shift { self.sel.clear(); }
+                if !self.shift {
+                    self.sel.clear();
+                    self.released = true;
+                }
                 Gesture::Marquee { start: p, cur: p, click_target: picked }
             }
         });
@@ -761,12 +800,18 @@ impl SelectState {
             //    click that does not travel (resolved in `end`); a drag
             //    from it draws the marquee.
             Some(target) => {
-                if !self.shift { self.sel.clear(); }
+                if !self.shift {
+                    self.sel.clear();
+                    self.released = true;
+                }
                 self.gesture = Some(Gesture::Marquee { start: p, cur: p, click_target: Some(target) });
             }
             // 7) Nothing at all.
             None => {
-                if !self.shift { self.sel.clear(); }
+                if !self.shift {
+                    self.sel.clear();
+                    self.released = true;
+                }
                 self.gesture = Some(Gesture::Marquee { start: p, cur: p, click_target: None });
             }
         }
@@ -1013,6 +1058,40 @@ mod tests {
         assert_eq!(left_after(true, false), (300.0, 1), "lined up, one guide");
         assert_eq!(left_after(true, true), (297.0, 0), "Alt: where it was let go");
         assert_eq!(left_after(false, false), (297.0, 0), "switched off");
+    }
+
+    #[test]
+    fn a_selection_left_by_going_elsewhere_is_told_from_one_let_go_of() {
+        let slides = [canvas(), Canvas::default()];
+        let mut c = slides[0].clone();
+        let mut t = tool(&c);
+        let at = |i: usize| slides.get(i);
+        assert_eq!(t.leaving(false, 0, at), None, "nothing selected");
+        click(&mut t, &mut c, [350.0, 300.0]);
+        assert_eq!(t.picked_on(0, &c), Some(0));
+        assert_eq!(t.picked_on(1, &c), None, "another slide's");
+        assert_eq!(t.leaving(true, 0, at), None, "still here");
+        assert_eq!(t.leaving(false, 0, at), Some((0, 0)), "another tool");
+        assert_eq!(t.leaving(true, 1, at), Some((0, 0)), "another slide");
+        assert_eq!(t.leaving(true, 7, at), Some((0, 0)), "one not read yet");
+        // The objects changed under it: which are selected isn't known.
+        let mut fewer = slides.clone();
+        fewer[0].layers[0].strokes.pop();
+        assert_eq!(t.leaving(true, 0, |i| fewer.get(i)), None);
+        assert!(!t.let_go());
+
+        // A click on nothing, Esc: let go of, said once.
+        click(&mut t, &mut c, [900.0, 900.0]);
+        assert!(t.sel.is_empty() && t.let_go() && !t.let_go());
+        click(&mut t, &mut c, [350.0, 300.0]);
+        assert!(!t.let_go());
+        t.cancel();
+        assert!(t.let_go());
+        // Not while a box is being drawn, nor when it catches something.
+        t.begin([250.0, 250.0], &mut c);
+        assert!(!t.let_go());
+        t.end([500.0, 500.0], &mut c);
+        assert!(!t.sel.is_empty() && !t.let_go());
     }
 
     #[test]

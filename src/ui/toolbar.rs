@@ -51,7 +51,7 @@ pub fn show(
     snaps: (&mut bool, &mut bool, &mut bool),
     // New media beside the selected picture: what it matches and which
     // side, in the settings popup.
-    beside: (&mut BesideFit, &mut BesideSide),
+    beside: (&mut BesideFit, &mut BesideSide, &mut bool),
     // Picture search on / off and where it is, then the browser link on /
     // off, where it is, and "Disconnect all" (set when clicked), in the
     // settings popup.
@@ -180,6 +180,7 @@ pub fn show(
                         keep_proportions: snaps.2,
                         beside_fit: beside.0,
                         beside_side: beside.1,
+                        beside_wrap: beside.2,
                         picture_search: services.0,
                         picture_status: services.1,
                         browser_link: services.2,
@@ -1017,6 +1018,7 @@ struct Settings<'a> {
     keep_proportions: &'a mut bool,
     beside_fit: &'a mut BesideFit,
     beside_side: &'a mut BesideSide,
+    beside_wrap: &'a mut bool,
     picture_search: &'a mut bool,
     picture_status: &'a str,
     browser_link: &'a mut bool,
@@ -1289,6 +1291,10 @@ fn editing_page(ui: &mut egui::Ui, s: Settings) {
             let options: Vec<_> = BesideSide::ALL.iter().map(|f| (*f, f.label())).collect();
             theme::segmented(ui, s.beside_side, &options, false);
         });
+        // A stack has no rows.
+        if *s.beside_side != BesideSide::Stack {
+            theme::setting_row(ui, "Wrap rows", Some("A row that reaches the edge of the view goes on under its start. Off, it goes on to the side"), |ui| theme::switch(ui, s.beside_wrap));
+        }
     }
 
     theme::section(ui, "Picture search");
@@ -1383,7 +1389,7 @@ mod tests {
             &mut cfg.accent,
             &mut cfg.fit_on_slide_change,
             (&mut cfg.shape_snap, &mut cfg.smart_guides, &mut cfg.keep_proportions),
-            (&mut cfg.beside_fit, &mut cfg.beside_side),
+            (&mut cfg.beside_fit, &mut cfg.beside_side, &mut cfg.beside_wrap),
             (&mut cfg.picture_search, "Reading pictures: 12 of 340", &mut cfg.browser_link, "Listening on 127.0.0.1:47823 · connected: Firefox", &mut false),
             Some((r"C:\Users\Someone\AppData\Roaming\OnScreenNotes\on-screen-notes\data", &mut false)),
             &mut insert,

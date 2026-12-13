@@ -83,6 +83,12 @@ pub struct Canvas {
     /// disk matches the file, so it needs no rewrite.
     #[serde(skip)]
     pub dirty: bool,
+
+    /// Where pictures sent to this slide go on from. Here, not with the
+    /// app's state, so it stays with the slide when slides are moved or
+    /// deleted. Not saved.
+    #[serde(skip)]
+    pub landing: crate::tools::beside::Landing,
 }
 
 /// One reversible action. The `usize` is always the layer index the
@@ -190,6 +196,7 @@ impl Default for Canvas {
             redo_log: Vec::new(),
             // A freshly created canvas has no file behind it yet.
             dirty: true,
+            landing: Default::default(),
         }
     }
 }

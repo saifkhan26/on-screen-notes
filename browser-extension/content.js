@@ -522,7 +522,7 @@
     let box = null;
     for (const a of actions || []) {
       if (a.input) {
-        box = box || artistBox(c, a, pics);
+        box = box || cardBox(c, a, pics);
         continue;
       }
       const b = document.createElement("button");
@@ -594,13 +594,50 @@
     return actions && actions.length ? 9000 : 4500;
   }
 
-  // A box on a card to type a name in (`a.input`: `{ placeholder, field,
-  // busy, pickFirst }`), with the artists' tags the slides have offered
-  // as you type. Enter (or `a.label`'s button) sends `a.msg` with what
-  // was typed as its `field`; ↑/↓ pick an offered tag, Tab takes it into
-  // the box, Esc closes the card. Keys typed here stay out of the page.
-  function artistBox(c, a, pics) {
+  // What a box on a card offers as you type (`a.input.list`): `ask` gets
+  // it from background.js, `offer` picks from its answer for what was
+  // typed, `chip` is one's words (plain, then faint), `fill` what Tab puts
+  // in the box, and `send` what is sent of one (or of what was typed): the
+  // fields to add to the box's `msg`, and what the card says meanwhile.
+  const fold = (t) => String(t).toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+  const LISTS = {
+    // The artists' tags the slides have, once something is typed.
+    artist: {
+      ask: "osn-artist-tags",
+      offer(r, typed) {
+        const q = fold(typed.replace(/^[@#]+/, ""));
+        if (!q) return [];
+        const hits = (r.tags || []).filter((t) => fold(t.tag).includes(q));
+        // Those it starts with first, each lot most used first.
+        return [...hits.filter((t) => fold(t.tag).startsWith(q)), ...hits.filter((t) => !fold(t.tag).startsWith(q))].slice(0, 5);
+      },
+      chip: (t) => [`#${t.tag}`, ` ${t.objects}`],
+      fill: (t) => t.tag,
+      send(t, opt) {
+        const name = String((t && t.tag) || t || "").trim().replace(/^[@#]+/, "");
+        return name ? { fields: { [opt.field || "author"]: name }, busy: `${opt.busy || "Tagging"} #${name}…` } : null;
+      },
+    },
+    // The slides: the last visited until something is typed.
+    slide: {
+      ask: "osn-slides",
+      atOnce: true,
+      offer: (r, typed) => S.matchSlides(r.all || [], r.slides || [], typed),
+      chip: (t) => [S.slideTitle(t), t.locked ? " locked" : ""],
+      fill: (t) => S.slideTitle(t),
+      send: (t) => (t && Number.isInteger(t.index) ? { fields: { slide: { index: t.index, name: t.name || "" } }, busy: "Setting it…" } : null),
+    },
+  };
+
+  // A box on a card to type in (`a.input`: `{ list, placeholder, field,
+  // busy, pickFirst, focus }`), with what `LISTS[list]` offers (the
+  // artists' tags unless it says) as you type. Enter (or `a.label`'s
+  // button) sends `a.msg` with what was typed; ↑/↓ pick an offered one,
+  // Tab takes it into the box, Esc closes the card. `focus`: it has the
+  // keyboard from the start. Keys typed here stay out of the page.
+  function cardBox(c, a, pics) {
     const opt = a.input || {};
+    const kind = LISTS[opt.list] || LISTS.artist;
     const wrap = document.createElement("div");
     wrap.className = "box";
     const row = document.createElement("div");
@@ -616,57 +653,53 @@
     list.className = "sugg";
     row.append(input, go);
     wrap.append(row, list);
-    let tags = null;
+    let known = null;
     let shown = [];
     let pick = -1;
-    const fold = (t) => String(t).toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
     const draw = () => {
       list.textContent = "";
       shown.forEach((t, i) => {
         const b = document.createElement("button");
         b.className = i === pick ? "chip on" : "chip";
-        b.textContent = `#${t.tag}`;
+        const [plain, faint] = kind.chip(t);
+        b.textContent = plain;
         const n = document.createElement("span");
-        n.textContent = ` ${t.objects}`;
+        n.textContent = faint;
         b.appendChild(n);
         // The box keeps the keyboard.
         b.addEventListener("mousedown", (e) => e.preventDefault());
         b.addEventListener("click", (e) => {
           e.preventDefault();
           e.stopPropagation();
-          submit(t.tag);
+          submit(t);
         });
         list.appendChild(b);
       });
     };
     const offer = () => {
-      const q = fold(input.value.replace(/^[@#]+/, ""));
-      if (!tags || !q) shown = [];
-      else {
-        const hits = tags.filter((t) => fold(t.tag).includes(q));
-        // Those it starts with first, each lot most used first.
-        shown = [...hits.filter((t) => fold(t.tag).startsWith(q)), ...hits.filter((t) => !fold(t.tag).startsWith(q))].slice(0, 5);
-      }
-      pick = opt.pickFirst && shown.length ? 0 : -1;
+      shown = known ? kind.offer(known, input.value) : [];
+      pick = opt.pickFirst && input.value.trim() && shown.length ? 0 : -1;
       draw();
     };
-    const submit = (value) => {
-      const v = String(value || "").trim().replace(/^[@#]+/, "");
-      if (!v) return input.focus();
-      askInCard(c, { ...a.msg, [opt.field || "author"]: v }, `${opt.busy || "Tagging"} #${v}…`, pics);
+    const load = () => {
+      if (known) return;
+      api.runtime
+        .sendMessage({ type: kind.ask })
+        .then((r) => {
+          known = r || {};
+          offer();
+        })
+        .catch(() => (known = {}));
     };
-    const chosen = () => (pick >= 0 && shown[pick] ? shown[pick].tag : input.value);
+    const submit = (value) => {
+      const sent = kind.send(value, opt);
+      if (!sent) return input.focus();
+      askInCard(c, { ...a.msg, ...sent.fields }, sent.busy, pics);
+    };
+    const chosen = () => (pick >= 0 && shown[pick] ? shown[pick] : input.value);
     input.addEventListener("focus", () => {
       timeCard(c, 0);
-      if (!tags) {
-        api.runtime
-          .sendMessage({ type: "osn-artist-tags" })
-          .then((r) => {
-            tags = (r && r.tags) || [];
-            offer();
-          })
-          .catch(() => (tags = []));
-      }
+      load();
     });
     input.addEventListener("blur", () => {
       if (!input.value.trim() && stack && stack.cards.includes(c)) timeCard(c, 9000);
@@ -687,7 +720,7 @@
         draw();
       } else if (e.key === "Tab" && shown.length) {
         e.preventDefault();
-        input.value = shown[Math.max(pick, 0)].tag;
+        input.value = kind.fill(shown[Math.max(pick, 0)]);
         offer();
       }
     });
@@ -697,7 +730,8 @@
       e.stopPropagation();
       submit(chosen());
     });
-    c.box = { input, submit, field: opt.field || "author" };
+    if (kind.atOnce) load();
+    c.box = { input, submit, field: opt.list === "slide" ? "slide" : opt.field || "author", focus: !!opt.focus };
     return wrap;
   }
 
@@ -742,6 +776,7 @@
     if (!live) for (const k of s.cards.filter((k) => k.live && !k.id && k !== c)) dropCard(k);
     markOld();
     timeCard(c, cardTime(kind, actions));
+    if (c.box && c.box.focus) c.box.input.focus({ preventScroll: true });
   }
 
   // Hide the notes (a screen grab is taken: they are not the page's), or
@@ -993,10 +1028,11 @@
   // Send one picture, GIF or video; `record` records a video as it plays
   // whatever it is. `links`: posts asked for already in this lot (one
   // download brings all of a post's videos). `tagged`: with who posted it
-  // as a tag (the app spells it as the artist's tag it has). `{ ok,
-  // message }` or `{ ok: false, error }`.
-  async function sendOne(m, record = false, links = new Set(), tagged = false, id = "") {
+  // as a tag (the app spells it as the artist's tag it has). `slot`: to
+  // that number key's slide. `{ ok, message }` or `{ ok: false, error }`.
+  async function sendOne(m, record = false, links = new Set(), tagged = false, id = "", slot = 0) {
     let d = await describe(m);
+    if (slot) d = { ...d, slot };
     let after = "";
     let actions = [];
     let artistless;
@@ -1329,17 +1365,25 @@
   // as a tag), "record" (a video as it plays), "frame" (a video's frame
   // now), "look" (look for it in the app) or "artist" (find the artist on
   // Lens, then send). `id`: the card it shows on, from the start ("Sending
-  // to On-Screen Notes…") to what came of it.
-  async function sendAll(list, mode = "send", force = false, id = opId()) {
+  // to On-Screen Notes…") to what came of it. `slot`: to that number key's
+  // slide, not the one under "Send to".
+  async function sendAll(list, mode = "send", force = false, id = opId(), slot = 0) {
     if (!list.length) return;
     const many = list.length > 1;
-    note(many ? `Sending ${list.length} to On-Screen Notes…` : UNDER_WAY[mode] || "Working on it…", "", [], list.map(picOf), id);
+    const doing = slot && slots[slot] ? `Sending to ${S.slideTitle(slots[slot])}…` : UNDER_WAY[mode] || "Working on it…";
+    note(many ? `Sending ${list.length} to On-Screen Notes…` : doing, "", [], list.map(picOf), id);
+    const asking = (mode === "send" || mode === "tagged") && !force && dupMode !== "send";
+    if (mode !== "look") {
+      // Asked meanwhile, so neither waits for the other.
+      if (asking) list.forEach(onSlides);
+      if (!(await slideTakes(slot, list.map(picOf), id, (cid) => sendAll(list, mode, force, cid, slot)))) return;
+    }
     // The picker's frame must be gone from the screen before a screen
     // grab could be taken.
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     let skipped = [];
-    if ((mode === "send" || mode === "tagged") && !force && dupMode !== "send") {
-      const kept = await leaveCopiesOut(list, mode, id);
+    if (asking) {
+      const kept = await leaveCopiesOut(list, mode, id, slot);
       if (!kept) return;
       skipped = list.filter((m) => !kept.includes(m));
       list = kept;
@@ -1352,7 +1396,7 @@
       if (mode === "frame") return sendFrame(m);
       if (mode === "look") return lookFor(m);
       if (mode === "artist") return findArtist(m);
-      return sendOne(m, mode === "record" && m.kind === "video", links, mode === "tagged", id);
+      return sendOne(m, mode === "record" && m.kind === "video", links, mode === "tagged", id, slot);
     };
     for (const [i, m] of list.entries()) {
       if (list.length > 1) note(`Sending ${i + 1} of ${list.length}…`, "", [], [picOf(m)], id);
@@ -1367,7 +1411,7 @@
       // One of several: its own card, the lot's goes on.
       else note((r && r.error) || "Couldn't send it", "error", [], [picOf(m)], list.length > 1 ? "" : id);
     }
-    const out = skipped.length ? await leftOut(skipped, mode, id) : { tagged: "", again: [] };
+    const out = skipped.length ? await leftOut(skipped, mode, id, slot) : { tagged: "", again: [] };
     const left = skipped.length ? ` · left out ${skipped.length} already on your slides${out.tagged}` : "";
     // Sent with no artist: a box to type who made them.
     const box = boxes.length ? [tagBox(boxes)] : [];
@@ -1379,6 +1423,52 @@
       note(`Sent ${sent} of ${list.length} to On-Screen Notes${none}${left}`, sent === list.length ? "ok" : "error", [...box, ...out.again], list.map(picOf), id);
     }
     else if (!list.length) note(`Not sent: all ${skipped.length} are on your slides already${out.tagged}`, out.tagged ? "ok" : "error", out.again, skipped.map(picOf), id);
+  }
+
+  // ---- The slide a send is for ------------------------------------------
+
+  // The number keys' slides: `{ 1: { index, name }, … }`.
+  let slots = {};
+  // A send that waits for its number key to be given a slide, on the card
+  // that asks which: `{ id, slot, send }`.
+  let waiting = null;
+  api.storage.local.get({ slots: {} }).then((s) => (slots = s.slots || {}), () => {});
+  api.storage.onChanged.addListener((changes, area) => {
+    if (area !== "local" || !changes.slots) return;
+    slots = changes.slots.newValue || {};
+    const w = waiting;
+    // Given one on that card, not some other way later on.
+    if (!w || !slots[w.slot] || slots[w.slot].by !== w.id) return;
+    waiting = null;
+    w.send(opId());
+  });
+
+  // Whether the slide a send is for takes it: asked first, so nothing is
+  // fetched, or recorded for minutes, for a locked one. If not, card `id`
+  // says why; `send(id)` starts the send again, once its number key has a
+  // slide or on "Try again".
+  async function slideTakes(slot, pics, id, send) {
+    const r = await api.runtime.sendMessage({ type: "osn-target", slot }).catch(() => null);
+    if (!r || r.ok) return true;
+    if (slot && (r.unset || r.gone)) {
+      waiting = { id, slot, send };
+      const was = r.gone && slots[slot] ? `${S.slideTitle(slots[slot])} isn't there any more — which` : "Which";
+      askSlide(slot, `${was} slide is number key ${slot} for? This goes there, and the key remembers it`, pics, id);
+      return false;
+    }
+    const other = slot
+      ? { label: `Another slide for key ${slot}`, msg: { type: "osn-ask-slot", slot } }
+      : { label: "Send to the open slide from now on", msg: { type: "osn-send-to-open" } };
+    const actions = [{ label: "Try again", run: () => send(opId()) }];
+    if (slot || r.gone) actions.push(other);
+    note(r.error, "error", actions, pics, id);
+    return false;
+  }
+
+  // A card that asks which slide number key `slot` is for.
+  function askSlide(slot, text, pics = [], id = opId()) {
+    const input = { list: "slide", placeholder: "Slide number or name", pickFirst: true, focus: true };
+    note(text, "ok", [{ label: "Set", input, msg: { type: "osn-set-slot", slot, by: id } }], pics, id);
   }
 
   // What a send's card says from the start, by `sendAll`'s mode.
@@ -1395,8 +1485,8 @@
   // (`tagged`), and its buttons — send them anyway, and tag their copies
   // with no artist's tag with who posted each (done at once for "Send,
   // tagged").
-  async function leftOut(skipped, mode, id) {
-    const again = [{ label: "Send those anyway", run: () => sendAll(skipped, mode, true) }];
+  async function leftOut(skipped, mode, id, slot) {
+    const again = [{ label: "Send those anyway", run: () => sendAll(skipped, mode, true, opId(), slot) }];
     const found = await Promise.all(skipped.map(onSlides));
     const bare = skipped.filter((_, i) => found[i] && found[i].untagged);
     let tagged = "";
@@ -1470,19 +1560,20 @@
 
   // `list` without what is on a slide already, as "Already on a slide"
   // asks; null when nothing is to be sent now (one picture, asked about).
-  async function leaveCopiesOut(list, mode, id) {
+  async function leaveCopiesOut(list, mode, id, slot) {
     const found = await Promise.all(list.map(onSlides));
     const kept = list.filter((_, i) => !(found[i] && found[i].length));
     if (list.length > 1 || kept.length === 1) return kept;
     // One picture, on a slide already.
     const m = list[0];
-    const key = keyOf(m);
+    // Another number key is another slide to ask about.
+    const key = `${keyOf(m)}|${slot}`;
     if (sendAnyway && sendAnyway.key === key && Date.now() < sendAnyway.until) {
       sendAnyway = null;
       return list;
     }
     const where = foundText(found[0]).replace(/^ · /, "");
-    const actions = [{ label: "Send it anyway", run: () => sendAll([m], mode, true) }];
+    const actions = [{ label: "Send it anyway", run: () => sendAll([m], mode, true, opId(), slot) }];
     const d = await describe(m, true).catch(() => null);
     if (d) actions.push({ label: "Show it", msg: { type: "osn-look", desc: d }, answer: true, busy: "Showing it in On-Screen Notes…" });
     // Its copies have no artist's tag: who posted it can go on them — at
@@ -1528,9 +1619,10 @@
   // video plays. `mode` as `sendAll` takes it, or "post" for every
   // picture and video in the post around it ("post-tagged": each tagged
   // with who posted it). `srcUrl`: what the browser
-  // saw under a right-click, preferred when it is there. `{ started }`, or
-  // `{ none, frame }` (`frame`: the point is over an embedded player).
-  function actAt(at, mode, srcUrl = "") {
+  // saw under a right-click, preferred when it is there. `slot`: to that
+  // number key's slide. `{ started }`, or `{ none, frame }` (`frame`: the
+  // point is over an embedded player).
+  function actAt(at, mode, srcUrl = "", slot = 0) {
     let list = at ? mediaAt(at.x, at.y) : [];
     if (at && !list.length) list = mediaAt(at.x, at.y, 1);
     let m = list[0];
@@ -1551,7 +1643,7 @@
     }
     if (mode === "post" || mode === "post-tagged") sendPost(m, mode === "post" ? "send" : "tagged");
     else if (mode === "look") lookAt(m);
-    else sendAll([m], mode);
+    else sendAll([m], mode, false, opId(), slot);
     return { started: true };
   }
 
@@ -1696,7 +1788,7 @@
   // it), else the box takes the keyboard. Whether there was a box.
   function typeBox(info) {
     if (!top || !stack || !stack.host.isConnected) return false;
-    const c = [...stack.cards].reverse().find((k) => k.box && k.el.isConnected);
+    const c = [...stack.cards].reverse().find((k) => k.box && k.box.field !== "slide" && k.el.isConnected);
     if (!c) return false;
     const fromText = info.selection ? S.handleFromText(info.selection) : "";
     const fromLink = info.href ? (S.authorFromLink(info.href, info.text || "") || {}).author : "";
@@ -2129,7 +2221,7 @@
       e.preventDefault();
       e.stopImmediatePropagation();
       if (action.where === "pointer") {
-        const r = actAt(pointer, action.mode);
+        const r = actAt(pointer, action.mode, "", action.slot);
         if (r.none) note(r.frame ? "That's inside an embedded player — right-click it instead" : "Nothing under the pointer — point at a picture, GIF or video", "error");
       } else if (action.where === "link") {
         const info = linkAt(pointer);
@@ -2157,7 +2249,13 @@
       // The right-click menu (or a key over a picture): find what was
       // under the click (or the pointer), and act on it from here.
       const at = msg.type === "osn-send-hovered" ? pointer : lastClick;
-      sendResponse(actAt(at, msg.mode || (msg.record ? "record" : "send"), msg.srcUrl || ""));
+      sendResponse(actAt(at, msg.mode || (msg.record ? "record" : "send"), msg.srcUrl || "", msg.slot || 0));
+      return;
+    }
+    if (msg.type === "osn-ask-slot" && top) {
+      const now = slots[msg.slot] ? ` (now ${S.slideTitle(slots[msg.slot])})` : "";
+      askSlide(msg.slot, `Which slide does number key ${msg.slot} send to?${now}`);
+      sendResponse({ ok: true });
       return;
     }
     if (msg.type === "osn-hovered-link") {

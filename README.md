@@ -757,9 +757,13 @@ shrunk to fit, and selected. **With a picture, GIF or video selected**,
 one you drop, insert or paste (from another app, or an in-app copy)
 instead comes in at the selected one's height and lands right beside
 it, past any already there; several dropped at once line up one after
-another. Settings → *New picture beside the selected one* switches this
-between **Same height**, **Same width** and **Off**, and picks the
-**left** or **right** side (saved with the settings). From there it is
+another. **A full row goes on below**: one that would pass the edge of the
+view lands under the start of the row instead, and so on down, so rows stay
+in sight and nothing already placed moves. A row always takes two, and a
+close-up of one picture doesn't count as the view. Settings → *New picture
+beside the selected one* switches this between **Same height**, **Same
+width** and **Off**, picks the **left** or **right** side, and turns **Wrap
+rows** off (a row then goes on to the side). All saved with the settings. From there it is
 an ordinary picture:
 move / resize / rotate it with the Select tool, draw over it, undo,
 duplicate (each copy plays on its own), put it on any layer.

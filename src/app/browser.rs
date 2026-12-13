@@ -325,7 +325,7 @@ impl OnScreenNotesApp {
         self.answer_tag_asks();
         let waiting = std::mem::take(&mut self.browser.waiting);
         for (path, imported, name, since) in waiting {
-            self.insert_sent(&path, imported, &name, false, canvas_rect, ctx.pixels_per_point(), Some(since));
+            self.insert_sent(&path, imported, &name, canvas_rect, ctx.pixels_per_point(), Some(since));
         }
         for (text, extra, page, since) in std::mem::take(&mut self.browser.texts) {
             self.place_sent_text(text, extra, page, since, canvas_rect);
@@ -352,8 +352,7 @@ impl OnScreenNotesApp {
                 break;
             }
         }
-        let slides: Vec<(usize, String)> = order.into_iter().map(|i| (i, c.name(i).to_string())).collect();
-        link.set_slides(active, &slides);
+        link.set_slides(active, &order, (0..c.count()).map(|i| (c.name(i), c.is_locked(i))));
     }
 
     /// Every picture's print on the slides (as `PictureIndex` has them),
@@ -502,19 +501,16 @@ impl OnScreenNotesApp {
     fn target_slide(&self, extra: &Extra) -> usize {
         let c = &self.canvases;
         let active = c.active_index();
-        let Some((i, name)) = &extra.slide else { return active };
-        if *i < c.count() && (name.is_empty() || c.name(*i) == name) {
-            return *i;
-        }
-        (0..c.count()).find(|&k| !name.is_empty() && c.name(k) == name).unwrap_or(active)
+        let Some(asked) = &extra.slide else { return active };
+        crate::browser_link::find_slide(asked, c.count(), |k| c.name(k)).unwrap_or(active)
     }
 
     /// Insert a file sent from the browser once imported: on the slide it
-    /// was sent to (the open one unless the extension said), with the
+    /// was sent to (the open one unless the extension said), beside what
+    /// is selected there or was put there last (`beside_sent`), with the
     /// tags the user gave it. `since`: it has waited for its slide to be
     /// read since then.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn insert_sent(&mut self, path: &Path, imported: crate::media::import::Imported, name: &str, beside: bool, canvas_rect: egui::Rect, ppp: f32, since: Option<Instant>) {
+    pub(super) fn insert_sent(&mut self, path: &Path, imported: crate::media::import::Imported, name: &str, canvas_rect: egui::Rect, ppp: f32, since: Option<Instant>) {
         let Some((source, mut extra)) = self.browser.sent.get(path).cloned() else { return };
         if !extra.tags.is_empty() {
             // A reposter's handle is never the artist, whatever came with it.
@@ -528,7 +524,7 @@ impl OnScreenNotesApp {
         }
         let mut slide = self.target_slide(&extra);
         let active = self.canvases.active_index();
-        if slide != active && self.canvases.slide(slide).is_none() {
+        if self.canvases.slide(slide).is_none() {
             let since = since.unwrap_or_else(Instant::now);
             if since.elapsed() < SLIDE_WAIT {
                 self.canvases.prefetch(slide);
@@ -565,15 +561,25 @@ impl OnScreenNotesApp {
         if !extra.tags.is_empty() {
             self.browser.artists_changed();
         }
+        let (pan, zoom) = self.canvases.slide(slide).map(|c| (c.pan, c.zoom.max(1e-3))).unwrap_or(([0.0, 0.0], 1.0));
+        let mut shape = super::media::media_shape(imported, None, pan, zoom, canvas_rect, ppp, extra.tags.clone());
+        if let Some((a, b)) = self.beside_sent(slide, crate::canvas::canvas::shape_bounds(&shape), canvas_rect) {
+            shape.transform(a, b);
+        }
+        let spot = crate::canvas::canvas::shape_bounds(&shape);
         if slide == active {
-            self.insert_media(imported, None, beside, canvas_rect, ppp, extra.tags.clone());
+            self.insert_and_select(Vec::new(), vec![shape], [0.0, 0.0]);
+            // Already on a slide? Ringed if so (`app::dup_check`).
+            self.dup_watch_selection();
         } else {
-            let (pan, zoom) = self.canvases.slide(slide).map(|c| (c.pan, c.zoom.max(1e-3))).unwrap_or(([0.0, 0.0], 1.0));
-            let shape = super::media::media_shape(imported, None, pan, zoom, canvas_rect, ppp, extra.tags.clone());
             self.canvases.edit_slide_in_view(slide, pan, zoom, |c| {
                 let li = c.active_layer;
                 c.insert_objects(li, Vec::new(), vec![shape]);
             });
+        }
+        // The next one sent there goes on from it, whatever is open then.
+        if let Some(l) = self.canvases.landing_mut(slide) {
+            l.note(spot);
         }
         self.browser_import_done(path, Some(key), name, slide);
         if let (Some((t, other)), Some((text, _))) = (alike.first(), self.toast.as_mut()) {

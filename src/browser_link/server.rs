@@ -187,9 +187,64 @@ struct Shared {
     count: AtomicU64,
     /// "Find artist"'s pictures.
     queue: Mutex<Queue>,
-    /// The slides to offer the extension, as `/v1/slides` answers (the
-    /// UI thread keeps it up to date).
-    slides: Mutex<String>,
+    /// The slides things can be sent to (the UI thread keeps it up to
+    /// date).
+    slides: Mutex<Slides>,
+}
+
+/// The slides, as the extension may ask about them.
+#[derive(Default)]
+struct Slides {
+    /// The one open.
+    active: usize,
+    /// The ones to offer first: the open one, then the most recently
+    /// visited.
+    offered: Vec<usize>,
+    /// Every slide's name, and whether it is locked. Empty until the app
+    /// has drawn once.
+    all: Vec<(String, bool)>,
+}
+
+impl Slides {
+    fn entry(&self, i: usize) -> String {
+        let (name, locked) = self.all.get(i).map_or(("", false), |(n, l)| (n, *l));
+        format!("{{\"index\":{i},\"name\":{},\"locked\":{locked}}}", http::json_str(name))
+    }
+
+    /// `/v1/slides`' answer: the ones to offer, and all of them.
+    fn json(&self) -> String {
+        let list = |it: &mut dyn Iterator<Item = usize>| it.map(|i| self.entry(i)).collect::<Vec<_>>().join(",");
+        format!("{{\"active\":{},\"slides\":[{}],\"all\":[{}]}}", self.active, list(&mut self.offered.iter().copied()), list(&mut (0..self.all.len())))
+    }
+
+    /// The slide something sent with `extra` goes on, as `/v1/target`
+    /// answers; `Err` when it can't: 423 for a locked one, 404 for one
+    /// that isn't there any more (`gone`, to tell it from a request an
+    /// older app does not know).
+    fn target(&self, extra: &Extra) -> Result<String, (u16, String)> {
+        // Not known yet: the app decides when it lands.
+        if self.all.is_empty() {
+            return Ok("{\"ok\":true}".to_string());
+        }
+        let label = |i: usize, name: &str| if name.is_empty() { format!("slide {}", i + 1) } else { format!("slide {} · {name}", i + 1) };
+        let i = match &extra.slide {
+            None => self.active,
+            Some(asked) => match super::find_slide(asked, self.all.len(), |k| &self.all[k].0) {
+                Some(i) => i,
+                None => {
+                    let error = format!("{} isn't there any more", label(asked.0, &asked.1));
+                    return Err((404, format!("{{\"error\":{},\"gone\":true}}", http::json_str(&error))));
+                }
+            },
+        };
+        match self.all.get(i) {
+            Some((name, true)) => {
+                let error = format!("{} is locked", label(i, name));
+                Err((423, format!("{{\"error\":{},\"locked\":true,\"slide\":{}}}", http::json_str(&error), self.entry(i))))
+            }
+            _ => Ok(format!("{{\"ok\":true,\"slide\":{}}}", self.entry(i))),
+        }
+    }
 }
 
 /// The server, while it runs. Dropping it stops it.
@@ -215,7 +270,7 @@ impl Link {
             incoming,
             count: AtomicU64::new(0),
             queue: Mutex::new(Queue::default()),
-            slides: Mutex::new("{\"active\":0,\"slides\":[]}".to_string()),
+            slides: Mutex::new(Slides::default()),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let failed = match TcpListener::bind(("127.0.0.1", port)) {
@@ -288,14 +343,20 @@ impl Link {
         self.queue().resolve_spot(slide, key, queue::State::Tagged(tag.to_string()));
     }
 
-    /// The slides to offer: the open one, then the most recently visited,
-    /// as `(index, name)`.
-    pub fn set_slides(&self, active: usize, slides: &[(usize, String)]) {
-        let list: Vec<String> = slides.iter().map(|(i, n)| format!("{{\"index\":{i},\"name\":{}}}", http::json_str(n))).collect();
-        let json = format!("{{\"active\":{active},\"slides\":[{}]}}", list.join(","));
+    /// The slides: the open one, the ones to offer first, and every one's
+    /// name and lock. Called each frame, so it writes only what changed.
+    pub fn set_slides<'a>(&self, active: usize, offered: &[usize], all: impl ExactSizeIterator<Item = (&'a str, bool)>) {
         let mut s = self.shared.slides.lock().unwrap_or_else(|e| e.into_inner());
-        if *s != json {
-            *s = json;
+        s.active = active;
+        if s.offered != offered {
+            s.offered = offered.to_vec();
+        }
+        s.all.resize_with(all.len(), Default::default);
+        for (have, (name, locked)) in s.all.iter_mut().zip(all) {
+            if have.0 != name {
+                have.0 = name.to_string();
+            }
+            have.1 = locked;
         }
     }
 
@@ -378,7 +439,12 @@ fn answer(req: &Request, stream: &mut impl Read, shared: &Arc<Shared>, taken: &m
         (_, path) if path != "/v1/status" && !token_ok() => (401, http::error_json("pair")).into(),
         ("POST", "/v1/media") => receive(req, stream, shared, taken).into(),
         ("POST", "/v1/link") => link(req, stream, shared, taken).into(),
-        ("GET", "/v1/slides") => (200, shared.slides.lock().unwrap_or_else(|e| e.into_inner()).clone()).into(),
+        ("GET", "/v1/slides") => (200, shared.slides.lock().unwrap_or_else(|e| e.into_inner()).json()).into(),
+        // Asked before a send that takes a while (a video to record).
+        ("GET", "/v1/target") => match target(&extra_of(req), shared) {
+            Ok(json) => (200, json).into(),
+            Err(no) => no.into(),
+        },
         ("POST", "/v1/check") => check(req, stream, shared, taken).into(),
         ("POST", "/v1/tag-copies") => tag_copies(req, stream, shared, taken).into(),
         ("POST", "/v1/find") => find(req, stream, shared, taken).into(),
@@ -493,8 +559,18 @@ fn pair(req: &Request, shared: &Shared) -> (u16, String) {
     }
 }
 
-/// Take the file in, then tell the UI.
+/// `Slides::target` as the slides are now.
+fn target(extra: &Extra, shared: &Shared) -> Result<String, (u16, String)> {
+    shared.slides.lock().unwrap_or_else(|e| e.into_inner()).target(extra)
+}
+
+/// Take the file in, then tell the UI. Turned away at once when its slide
+/// is locked, so the browser can say so.
 fn receive(req: &Request, stream: &mut impl Read, shared: &Shared, taken: &mut bool) -> (u16, String) {
+    let extra = extra_of(req);
+    if let Err(no) = target(&extra, shared) {
+        return no;
+    }
     let Some(len) = req.content_length() else { return (411, http::error_json("length")) };
     if len > MAX_BODY {
         return (413, http::error_json("too big"));
@@ -513,7 +589,7 @@ fn receive(req: &Request, stream: &mut impl Read, shared: &Shared, taken: &mut b
         return (400, http::error_json("cut short"));
     }
     let source = source_of(req);
-    if shared.events.lock().unwrap_or_else(|e| e.into_inner()).send(Event::Media { path, source, extra: extra_of(req) }).is_err() {
+    if shared.events.lock().unwrap_or_else(|e| e.into_inner()).send(Event::Media { path, source, extra }).is_err() {
         let _ = std::fs::remove_dir_all(&dir);
         return (503, http::error_json("app closing"));
     }
@@ -678,7 +754,11 @@ fn read_clipboard() -> Clip {
 /// `{"what":"picture"}`, `"text"`, `"objects"` (a copy made in the app:
 /// pasted there, not here) or `"none"`.
 fn paste(req: &Request, shared: &Shared) -> (u16, String) {
-    deliver(read_clipboard(), extra_of(req), shared)
+    let extra = extra_of(req);
+    match target(&extra, shared) {
+        Ok(_) => deliver(read_clipboard(), extra, shared),
+        Err(no) => no,
+    }
 }
 
 fn deliver(clip: Clip, extra: Extra, shared: &Shared) -> (u16, String) {
@@ -715,6 +795,10 @@ fn deliver(clip: Clip, extra: Extra, shared: &Shared) -> (u16, String) {
 /// Text highlighted on a page (the body, UTF-8): a new label, with what
 /// the user asked for with it.
 fn text(req: &Request, stream: &mut impl Read, shared: &Shared, taken: &mut bool) -> (u16, String) {
+    let extra = extra_of(req);
+    if let Err(no) = target(&extra, shared) {
+        return no;
+    }
     let Some(len) = req.content_length() else { return (411, http::error_json("length")) };
     // UTF-8 takes up to four bytes a character.
     if len > (MAX_TEXT * 4) as u64 {
@@ -733,7 +817,7 @@ fn text(req: &Request, stream: &mut impl Read, shared: &Shared, taken: &mut bool
     // Only a web page's address: it is opened in the browser later.
     let page = req.text("x-osn-page");
     let page = if (page.starts_with("https://") || page.starts_with("http://")) && page.len() <= 4000 && !page.chars().any(char::is_control) { page } else { String::new() };
-    if !tell(shared, Event::Text { text, extra: extra_of(req), page }) {
+    if !tell(shared, Event::Text { text, extra, page }) {
         return (503, http::error_json("app closing"));
     }
     (200, "{\"ok\":true}".to_string())
@@ -884,6 +968,10 @@ fn link(req: &Request, stream: &mut impl Read, shared: &Arc<Shared>, taken: &mut
     if !(url.starts_with("https://") || url.starts_with("http://")) || url.len() > 4000 {
         return (400, http::error_json("no address to download from"));
     }
+    let extra = extra_of(req);
+    if let Err(no) = target(&extra, shared) {
+        return no;
+    }
     let Some(exe) = crate::media::ytdlp::find() else {
         tell(shared, Event::NeedYtdlp);
         return (503, http::error_json("ytdlp"));
@@ -906,7 +994,6 @@ fn link(req: &Request, stream: &mut impl Read, shared: &Arc<Shared>, taken: &mut
         return (400, http::error_json("cut short"));
     }
     let source = source_of(req);
-    let extra = extra_of(req);
     let shared = Arc::clone(shared);
     let spawned = std::thread::Builder::new().name("osn-ytdlp".into()).spawn(move || {
         let site = if source.site.is_empty() { String::new() } else { format!(" from {}", source.site) };
@@ -1432,6 +1519,66 @@ mod tests {
         assert_eq!(deliver(Clip::Text(crate::app::CLIP_MARKER.into()), extra.clone(), &link.shared).1, "{\"what\":\"objects\"}");
         assert_eq!(deliver(Clip::Nothing, extra, &link.shared).1, "{\"what\":\"none\"}");
         assert!(link.try_event().is_none(), "nothing more for the app");
+        drop(link);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A locked slide, or one that isn't there any more, is said so at
+    /// once, for every kind of send, and nothing reaches the app.
+    #[test]
+    fn a_locked_slide_is_told_to_the_browser() {
+        let dir = std::env::temp_dir().join(format!("osn-locked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut tokens = Tokens::load_from(dir.join("browser-link.ron"));
+        let token = tokens.add("Test", "");
+        let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let link = Link::start(port, egui::Context::default(), dir.join("incoming"), tokens);
+        let ask = |method: &str, path: &str, extra: &str, body: &[u8]| -> String {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let head = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-OSN: 1\r\nX-OSN-Token: {token}\r\n{extra}Content-Length: {}\r\n\r\n", body.len());
+            s.write_all(head.as_bytes()).unwrap();
+            s.write_all(body).unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        };
+        // Before the app has drawn, nothing is known: not turned away.
+        assert!(ask("GET", "/v1/target", "", b"").contains("200 OK"));
+
+        let slides = [("", false), ("hands \"1\"", true), ("poses", false)];
+        link.set_slides(0, &[0, 2], slides.iter().copied());
+        let list = ask("GET", "/v1/slides", "", b"");
+        assert!(list.contains("{\"active\":0,\"slides\":[{\"index\":0,\"name\":\"\",\"locked\":false},{\"index\":2,\"name\":\"poses\",\"locked\":false}],\"all\":["), "{list}");
+        assert!(list.contains("{\"index\":1,\"name\":\"hands \\\"1\\\"\",\"locked\":true}"), "{list}");
+
+        let to = |i: usize, name: &str| format!("X-OSN-Slide: {i}\r\nX-OSN-Slide-Name: {name}\r\n");
+        let ok = ask("GET", "/v1/target", &to(2, "poses"), b"");
+        assert!(ok.contains("200 OK") && ok.contains("\"index\":2"), "{ok}");
+        // Moved since: found by its name.
+        assert!(ask("GET", "/v1/target", &to(0, "poses"), b"").contains("\"index\":2"));
+        let gone = ask("GET", "/v1/target", &to(1, "feet"), b"");
+        assert!(gone.contains("404") && gone.contains("\"error\":\"slide 2 · feet isn't there any more\",\"gone\":true"), "{gone}");
+
+        // Every way in, to a locked slide: 423, before its body is read.
+        let locked = to(1, "hands%20%221%22");
+        let big = vec![7u8; 3 << 20];
+        for answer in [
+            ask("GET", "/v1/target", &locked, b""),
+            ask("POST", "/v1/media", &format!("{locked}Content-Type: image/png\r\nX-OSN-Name: a.png\r\n"), &big),
+            ask("POST", "/v1/text", &locked, b"words"),
+            ask("POST", "/v1/paste", &locked, b""),
+            ask("POST", "/v1/link", &format!("{locked}X-OSN-Link: https%3A%2F%2Fx.com%2Fa%2Fstatus%2F1\r\n"), b""),
+        ] {
+            assert!(answer.contains("423 Locked") && answer.contains("\"locked\":true"), "{answer}");
+            assert!(answer.contains("slide 2 · hands"), "{answer}");
+        }
+        // The open slide, locked meanwhile.
+        link.set_slides(2, &[2], [("", false), ("a", false), ("poses", true)].iter().copied());
+        assert!(ask("POST", "/v1/text", "", b"words").contains("slide 3 · poses is locked"));
+        assert!(link.try_event().is_none(), "nothing reached the app");
+        assert!(ask("POST", "/v1/text", &to(1, "a"), b"words").contains("200 OK"));
+        assert!(matches!(next_event(&link), Some(Event::Text { .. })));
         drop(link);
         let _ = std::fs::remove_dir_all(&dir);
     }
