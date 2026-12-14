@@ -495,10 +495,67 @@
     return { ok: true, note: "" };
   }
 
+  // ---- Blurry stand-ins ---------------------------------------------------
+
+  // Where sites keep a picture's real address until it is loaded, while its
+  // `src` is a small blurry stand-in (or a blank one).
+  const LAZY_SETS = ["data-srcset", "data-lazy-srcset", "data-original-set"];
+  const LAZY_SRCS = [
+    "data-src", "data-lazy-src", "data-original", "data-lazy", "data-actualsrc", "data-hi-res-src", "data-full-src", "data-fullsrc",
+    "data-large-file", "data-orig-file", "data-large_image",
+  ];
+
+  // The addresses a picture's lazy-load attributes give, best first.
+  // `attr(name)` reads one of its attributes (null without it), `sets` are
+  // more `srcset`s of it; `base`: the page's address.
+  function lazyUrls(attr, base, sets = []) {
+    const best = largestFromSrcset([...LAZY_SETS.map(attr), ...sets], base);
+    const out = best ? [best] : [];
+    for (const name of LAZY_SRCS) {
+      const v = (attr(name) || "").trim();
+      // An address, not a flag or a number some other script keeps there.
+      if (!/^(https?:)?\/\/|^\.{0,2}\/|^[^\s:]+\.(jpe?g|png|webp|gif|avif|bmp)(\?|$)/i.test(v)) continue;
+      try {
+        out.push(new URL(v, base).href);
+      } catch {
+        /* a broken address */
+      }
+    }
+    return [...new Set(out.filter((u) => /^https?:/i.test(u)))];
+  }
+
+  // Whether a picture `w` × `h` is shown at least twice its size in `box`
+  // (`{ w, h }`, in page pixels): it looks blurry, as a stand-in does.
+  function stretched(w, h, box) {
+    return !!box && w > 0 && h > 0 && Math.min(box.w / w, box.h / h) >= 2;
+  }
+
+  // ---- Trying again ------------------------------------------------------
+
+  // How long after each failed try the next one comes.
+  const RETRY_WAITS = [1000, 2500, 5000];
+
+  // What `attempt` came to: `{ ok, … }` or `{ ok: false, error, retry }`.
+  // While it fails for a reason that may pass (`retry`), or never answers
+  // (the browser stopped the extension's background under it), it is tried
+  // again. `attempt` is told whether another try follows if it fails;
+  // `again(error, n, of)` hears, before each wait, that try `n` of `of` is
+  // next.
+  async function keepTrying(attempt, { again = () => {}, waits = RETRY_WAITS } = {}) {
+    const of = waits.length + 1;
+    for (let n = 1; ; n++) {
+      const r = (await (async () => attempt(n < of))().catch(() => null)) || { ok: false, error: "The browser stopped the extension while it was sending", retry: true };
+      if (r.ok || !r.retry) return r;
+      if (n === of) return { ...r, error: of > 1 ? `${r.error} — tried ${of} times` : r.error };
+      again(r.error, n + 1, of);
+      await new Promise((done) => setTimeout(done, waits[n - 1]));
+    }
+  }
+
   const api = {
     biggerUrls, splitSrcset, largestFromSrcset, authorFromUrl, xPostFromHref, isIgUser, isXUser, bskyHandle, nameFromUrl,
     isFeedUrl, netscapeCookies, unwrapGoogle, authorFromLink, handleFromText, selectionText, creditIn,
-    KEY_ACTIONS, defaultKeys, mergeKeys, keyName, keyCombo, keyCheck, slideTitle, matchSlides, fold, tagWords, otherTags,
+    KEY_ACTIONS, defaultKeys, mergeKeys, keyName, keyCombo, keyCheck, slideTitle, matchSlides, fold, tagWords, otherTags, keepTrying, lazyUrls, stretched,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.OSNSites = api;

@@ -11,6 +11,10 @@ const DEFAULT_PORT = 47823;
 const APP_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/bmp", "image/gif", "video/mp4", "video/webm", "video/quicktime", "video/x-matroska"]);
 const NOT_RUNNING = "On-Screen Notes isn't running — or \"Receive from the browser\" is off in its settings";
 const STREAM = "This video plays as a stream — right-click it → Record video as it plays";
+// A site that hasn't started answering after this long, or sends nothing
+// more for the second, isn't answering.
+const FIRST_BYTE_MS = 60_000;
+const STALL_MS = 30_000;
 // Where "Find artist" uploads a picture: Google's start page with the
 // Lens dialog open.
 const LENS_URL = "https://www.google.com/?olud";
@@ -148,7 +152,17 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
   if (msg.type === "osn-relay-toast") {
-    toast(sender.tab, msg.text, msg.kind, msg.actions, msg.pics || [], msg.id || "");
+    // A button whose action runs in the frame it came from (`back`).
+    const actions = (msg.actions || []).map((a) => (a.back ? { label: a.label, msg: { type: "osn-run", frameId: sender.frameId, back: a.back } } : a));
+    toast(sender.tab, msg.text, msg.kind, actions, msg.pics || [], msg.id || "");
+    return;
+  }
+  if (msg.type === "osn-run") {
+    if (sender.tab) api.tabs.sendMessage(sender.tab.id, { type: "osn-run", back: msg.back }, { frameId: msg.frameId }).catch(() => {});
+    return;
+  }
+  if (msg.type === "osn-send-again") {
+    if (sender.tab) sendFromHere(msg.desc, sender.tab, msg.pics || []);
     return;
   }
   if (msg.type === "osn-artists") {
@@ -316,7 +330,8 @@ async function toggleShot(tab) {
 
 // The area the page's box was drawn over, as the screen shows it, sent
 // as a picture. Taken before anything else, so no note of the
-// extension's own ("Connecting…") is in it.
+// extension's own ("Connecting…") is in it. Not sent: the answer has it
+// (`taken`, a data: URL), so trying again sends the same one.
 async function shoot(desc, tab) {
   let blob;
   try {
@@ -324,7 +339,8 @@ async function shoot(desc, tab) {
   } catch (e) {
     return { ok: false, error: `Couldn't take the screenshot: ${e?.message || e}` };
   }
-  return send(desc, tab, blob);
+  const r = await send(desc, tab, blob);
+  return r.ok ? r : { ...r, taken: `data:image/png;base64,${bytesToBase64(new Uint8Array(await blob.arrayBuffer()))}` };
 }
 
 // "Is this artist on my slides?" in `frameId`: where the right-click was
@@ -682,11 +698,8 @@ async function smallPicture(desc, side) {
     const urls = [desc.shown, ...(desc.urls || []).slice().reverse()].filter((u) => u && /^https?:/i.test(u));
     for (const u of urls) {
       try {
-        const r = await fetch(u, { credentials: "include" });
-        if (r.ok) {
-          blob = await r.blob();
-          break;
-        }
+        blob = (await fetchFile(u)).blob;
+        break;
       } catch {
         /* the next one */
       }
@@ -836,14 +849,93 @@ async function sendFromMenu(info, tab, mode) {
       name: "",
     };
     await ensureContent(tab);
-    const pics = info.mediaType === "video" ? [] : [info.srcUrl];
-    toast(tab, "Sending to On-Screen Notes…", "", [], pics);
-    const r = await send(desc, tab);
-    toast(tab, r.ok ? r.message : r.error, r.ok ? "ok" : "error", [], pics);
+    await sendFromHere(desc, tab, info.mediaType === "video" ? [] : [info.srcUrl]);
   }
 }
 
+// Send `desc` (or `blob`, its file) with no page script in charge of it:
+// its card in `tab` (with `pics`) says how it goes, is tried again while
+// that may help, and has a button for more. What it came to, as `send`.
+async function sendFromHere(desc, tab, pics = [], blob = null) {
+  const id = crypto.randomUUID();
+  const d = { ...desc, sendId: desc.sendId || id };
+  toast(tab, "Sending to On-Screen Notes…", "", [], pics, id);
+  const r = await globalThis.OSNSites.keepTrying((more) => send({ ...d, more }, tab, blob), {
+    again: (why, n, of) => toast(tab, `${why} — trying again (${n} of ${of})…`, "", [], pics, id),
+  });
+  if (r.ok && r.doubt) toast(tab, `${r.message} — ${r.doubt}`, "warn", [{ label: "Send it again", msg: { type: "osn-send-again", desc, pics } }], pics, id);
+  else toast(tab, r.ok ? r.message : r.error, r.ok ? "ok" : "error", r.ok ? [] : [{ label: "Retry", msg: { type: "osn-send-again", desc: d, pics } }], pics, id);
+  return r;
+}
+
+// ---- Staying awake, trying again ---------------------------------------
+
+// The browser stops this background once it has heard nothing for 30 s,
+// even in the middle of a download: the send is lost, and the page gets no
+// answer. Calling the browser now and then while something is under way
+// keeps it. `const done = stayAwake(); …; done();`
+let underWay = 0;
+let awake = 0;
+function stayAwake() {
+  if (!underWay++) awake = setInterval(() => Promise.resolve(api.runtime.getPlatformInfo()).catch(() => {}), 10_000);
+  return () => {
+    if (!--underWay) clearInterval(awake);
+  };
+}
+
+// An error that may pass by itself (the site or the app didn't answer):
+// what it stopped is tried again.
+function passing(text) {
+  return Object.assign(new Error(text), { retry: true });
+}
+
 // ---- Getting the file -------------------------------------------------
+
+// A site's answers that may be different in a moment.
+const TRY_LATER = new Set([408, 425, 429, 500, 502, 503, 504]);
+
+// The file at `url`: `{ blob, type }`, the type as the site says it. A
+// long one takes the time it takes, as long as something keeps coming.
+// Asked for twice at once (checked whether it is on a slide while it is
+// sent), it is fetched once: the browser would hold the second back.
+const fetching = new Map(); // url → its fetch under way
+function fetchFile(url) {
+  let got = fetching.get(url);
+  if (!got) {
+    got = fetchOnce(url).finally(() => fetching.delete(url));
+    fetching.set(url, got);
+  }
+  return got;
+}
+
+async function fetchOnce(url) {
+  const host = new URL(url).hostname;
+  const stop = new AbortController();
+  let timer = 0;
+  const heard = (ms = STALL_MS) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => stop.abort(), ms);
+  };
+  heard(FIRST_BYTE_MS);
+  try {
+    const r = await fetch(url, { credentials: "include", signal: stop.signal });
+    if (!r.ok) throw Object.assign(new Error(`${host} answered ${r.status}`), { retry: TRY_LATER.has(r.status), answered: true });
+    const type = r.headers.get("content-type") || "";
+    const counted = r.body && r.body.pipeThrough(new TransformStream({
+      transform(bytes, out) {
+        heard(STALL_MS);
+        out.enqueue(bytes);
+      },
+    }));
+    return { blob: await new Response(counted, { headers: { "Content-Type": type } }).blob(), type };
+  } catch (e) {
+    if (e.answered) throw e;
+    const stalled = stop.signal.aborted;
+    throw Object.assign(passing(stalled ? `${host} stopped answering` : `Couldn't reach ${host}`), { stalled });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function base64ToBytes(b64) {
   const bin = atob(b64);
@@ -919,7 +1011,10 @@ async function screenGrab(tab, desc) {
   await notes(false);
   let shot;
   try {
-    shot = await api.tabs.captureVisibleTab(tab.windowId, { format: "png" });
+    // What is captured is the tab in front: another by now, maybe.
+    const now = await api.tabs.get(tab.id);
+    if (!now.active) throw new Error("Its tab isn't in front");
+    shot = await api.tabs.captureVisibleTab(now.windowId, { format: "png" });
   } finally {
     notes(true);
   }
@@ -935,7 +1030,9 @@ async function screenGrab(tab, desc) {
   return c.convertToBlob({ type: "image/png" });
 }
 
-// `{ blob, name, grabbed }` for what `desc` describes.
+// `{ blob, name, grabbed, smaller }` for what `desc` describes. `desc.more`:
+// it is asked for again if this fails for a reason that may pass.
+// `smaller`: why it isn't the best version the page has.
 async function getFile(desc, tab) {
   // A video's frame the page wouldn't let be read: what the screen shows.
   if (desc.frame && !desc.dataUrl) {
@@ -954,25 +1051,29 @@ async function getFile(desc, tab) {
     throw new Error("It has no address to fetch it from");
   }
   let lastError = null;
+  let hiccup = null;
   for (const url of urls) {
     try {
-      const r = await fetch(url, { credentials: "include" });
-      if (!r.ok) {
-        lastError = new Error(`${new URL(url).hostname} answered ${r.status}`);
-        continue;
-      }
-      const blob = await r.blob();
-      const type = await sniff(blob, r.headers.get("content-type"));
+      const got = await fetchFile(url);
+      const type = await sniff(got.blob, got.type);
       if (!type) {
         lastError = new Error("That address gave something that is not a picture, GIF or video");
         continue;
       }
       const name = desc.name || globalThis.OSNSites?.nameFromUrl(url) || "";
-      return { blob: await readable(blob, type), name: named(name, APP_TYPES.has(type) ? type : "image/png") };
+      return { blob: await readable(got.blob, type), name: named(name, APP_TYPES.has(type) ? type : "image/png"), smaller: hiccup ? hiccup.message : "" };
     } catch (e) {
       lastError = e;
+      if (!e.retry) continue;
+      hiccup = e;
+      // The best one may come in a moment: asked for again before a smaller
+      // one does. Not after a minute's silence: that was its chance.
+      if (desc.more && !e.stalled) throw e;
     }
   }
+  // Asked for again first, if it is to be: the file itself beats what the
+  // screen shows of it.
+  if (hiccup && desc.more) throw hiccup;
   if (desc.kind !== "video" && desc.topFrame && desc.rect) {
     try {
       return { blob: await screenGrab(tab, desc), name: named(desc.name || "screen-grab", "image/png"), grabbed: true };
@@ -980,7 +1081,7 @@ async function getFile(desc, tab) {
       /* the fetch's error says more */
     }
   }
-  throw lastError || new Error("Couldn't fetch it");
+  throw hiccup || lastError || new Error("Couldn't fetch it");
 }
 
 // A file the page handed over: typed by its bytes, named.
@@ -988,6 +1089,25 @@ async function fromPage(blob, desc) {
   const type = await sniff(blob, blob.type);
   if (!type) throw new Error("Not a picture, GIF or video");
   return { blob: await readable(blob, type), name: named(desc.name, APP_TYPES.has(type) ? type : "image/png") };
+}
+
+// What is wrong with `file`, for a note ("" when nothing is): not the best
+// version the page has, or much smaller than the room the page gives it
+// (`desc.box`), as the blurry stand-in of one still loading is.
+async function doubts(file, desc) {
+  // A video's frame is meant to be what the screen shows.
+  if (file.grabbed) return desc.frame ? "" : "as shown on screen: the site would not hand over the file";
+  if (file.smaller) return `a smaller version: the full one didn't come (${file.smaller})`;
+  if (!desc.box) return "";
+  try {
+    const bmp = await createImageBitmap(file.blob);
+    const { width: w, height: h } = bmp;
+    bmp.close();
+    if (globalThis.OSNSites.stretched(w, h, desc.box)) return `only ${w}×${h}, shown at ${Math.round(desc.box.w)}×${Math.round(desc.box.h)} on the page: maybe its blurry stand-in`;
+  } catch {
+    /* not a picture */
+  }
+  return "";
 }
 
 // ---- Talking to the app -----------------------------------------------
@@ -1025,10 +1145,13 @@ async function connect() {
   const { port } = await settings();
   const install = await installId();
   let r;
+  const done = stayAwake();
   try {
     r = await fetch(`http://127.0.0.1:${port}/v1/pair`, { method: "POST", headers: { "X-OSN": "1", "X-OSN-Client": enc(browserName()), "X-OSN-Install": install } });
   } catch {
-    throw new Error(NOT_RUNNING);
+    throw passing(NOT_RUNNING);
+  } finally {
+    done();
   }
   const j = await r.json().catch(() => ({}));
   if (r.ok && j.token) {
@@ -1063,12 +1186,26 @@ async function post(file, desc, token, port, more = {}) {
     "X-OSN-Author": enc(desc.author),
     "X-OSN-Site": enc(desc.site),
     "X-OSN-Media": enc((desc.urls || [])[0] || ""),
+    ...sendHeader(desc),
   };
   try {
     return await fetch(`http://127.0.0.1:${port}/v1/media`, { method: "POST", headers, body: file.blob });
   } catch {
-    throw new Error(NOT_RUNNING);
+    throw passing(NOT_RUNNING);
   }
+}
+
+// One send's own id, the same for each try of it: one that got through but
+// whose answer was lost isn't put on the slide twice.
+function sendHeader(desc) {
+  return desc.sendId ? { "X-OSN-Send": enc(desc.sendId) } : {};
+}
+
+// The app said no (its answer `r`, read as `j`), as an error.
+function turnedDown(r, j) {
+  const why = refusal(j) || `On-Screen Notes turned it down: ${j.error || r.status}`;
+  // Cut short on the way (400), or it couldn't just now.
+  return r.status === 400 || r.status >= 500 ? passing(why) : new Error(why);
 }
 
 // The site's cookies for `url`, for yt-dlp: a post seen while logged in
@@ -1092,9 +1229,10 @@ async function cookiesFor(url, tab) {
 // yt-dlp. `{ ok, message }`; `{ ok: false, fallback: true }` when the app
 // can't (no yt-dlp), so the page records it instead.
 async function sendLink(desc, link, tab) {
+  const done = stayAwake();
   try {
     const app = await appStatus();
-    if (!app.running) throw new Error(NOT_RUNNING);
+    if (!app.running) throw passing(NOT_RUNNING);
     let { port, token } = await settings();
     if (!token || !app.paired) {
       toast(tab, "Connecting — press Connect in On-Screen Notes", "");
@@ -1113,30 +1251,36 @@ async function sendLink(desc, link, tab) {
       "X-OSN-Post": enc(desc.post || link),
       "X-OSN-Author": enc(desc.author),
       "X-OSN-Site": enc(desc.site),
+      ...sendHeader(desc),
     };
     let r;
     try {
       r = await fetch(`http://127.0.0.1:${port}/v1/link`, { method: "POST", headers, body });
     } catch {
-      throw new Error(NOT_RUNNING);
+      throw passing(NOT_RUNNING);
     }
     const j = await r.json().catch(() => ({}));
     if (r.ok) return { ok: true, message: `Downloading the video in On-Screen Notes — it lands${x.target ? ` on ${slideTitle(x.target)}` : " on the slide"} when done` };
     if (j.error === "ytdlp") return { ok: false, fallback: true, error: "yt-dlp isn't installed" };
-    throw new Error(refusal(j) || `On-Screen Notes turned it down: ${j.error || r.status}`);
+    throw turnedDown(r, j);
   } catch (e) {
-    return { ok: false, error: e?.message || String(e) };
+    return { ok: false, error: e?.message || String(e), retry: !!e?.retry };
+  } finally {
+    done();
   }
 }
 
 // Fetch what `desc` describes (or take `blob`, already fetched) and send
-// it to the app: `{ ok, message }` or `{ ok: false, error }`.
+// it to the app: `{ ok, message, doubt }` (`doubt`: why it may not be the
+// picture in full) or `{ ok: false, error, retry }` (`retry`: it may work
+// in a moment; `OSNSites.keepTrying` sees to that).
 async function send(desc, tab, blob = null) {
+  const done = stayAwake();
   try {
     // Asked first, so nothing is fetched for an app that isn't there,
     // and a token the app no longer knows is replaced before sending.
     const app = await appStatus();
-    if (!app.running) throw new Error(NOT_RUNNING);
+    if (!app.running) throw passing(NOT_RUNNING);
     let { port, token } = await settings();
     if (!token || !app.paired) {
       toast(tab, "Connecting — press Connect in On-Screen Notes", "");
@@ -1153,17 +1297,18 @@ async function send(desc, tab, blob = null) {
       r = await post(file, desc, token, port, x.headers);
     }
     const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(refusal(j) || `On-Screen Notes turned it down: ${j.error || r.status}`);
+    if (!r.ok) throw turnedDown(r, j);
     const who = desc.author && !x.tags ? ` — posted by @${desc.author}` : "";
-    const grab = file.grabbed ? " (as shown on screen: the site would not hand over the file)" : "";
     refreshSlides();
     forgetArtists([desc.author, ...(desc.tags || [])]);
     // `sent`: what the app knows it by, to tag it later (an app from
     // before this answers without it).
     const sent = Number.isInteger(j.sent) ? j.sent : null;
-    return { ok: true, message: `Sent to On-Screen Notes${sentNote(x)}${who}${grab}`, sent };
+    return { ok: true, message: `Sent to On-Screen Notes${sentNote(x)}${who}`, sent, doubt: await doubts(file, desc) };
   } catch (e) {
-    return { ok: false, error: e?.message || String(e) };
+    return { ok: false, error: e?.message || String(e), retry: !!e?.retry };
+  } finally {
+    done();
   }
 }
 
@@ -1296,14 +1441,15 @@ async function sendPicked(l, pick) {
   const source = { id: l.sourceTabId };
   const file = lensFiles.get(l.id);
   let r;
-  if (l.sent) r = pick.author ? await tagSent(l.desc, pick) : { ok: true, message: "Left without an artist" };
-  else r = file ? await send(desc, source, file.blob) : await send(desc, source);
+  if (l.sent) {
+    r = pick.author ? await tagSent(l.desc, pick) : { ok: true, message: "Left without an artist" };
+    toast(source, r.ok ? r.message : r.error, r.ok ? "ok" : "error");
+  } else r = await sendFromHere(desc, source, [desc.shown].filter(Boolean), file && !file.smaller ? file.blob : null);
   if (r.ok && pick.author) await rememberArtist(pick.author, pick.site);
   await lensSave(null);
   lensFiles.delete(l.id);
   await Promise.resolve(api.tabs.remove(l.tabId)).catch(() => {});
   await Promise.resolve(api.tabs.update(l.sourceTabId, { active: true })).catch(() => {});
-  toast(source, r.ok ? r.message : r.error, r.ok ? "ok" : "error");
   return r;
 }
 

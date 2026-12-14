@@ -29,6 +29,8 @@ const MAX_COOKIES: u64 = 1 << 20;
 const MAX_PICTURE: u64 = 64 << 20;
 /// How long a check waits for the app's pictures to be read.
 const CHECK_WAIT: Duration = Duration::from_secs(20);
+/// How many sends are remembered by their id (`X-OSN-Send`).
+const LANDED: usize = 512;
 
 /// What came in, for the UI thread.
 pub enum Event {
@@ -192,6 +194,41 @@ struct Shared {
     /// The slides things can be sent to (the UI thread keeps it up to
     /// date).
     slides: Mutex<Slides>,
+    /// The last sends taken, by the id the extension gave each
+    /// (`X-OSN-Send`), with the number each was answered: a send tried
+    /// again because its answer was lost on the way gets that answer again
+    /// instead of a second copy.
+    landed: Mutex<std::collections::VecDeque<(String, u64)>>,
+}
+
+impl Shared {
+    fn landed(&self) -> std::sync::MutexGuard<'_, std::collections::VecDeque<(String, u64)>> {
+        self.landed.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The number a send with this id was answered, if it was taken.
+    fn landed_as(&self, id: &str) -> Option<u64> {
+        if id.is_empty() {
+            return None;
+        }
+        self.landed().iter().find(|(k, _)| k == id).map(|(_, n)| *n)
+    }
+}
+
+/// Remember send `id` as answered with `n` (no id: nothing to remember).
+fn remember(landed: &mut std::collections::VecDeque<(String, u64)>, id: &str, n: u64) {
+    if id.is_empty() {
+        return;
+    }
+    if landed.len() >= LANDED {
+        landed.pop_front();
+    }
+    landed.push_back((id.to_string(), n));
+}
+
+/// The id the extension gave a send, the same for each try of it.
+fn send_id(req: &Request) -> String {
+    req.text("x-osn-send").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(64).collect()
 }
 
 /// The slides, as the extension may ask about them.
@@ -273,6 +310,7 @@ impl Link {
             count: AtomicU64::new(0),
             queue: Mutex::new(Queue::default()),
             slides: Mutex::new(Slides::default()),
+            landed: Mutex::new(std::collections::VecDeque::new()),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let failed = match TcpListener::bind(("127.0.0.1", port)) {
@@ -569,6 +607,11 @@ fn target(extra: &Extra, shared: &Shared) -> Result<String, (u16, String)> {
 /// Take the file in, then tell the UI. Turned away at once when its slide
 /// is locked, so the browser can say so.
 fn receive(req: &Request, stream: &mut impl Read, shared: &Shared, taken: &mut bool) -> (u16, String) {
+    // Taken already: its answer was lost, so it is tried again.
+    let id = send_id(req);
+    if let Some(n) = shared.landed_as(&id) {
+        return (200, format!("{{\"ok\":true,\"sent\":{n}}}"));
+    }
     let extra = extra_of(req);
     if let Err(no) = target(&extra, shared) {
         return no;
@@ -591,10 +634,18 @@ fn receive(req: &Request, stream: &mut impl Read, shared: &Shared, taken: &mut b
         return (400, http::error_json("cut short"));
     }
     let source = source_of(req);
+    // Two tries of one send at once: the one that got here first is it.
+    let mut landed = shared.landed();
+    if let Some(n) = (!id.is_empty()).then(|| landed.iter().find(|(k, _)| *k == id).map(|(_, n)| *n)).flatten() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return (200, format!("{{\"ok\":true,\"sent\":{n}}}"));
+    }
     if shared.events.lock().unwrap_or_else(|e| e.into_inner()).send(Event::Media { path, source, extra }).is_err() {
         let _ = std::fs::remove_dir_all(&dir);
         return (503, http::error_json("app closing"));
     }
+    remember(&mut landed, &id, n);
+    drop(landed);
     shared.ctx.request_repaint();
     // The number names it for `/v1/tag-sent`, whatever its address.
     (200, format!("{{\"ok\":true,\"sent\":{n}}}"))
@@ -985,6 +1036,15 @@ fn link(req: &Request, stream: &mut impl Read, shared: &Arc<Shared>, taken: &mut
         return (413, http::error_json("too big"));
     }
     let n = shared.count.fetch_add(1, Ordering::Relaxed);
+    // Downloading already: its answer was lost, so it is asked again.
+    let id = send_id(req);
+    {
+        let mut landed = shared.landed();
+        if !id.is_empty() && landed.iter().any(|(k, _)| *k == id) {
+            return (202, "{\"ok\":true}".to_string());
+        }
+        remember(&mut landed, &id, n);
+    }
     let dir = shared.incoming.join(n.to_string());
     let cookies = (len > 0).then(|| dir.join("cookies.txt"));
     *taken = true;
@@ -1273,8 +1333,11 @@ mod tests {
         let answer = asker.join().unwrap();
         assert!(answer.contains("200 OK"), "{answer}");
         let token = answer.split("\"token\":\"").nth(1).unwrap().split('"').next().unwrap().to_string();
-        let ok = send(&media(&token), b"\x89PNG");
+        // Tried again with the same id (its answer lost): taken once.
+        let once = media(&token).replace("X-OSN-Site", "X-OSN-Send: abc-1\r\nX-OSN-Site");
+        let ok = send(&once, b"\x89PNG");
         assert!(ok.contains("{\"ok\":true,\"sent\":"), "{ok}");
+        assert_eq!(send(&once, b"\x89PNG"), ok, "the same answer again");
         let sent: u64 = ok.split("\"sent\":").nth(1).unwrap().trim_end_matches('}').parse().unwrap();
         let ev = (0..200).find_map(|_| link.try_event().or_else(|| { std::thread::sleep(Duration::from_millis(10)); None }));
         match ev {
@@ -1288,6 +1351,10 @@ mod tests {
             }
             _ => panic!("no media"),
         }
+        assert!(next_event(&link).is_none(), "the second try isn't a second picture");
+        let other = send(&media(&token).replace("X-OSN-Site", "X-OSN-Send: abc-2\r\nX-OSN-Site"), b"\x89PNG");
+        assert!(other.contains("{\"ok\":true,\"sent\":") && other != ok, "{other}");
+        assert!(matches!(next_event(&link), Some(Event::Media { .. })));
         assert!(link.status().contains("connected: Firefox"), "{}", link.status());
         drop(link);
         let _ = std::fs::remove_dir_all(&dir);

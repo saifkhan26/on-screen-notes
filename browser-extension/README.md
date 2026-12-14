@@ -42,13 +42,27 @@ browsers (Manifest V3).
 - **Notes on the page**: each thing you do gets its own card, bottom right,
   with the picture it is about. It shows at once with a spinner ("Sending to
   On-Screen Notes…", "Sending 2 of 5…") and turns into what came of it (it
-  pulses then). Cards stay in the order you started things — the bottom one
-  is the latest; finished older ones are dimmed. Errors and warnings (red)
-  stay until you close them (×) or use a button on them; the rest go by
-  themselves, and the pointer over them holds them. More than four: the ones
-  that went fine go first. They are left out of screen grabs.
-- **Already on a slide?** Sending a picture you have asks first: the same key
-  again sends it anyway (or *Send it anyway* / *Show it* on the note). Several
+  pulses then). The cards pile up: the latest in front, the ones before it
+  behind (their top edges show), and a line over the pile says how those are
+  doing ("2 in progress · 1 problem"; red when something failed, yellow for a
+  warning). Point at the
+  pile and it spreads into a list, the latest at the bottom (it scrolls when
+  there are many), with *Close all* for the finished ones. Something still
+  under way stays until it is done; errors (red) until you close them (×) or
+  use a button on them; warnings (yellow: nothing broke, but look) go by
+  themselves after 20 seconds, the rest sooner (the pointer over them holds
+  them). They are left out of screen grabs.
+- **When a send fails** for a reason that may pass (the site or the app didn't
+  answer, or answered "try later", or the connection broke), it is tried again
+  by itself — up to 4 times over about 8 seconds, the card saying so. Failed
+  for good, the card has *Retry* (*Retry those 3* for several). A try that got
+  through but whose answer was lost isn't put on the slide twice. Recordings,
+  screenshots and video frames are kept, so *Retry* sends the same one. While a
+  send is under way the extension keeps the browser from putting it to sleep
+  (it did after 30 seconds, losing slow sends).
+- **Already on a slide?** Sending a picture you have asks first, on a yellow
+  note: the same key again sends it anyway (or *Send it anyway* / *Show it* on
+  the note). Several
   at once leave copies out and say how many. Options: Ask / Skip / Send.
   When the copy on your slides has no artist's tag, the note offers
   *Tag it #handle*: who posted it goes on that copy (every copy without an
@@ -107,7 +121,7 @@ browsers (Manifest V3).
   nothing in the app lets go of the place: the next one lands mid-view. The app
   remembers these places until it is closed.
 - **A locked slide** takes nothing: the note says which slide is locked, before
-  anything is fetched or recorded, with *Try again* for once you unlocked it.
+  anything is fetched or recorded, with *Retry* for once you unlocked it.
 - **Tags for what you send…** (right-click menu): type some tags once; everything
   you send gets them until you clear them.
 - **Who posted it**: on X, Instagram, Bluesky, DeviantArt, Tumblr and
@@ -121,7 +135,17 @@ browsers (Manifest V3).
 - The biggest version is fetched where the site has one (X `name=orig`,
   Pinterest `/originals/`, ArtStation `4k`, the largest `srcset` entry). Picture
   types the app can't read (AVIF, SVG…) are turned into PNG first. A picture
-  whose file the site refuses is sent as the screen shows it.
+  whose file the site refuses is sent as the screen shows it (while its tab is
+  in front).
+- **Still loading, blurry on the page?** The file itself is fetched, so one
+  half loaded comes whole. Behind a blurry stand-in the real one is looked for:
+  in the same spot on the page, and where sites keep its address until it is
+  loaded (`data-src`, `data-srcset` and the like, or the copy for browsers
+  without scripts). The best version is tried again before a smaller one goes
+  instead. When what went may still not be the picture in full (a smaller
+  version, one shown at twice its size or more, or a screen grab), the note is
+  yellow and says why, with *Send it again* for once the page has loaded it
+  (that is a new picture: the small one stays on the slide).
 
 - **Videos that only stream** (`blob:` addresses — Instagram, X and most
   players) come in two ways:

@@ -238,3 +238,46 @@ test("a copy tagged with someone else says so", () => {
   assert.equal(S.tagWords(["kaizin_art"]), "#kaizin_art");
   assert.equal(S.tagWords(["a", "b", "c", "d"]), "#a #b +2");
 });
+
+test("a send that may work in a moment is tried again, then gives up", async () => {
+  const waits = [0, 0, 0];
+  let n = 0;
+  const heard = [];
+  const r = await S.keepTrying(
+    async (more) => {
+      n++;
+      return n < 3 ? { ok: false, error: "Couldn't reach x.com", retry: true, more } : { ok: true, more };
+    },
+    { waits, again: (why, k, of) => heard.push(`${why} ${k}/${of}`) },
+  );
+  assert.deepEqual(r, { ok: true, more: true });
+  assert.deepEqual(heard, ["Couldn't reach x.com 2/4", "Couldn't reach x.com 3/4"]);
+  // Never answering, or throwing, is a reason to try again; the last try is told it is the last.
+  const told = [];
+  const gone = await S.keepTrying(async (more) => (told.push(more), n++ % 2 ? null : Promise.reject(new Error("port closed"))), { waits });
+  assert.equal(gone.ok, false);
+  assert.match(gone.error, /stopped the extension.*tried 4 times/);
+  assert.deepEqual(told, [true, true, true, false]);
+  // A refusal that won't change is not tried again.
+  let tries = 0;
+  const locked = await S.keepTrying(async () => (tries++, { ok: false, error: "slide 2 is locked" }), { waits });
+  assert.deepEqual([tries, locked.error], [1, "slide 2 is locked"]);
+});
+
+test("a lazy picture's real address is found where sites keep it", () => {
+  const of = (attrs, sets) => S.lazyUrls((n) => attrs[n] ?? null, "https://blog.example/post/1", sets);
+  assert.deepEqual(of({ "data-src": "/img/full.jpg" }), ["https://blog.example/img/full.jpg"]);
+  assert.deepEqual(of({ "data-srcset": "a-300.jpg 300w, a-1600.jpg 1600w", "data-src": "//cdn.example/a.jpg" }), ["https://blog.example/post/a-1600.jpg", "https://cdn.example/a.jpg"]);
+  assert.deepEqual(of({}, ["b.webp 2x, c.webp 1x"]), ["https://blog.example/post/b.webp"]);
+  // Flags, numbers and blanks other scripts keep there are no addresses.
+  assert.deepEqual(of({ "data-lazy": "true", "data-original": "1234", "data-src": "data:image/gif;base64,R0lGOD", "data-full-src": "javascript:alert(1)" }), []);
+});
+
+test("a picture shown at twice its size or more looks like a stand-in", () => {
+  assert.equal(S.stretched(32, 24, { w: 640, h: 480 }), true);
+  assert.equal(S.stretched(500, 400, { w: 640, h: 480 }), false);
+  // Cropped to fill (a banner of a tall picture): only one side is stretched.
+  assert.equal(S.stretched(600, 900, { w: 600, h: 100 }), false);
+  assert.equal(S.stretched(0, 0, { w: 640, h: 480 }), false); // not loaded: can't say
+  assert.equal(S.stretched(32, 24, null), false);
+});
