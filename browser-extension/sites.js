@@ -359,6 +359,8 @@
   // default, empty for none.
   // "who": the artist of what is under the pointer (a post, a link to
   // them, their page); "text": the highlighted text.
+  // "slide-1" … "slide-9", the number keys: to the slide that has that
+  // number (`slots` in storage), whatever "Send to" says.
   const KEY_ACTIONS = [
     { id: "send", label: "Send what's under the pointer", where: "pointer", mode: "send", key: "Alt+Shift+D" },
     { id: "send-tagged", label: "Send what's under the pointer, tagged with who posted it", where: "pointer", mode: "tagged", key: "Alt+Shift+F" },
@@ -380,7 +382,58 @@
     // link under the pointer.
     { id: "tag-artist", label: "Tag as the artist (Find artist): the highlighted name, or the link under the pointer", where: "link", key: "Alt+Shift+T" },
     { id: "same-artist", label: "Same as the last artist (Find artist)", where: "page", key: "" },
+    ...Array.from({ length: 9 }, (_, i) => ({
+      id: `slide-${i + 1}`,
+      label: `Send what's under the pointer to number key ${i + 1}'s slide, tagged with who posted it`,
+      where: "pointer",
+      mode: "tagged",
+      slot: i + 1,
+      key: `Alt+Shift+${i + 1}`,
+    })),
   ];
+
+  // ---- Slides ---------------------------------------------------------
+
+  // A slide (`{ index, name }`) as the app calls it: "Slide 14 · hands".
+  function slideTitle(s) {
+    return `Slide ${s.index + 1}${s.name ? ` · ${s.name}` : ""}`;
+  }
+
+  // The slides to offer for what was typed, eight at most: by number or
+  // name — the number itself first, then names that start with it. With
+  // nothing typed, `recent` (the open one, then the last visited).
+  function matchSlides(all, recent, typed) {
+    const q = String(typed || "").trim().toLowerCase().replace(/^slide\s+(?=\d)/, "");
+    if (!q) return recent.slice(0, 8);
+    const rank = (s) => {
+      const name = (s.name || "").toLowerCase();
+      if (String(s.index + 1) === q) return 0;
+      if (name.startsWith(q)) return 1;
+      if (name.includes(q)) return 2;
+      return String(s.index + 1).startsWith(q) ? 3 : 4;
+    };
+    return all.map((s) => [rank(s), s]).filter(([r]) => r < 4).sort((a, b) => a[0] - b[0]).slice(0, 8).map(([, s]) => s);
+  }
+
+  // A tag's letters and digits alone, to compare it whatever its case,
+  // dots and dashes.
+  function fold(t) {
+    return String(t || "").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+  }
+
+  // "#kaizin_art", "#a #b", "#a #b +2": tags in a button or a note.
+  function tagWords(tags) {
+    const more = tags.length > 2 ? ` +${tags.length - 2}` : "";
+    return tags.slice(0, 2).map((t) => `#${t}`).join(" ") + more;
+  }
+
+  // How a picture's copies are tagged (`ways`: a list of artists' tags for
+  // each way) when none of them is by `names`, spelled one way or another
+  // (who it would be tagged with now); none when one is.
+  function otherTags(ways, names) {
+    const same = new Set(names.map(fold).filter(Boolean));
+    return ways.some((way) => way.some((t) => same.has(fold(t)))) ? [] : ways;
+  }
 
   function defaultKeys() {
     return Object.fromEntries(KEY_ACTIONS.map((a) => [a.id, a.key]));
@@ -442,10 +495,67 @@
     return { ok: true, note: "" };
   }
 
+  // ---- Blurry stand-ins ---------------------------------------------------
+
+  // Where sites keep a picture's real address until it is loaded, while its
+  // `src` is a small blurry stand-in (or a blank one).
+  const LAZY_SETS = ["data-srcset", "data-lazy-srcset", "data-original-set"];
+  const LAZY_SRCS = [
+    "data-src", "data-lazy-src", "data-original", "data-lazy", "data-actualsrc", "data-hi-res-src", "data-full-src", "data-fullsrc",
+    "data-large-file", "data-orig-file", "data-large_image",
+  ];
+
+  // The addresses a picture's lazy-load attributes give, best first.
+  // `attr(name)` reads one of its attributes (null without it), `sets` are
+  // more `srcset`s of it; `base`: the page's address.
+  function lazyUrls(attr, base, sets = []) {
+    const best = largestFromSrcset([...LAZY_SETS.map(attr), ...sets], base);
+    const out = best ? [best] : [];
+    for (const name of LAZY_SRCS) {
+      const v = (attr(name) || "").trim();
+      // An address, not a flag or a number some other script keeps there.
+      if (!/^(https?:)?\/\/|^\.{0,2}\/|^[^\s:]+\.(jpe?g|png|webp|gif|avif|bmp)(\?|$)/i.test(v)) continue;
+      try {
+        out.push(new URL(v, base).href);
+      } catch {
+        /* a broken address */
+      }
+    }
+    return [...new Set(out.filter((u) => /^https?:/i.test(u)))];
+  }
+
+  // Whether a picture `w` × `h` is shown at least twice its size in `box`
+  // (`{ w, h }`, in page pixels): it looks blurry, as a stand-in does.
+  function stretched(w, h, box) {
+    return !!box && w > 0 && h > 0 && Math.min(box.w / w, box.h / h) >= 2;
+  }
+
+  // ---- Trying again ------------------------------------------------------
+
+  // How long after each failed try the next one comes.
+  const RETRY_WAITS = [1000, 2500, 5000];
+
+  // What `attempt` came to: `{ ok, … }` or `{ ok: false, error, retry }`.
+  // While it fails for a reason that may pass (`retry`), or never answers
+  // (the browser stopped the extension's background under it), it is tried
+  // again. `attempt` is told whether another try follows if it fails;
+  // `again(error, n, of)` hears, before each wait, that try `n` of `of` is
+  // next.
+  async function keepTrying(attempt, { again = () => {}, waits = RETRY_WAITS } = {}) {
+    const of = waits.length + 1;
+    for (let n = 1; ; n++) {
+      const r = (await (async () => attempt(n < of))().catch(() => null)) || { ok: false, error: "The browser stopped the extension while it was sending", retry: true };
+      if (r.ok || !r.retry) return r;
+      if (n === of) return { ...r, error: of > 1 ? `${r.error} — tried ${of} times` : r.error };
+      again(r.error, n + 1, of);
+      await new Promise((done) => setTimeout(done, waits[n - 1]));
+    }
+  }
+
   const api = {
     biggerUrls, splitSrcset, largestFromSrcset, authorFromUrl, xPostFromHref, isIgUser, isXUser, bskyHandle, nameFromUrl,
     isFeedUrl, netscapeCookies, unwrapGoogle, authorFromLink, handleFromText, selectionText, creditIn,
-    KEY_ACTIONS, defaultKeys, mergeKeys, keyName, keyCombo, keyCheck,
+    KEY_ACTIONS, defaultKeys, mergeKeys, keyName, keyCombo, keyCheck, slideTitle, matchSlides, fold, tagWords, otherTags, keepTrying, lazyUrls, stretched,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.OSNSites = api;

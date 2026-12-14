@@ -206,6 +206,31 @@ fn has_artist(shape: &Shape, artists: &HashSet<String>) -> bool {
     shape.tags().iter().any(|t| artists.contains(&crate::canvas::units::tag_key(t)))
 }
 
+/// The artists' tags (`artists`, `tag_key`s) on the copies of a picture,
+/// given each one's tags: a list for each way they are tagged, the one on
+/// most copies first (at most three), and how many copies have none.
+fn artists_on<'a>(copies: impl Iterator<Item = &'a [String]>, artists: &HashSet<String>) -> (Vec<Vec<String>>, usize) {
+    use crate::canvas::units::tag_key;
+    // The tags' keys in order, the tags as spelled, how many copies.
+    let mut ways: Vec<(Vec<String>, Vec<String>, usize)> = Vec::new();
+    let mut untagged = 0;
+    for tags in copies {
+        let tags: Vec<String> = tags.iter().filter(|t| artists.contains(&tag_key(t))).cloned().collect();
+        if tags.is_empty() {
+            untagged += 1;
+            continue;
+        }
+        let mut keys: Vec<String> = tags.iter().map(|t| tag_key(t)).collect();
+        keys.sort();
+        match ways.iter_mut().find(|w| w.0 == keys) {
+            Some(w) => w.2 += 1,
+            None => ways.push((keys, tags, 1)),
+        }
+    }
+    ways.sort_by_key(|w| std::cmp::Reverse(w.2));
+    (ways.into_iter().take(3).map(|w| w.1).collect(), untagged)
+}
+
 /// What `shape` is known by in the sources (`browser_link::shape_key`),
 /// the bytes of a picture kept in its slide hashed only once.
 fn key_of(shape: &Shape, cache: &mut HashMap<(usize, usize), String>) -> Option<String> {
@@ -325,7 +350,7 @@ impl OnScreenNotesApp {
         self.answer_tag_asks();
         let waiting = std::mem::take(&mut self.browser.waiting);
         for (path, imported, name, since) in waiting {
-            self.insert_sent(&path, imported, &name, false, canvas_rect, ctx.pixels_per_point(), Some(since));
+            self.insert_sent(&path, imported, &name, canvas_rect, ctx.pixels_per_point(), Some(since));
         }
         for (text, extra, page, since) in std::mem::take(&mut self.browser.texts) {
             self.place_sent_text(text, extra, page, since, canvas_rect);
@@ -352,8 +377,7 @@ impl OnScreenNotesApp {
                 break;
             }
         }
-        let slides: Vec<(usize, String)> = order.into_iter().map(|i| (i, c.name(i).to_string())).collect();
-        link.set_slides(active, &slides);
+        link.set_slides(active, &order, (0..c.count()).map(|i| (c.name(i), c.is_locked(i))));
     }
 
     /// Every picture's print on the slides (as `PictureIndex` has them),
@@ -398,7 +422,8 @@ impl OnScreenNotesApp {
     }
 
     /// Answer "already on a slide?": the slides holding a copy of each
-    /// picture asked about (at most five), once the slides' prints are in.
+    /// picture asked about (at most five) and the artists' tags on the
+    /// copies, once the slides' prints are in.
     fn answer_checks(&mut self) {
         if self.browser.checks.is_empty() {
             return;
@@ -411,12 +436,12 @@ impl OnScreenNotesApp {
         let artists = self.browser.artist_set().unwrap_or_default();
         for (print, reply, _) in std::mem::take(&mut self.browser.checks) {
             let copies: Vec<&PrintSpot> = list.iter().filter(|p| print.duplicate_of(&p.print)).collect();
-            let untagged = copies.iter().filter(|p| self.spot_shape(p).is_some_and(|s| !has_artist(s, &artists))).count();
+            let (tags, untagged) = artists_on(copies.iter().filter_map(|p| self.spot_shape(p)).map(Shape::tags), &artists);
             let mut slides: Vec<usize> = copies.iter().map(|p| p.slide).collect();
             slides.sort_unstable();
             slides.dedup();
             let slides = slides.into_iter().take(5).map(|s| (s, self.canvases.name(s).to_string())).collect();
-            let _ = reply.send(Copies { slides, copies: copies.len(), untagged });
+            let _ = reply.send(Copies { slides, copies: copies.len(), untagged, tags });
         }
     }
 
@@ -502,19 +527,16 @@ impl OnScreenNotesApp {
     fn target_slide(&self, extra: &Extra) -> usize {
         let c = &self.canvases;
         let active = c.active_index();
-        let Some((i, name)) = &extra.slide else { return active };
-        if *i < c.count() && (name.is_empty() || c.name(*i) == name) {
-            return *i;
-        }
-        (0..c.count()).find(|&k| !name.is_empty() && c.name(k) == name).unwrap_or(active)
+        let Some(asked) = &extra.slide else { return active };
+        crate::browser_link::find_slide(asked, c.count(), |k| c.name(k)).unwrap_or(active)
     }
 
     /// Insert a file sent from the browser once imported: on the slide it
-    /// was sent to (the open one unless the extension said), with the
+    /// was sent to (the open one unless the extension said), beside what
+    /// is selected there or was put there last (`beside_sent`), with the
     /// tags the user gave it. `since`: it has waited for its slide to be
     /// read since then.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn insert_sent(&mut self, path: &Path, imported: crate::media::import::Imported, name: &str, beside: bool, canvas_rect: egui::Rect, ppp: f32, since: Option<Instant>) {
+    pub(super) fn insert_sent(&mut self, path: &Path, imported: crate::media::import::Imported, name: &str, canvas_rect: egui::Rect, ppp: f32, since: Option<Instant>) {
         let Some((source, mut extra)) = self.browser.sent.get(path).cloned() else { return };
         if !extra.tags.is_empty() {
             // A reposter's handle is never the artist, whatever came with it.
@@ -528,7 +550,7 @@ impl OnScreenNotesApp {
         }
         let mut slide = self.target_slide(&extra);
         let active = self.canvases.active_index();
-        if slide != active && self.canvases.slide(slide).is_none() {
+        if self.canvases.slide(slide).is_none() {
             let since = since.unwrap_or_else(Instant::now);
             if since.elapsed() < SLIDE_WAIT {
                 self.canvases.prefetch(slide);
@@ -565,15 +587,25 @@ impl OnScreenNotesApp {
         if !extra.tags.is_empty() {
             self.browser.artists_changed();
         }
+        let (pan, zoom) = self.canvases.slide(slide).map(|c| (c.pan, c.zoom.max(1e-3))).unwrap_or(([0.0, 0.0], 1.0));
+        let mut shape = super::media::media_shape(imported, None, pan, zoom, canvas_rect, ppp, extra.tags.clone());
+        if let Some((a, b)) = self.beside_sent(slide, crate::canvas::canvas::shape_bounds(&shape), canvas_rect) {
+            shape.transform(a, b);
+        }
+        let spot = crate::canvas::canvas::shape_bounds(&shape);
         if slide == active {
-            self.insert_media(imported, None, beside, canvas_rect, ppp, extra.tags.clone());
+            self.insert_and_select(Vec::new(), vec![shape], [0.0, 0.0]);
+            // Already on a slide? Ringed if so (`app::dup_check`).
+            self.dup_watch_selection();
         } else {
-            let (pan, zoom) = self.canvases.slide(slide).map(|c| (c.pan, c.zoom.max(1e-3))).unwrap_or(([0.0, 0.0], 1.0));
-            let shape = super::media::media_shape(imported, None, pan, zoom, canvas_rect, ppp, extra.tags.clone());
             self.canvases.edit_slide_in_view(slide, pan, zoom, |c| {
                 let li = c.active_layer;
                 c.insert_objects(li, Vec::new(), vec![shape]);
             });
+        }
+        // The next one sent there goes on from it, whatever is open then.
+        if let Some(l) = self.canvases.landing_mut(slide) {
+            l.note(spot);
         }
         self.browser_import_done(path, Some(key), name, slide);
         if let (Some((t, other)), Some((text, _))) = (alike.first(), self.toast.as_mut()) {
@@ -1491,7 +1523,7 @@ impl OnScreenNotesApp {
 
 #[cfg(test)]
 mod tests {
-    use super::known_tag;
+    use super::{artists_on, known_tag};
     use crate::canvas::TagCount;
 
     fn index(tags: &[&str]) -> Vec<TagCount> {
@@ -1511,5 +1543,20 @@ mod tests {
         assert_eq!(known_tag(&i, "AB").unwrap().tag, "ab");
         assert!(known_tag(&i, "nobody").is_none());
         assert!(known_tag(&i, "...").is_none());
+    }
+
+    #[test]
+    fn copies_say_how_they_are_tagged() {
+        let artists = ["kaizin_art", "kzn", "antin"].iter().map(|t| t.to_string()).collect();
+        let copies: Vec<Vec<String>> = [&["kzn"][..], &["hands"], &["Kaizin_Art", "hands", "antin"], &[], &["antin", "kaizin_art"]]
+            .iter()
+            .map(|tags| tags.iter().map(|t| t.to_string()).collect())
+            .collect();
+        let (ways, untagged) = artists_on(copies.iter().map(Vec::as_slice), &artists);
+        // The way on two copies first, whatever the order and case; what
+        // the picture shows ("hands") is no artist.
+        assert_eq!(ways, [vec!["Kaizin_Art".to_string(), "antin".to_string()], vec!["kzn".to_string()]]);
+        assert_eq!(untagged, 2);
+        assert_eq!(artists_on(std::iter::empty(), &artists), (Vec::new(), 0));
     }
 }

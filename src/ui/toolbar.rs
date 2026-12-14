@@ -51,7 +51,7 @@ pub fn show(
     snaps: (&mut bool, &mut bool, &mut bool),
     // New media beside the selected picture: what it matches and which
     // side, in the settings popup.
-    beside: (&mut BesideFit, &mut BesideSide),
+    beside: (&mut BesideFit, &mut BesideSide, &mut bool),
     // Picture search on / off and where it is, then the browser link on /
     // off, where it is, and "Disconnect all" (set when clicked), in the
     // settings popup.
@@ -180,6 +180,7 @@ pub fn show(
                         keep_proportions: snaps.2,
                         beside_fit: beside.0,
                         beside_side: beside.1,
+                        beside_wrap: beside.2,
                         picture_search: services.0,
                         picture_status: services.1,
                         browser_link: services.2,
@@ -860,6 +861,7 @@ fn fixed_help_sections(keys: &ParsedHotkeys) -> Vec<HelpSection> {
             ("Insert",                      s("film button / drop a file")),
             ("Play / pause",                k(c.media_play_pause)),
             ("Previous / next frame",       k2(c.media_prev_frame, c.media_next_frame)),
+            ("Previous / next drawing",     k2(c.media_prev_drawing, c.media_next_drawing)),
             ("Highlight by type",           s("funnel button")),
         ]),
         ("Slides", vec![
@@ -1017,6 +1019,7 @@ struct Settings<'a> {
     keep_proportions: &'a mut bool,
     beside_fit: &'a mut BesideFit,
     beside_side: &'a mut BesideSide,
+    beside_wrap: &'a mut bool,
     picture_search: &'a mut bool,
     picture_status: &'a str,
     browser_link: &'a mut bool,
@@ -1053,7 +1056,8 @@ fn settings_btn(ui: &mut egui::Ui, s: Settings) -> bool {
         interacted = true;
     }
     theme::popup_below(ui, popup_id, &response, true, |ui| {
-        ui.set_width(320.0);
+        // Wide enough for the widest picker (the smoothing methods).
+        ui.set_width(340.0);
         settings_panel(ui, s);
     });
     interacted
@@ -1093,13 +1097,14 @@ fn general_page(ui: &mut egui::Ui, s: Settings) {
         _ => "Bars and panels; slides keep their size".to_string(),
     };
     theme::setting_row(ui, "UI size", Some(&hint), |ui| ui_scale_stepper(ui, s.ui_scale, c));
-    colour_row(ui, "Accent", Some("The tool in use, switches, picks and the selection"), "osn_settings_custom_accent", &ACCENTS, s.accent);
+    colour_row(ui, "Accent", "The tool in use, switches, picks and the selection", "osn_settings_custom_accent", &ACCENTS, s.accent);
 
     theme::section(ui, "Slides");
-    theme::setting_row(
+    theme::setting_row_more(
         ui,
         "Fit on slide change",
-        Some("Zoomed to show all of it, the same on any screen. Off, as you left it"),
+        Some("Every slide opens showing all of it"),
+        Some("The same on any screen. Off, a slide opens as you left it"),
         |ui| theme::switch(ui, s.fit_slides),
     );
     if let Some((folder, move_it)) = s.data_folder {
@@ -1112,11 +1117,11 @@ fn general_page(ui: &mut egui::Ui, s: Settings) {
     }
 
     theme::section(ui, "Background");
-    theme::setting_row(ui, "Opacity", Some("How much the canvas covers what is behind it"), |ui| {
+    theme::setting_row_more(ui, "Opacity", None, Some("How much the canvas covers what is behind it"), |ui| {
         theme::value_label(ui, format!("{:.0} %", *s.bg_opacity * 100.0), 40.0);
         theme::slider(ui, s.bg_opacity, 0.0..=1.0, 0.01, 120.0);
     });
-    colour_row(ui, "Colour", None, "osn_settings_custom_bg", &BACKGROUNDS, s.bg_color);
+    colour_row(ui, "Colour", "The canvas, where it covers what is behind it", "osn_settings_custom_bg", &BACKGROUNDS, s.bg_color);
 }
 
 /// The accents on offer, before "custom". The first is the monochrome
@@ -1131,12 +1136,13 @@ const ACCENTS: [(&str, [u8; 3]); 6] = [
 ];
 
 /// A settings row of colour swatches — `presets`, then a custom one —
-/// for `colour`. The custom one opens a picker under the row, inline
-/// (see `settings_btn`); `custom_key` keeps whether it is open.
-fn colour_row(ui: &mut egui::Ui, title: &str, hint: Option<&str>, custom_key: &str, presets: &[(&str, [u8; 3])], colour: &mut [u8; 3]) {
+/// for `colour`; `about` it in a tooltip. The custom one opens a picker
+/// under the row, inline (see `settings_btn`); `custom_key` keeps whether
+/// it is open.
+fn colour_row(ui: &mut egui::Ui, title: &str, about: &str, custom_key: &str, presets: &[(&str, [u8; 3])], colour: &mut [u8; 3]) {
     let custom_id = egui::Id::new(custom_key);
     let mut custom = ui.data(|d| d.get_temp::<bool>(custom_id)).unwrap_or(false);
-    theme::setting_row(ui, title, hint, |ui| {
+    theme::setting_row_more(ui, title, None, Some(about), |ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         let preset = presets.iter().any(|(_, c)| c == colour);
         // Custom: the colour itself when it is none of the presets.
@@ -1214,12 +1220,12 @@ fn ui_scale_stepper(ui: &mut egui::Ui, scale: &mut f32, s_keys: &crate::input::h
 fn pen_page(ui: &mut egui::Ui, s: Settings) {
     let o = s.smoothing_options;
     theme::section(ui, "Smoothing");
-    theme::setting_row(ui, "Strength", Some("More is cleaner, with a little lag"), |ui| {
+    theme::setting_row(ui, "Strength", Some("High is cleaner but lags"), |ui| {
         let levels = [SmoothingLevel::Low, SmoothingLevel::Medium, SmoothingLevel::High];
         let options: Vec<_> = levels.iter().map(|l| (*l, l.label())).collect();
         theme::segmented(ui, s.smoothing, &options, false);
     });
-    theme::setting_block(ui, "Method", Some(o.kind.tooltip()), |ui| {
+    theme::setting_block(ui, "Method", Some(o.kind.tooltip()), None, |ui| {
         let kinds = [SmoothingType::Adaptive, SmoothingType::None, SmoothingType::Simple, SmoothingType::Weighted, SmoothingType::Stabilizer];
         let options: Vec<_> = kinds.iter().map(|k| (*k, k.label())).collect();
         theme::segmented(ui, &mut o.kind, &options, true);
@@ -1258,21 +1264,40 @@ fn pen_page(ui: &mut egui::Ui, s: Settings) {
     theme::section(ui, "Pressure");
     // Raw pressure → width as `raw.powf(curve)`: 0.5 a lighter touch,
     // 2.0 a heavier one, 1.0 linear (the default).
-    slider_row(ui, "Curve", "Below 1 a light touch draws thicker, above 1 thinner", s.pressure_curve, 0.5..=2.0, 0.05, &|v| format!("{v:.2}"));
+    slider_row(ui, "Curve", "Below 1, a light touch is thicker", s.pressure_curve, 0.5..=2.0, 0.05, &|v| format!("{v:.2}"));
 
     theme::section(ui, "Shapes");
-    theme::setting_row(ui, "Shape snap", Some("Hold the pen still at the end of a stroke and it becomes the line, rectangle or circle it was meant to be"), |ui| theme::switch(ui, s.shape_snap));
+    theme::setting_row_more(
+        ui,
+        "Shape snap",
+        Some("Hold the pen still to turn a stroke into a shape"),
+        Some("At the end of a stroke: it becomes the line, rectangle or circle it was meant to be"),
+        |ui| theme::switch(ui, s.shape_snap),
+    );
 }
 
 fn editing_page(ui: &mut egui::Ui, s: Settings) {
     theme::section(ui, "Selection");
-    theme::setting_row(ui, "Smart guides", Some("A selection being moved lines up with the objects round it. Hold Alt to move it freely"), |ui| theme::switch(ui, s.smart_guides));
-    theme::setting_row(ui, "Keep proportions", Some("Resizing keeps the shape. Off, the sides stretch it — text, and objects turned differently, always keep theirs"), |ui| theme::switch(ui, s.keep_proportions));
+    theme::setting_row_more(
+        ui,
+        "Smart guides",
+        Some("Lines up what you move. Hold Alt to move freely"),
+        Some("A selection being moved lines up with the objects round it"),
+        |ui| theme::switch(ui, s.smart_guides),
+    );
+    theme::setting_row_more(
+        ui,
+        "Keep proportions",
+        Some("Resizing keeps the shape"),
+        Some("Off, the sides stretch it. Text, and objects turned differently, always keep theirs"),
+        |ui| theme::switch(ui, s.keep_proportions),
+    );
 
     theme::section(ui, "New pictures");
     theme::setting_block(
         ui,
         "Beside the selected one",
+        Some("New ones take its size and land next to it"),
         Some("With a picture, GIF or video selected, one dropped, pasted or inserted takes its height or width and lands beside it — or, stacked, on top of it"),
         |ui| {
             let options: Vec<_> = BesideFit::ALL.iter().map(|f| (*f, f.label())).collect();
@@ -1280,45 +1305,61 @@ fn editing_page(ui: &mut egui::Ui, s: Settings) {
         },
     );
     if *s.beside_fit != BesideFit::Off {
-        let hint = match *s.beside_side {
+        let about = match *s.beside_side {
             BesideSide::Stack => "Centred on top of it",
             BesideSide::Left => "Left of it, past any already there",
             BesideSide::Right => "Right of it, past any already there",
         };
-        theme::setting_row(ui, "Where", Some(hint), |ui| {
+        theme::setting_row_more(ui, "Where", None, Some(about), |ui| {
             let options: Vec<_> = BesideSide::ALL.iter().map(|f| (*f, f.label())).collect();
             theme::segmented(ui, s.beside_side, &options, false);
         });
+        // A stack has no rows.
+        if *s.beside_side != BesideSide::Stack {
+            theme::setting_row_more(
+                ui,
+                "Wrap rows",
+                Some("A full row goes on below"),
+                Some("A row that reaches the edge of the view goes on under its start. Off, it goes on to the side"),
+                |ui| theme::switch(ui, s.beside_wrap),
+            );
+        }
     }
 
     theme::section(ui, "Picture search");
-    theme::setting_row(
+    // What it costs before it is on, how far it is once it is.
+    let hint = if *s.picture_search && !s.picture_status.is_empty() {
+        s.picture_status
+    } else {
+        "Finds pictures by what they show. Downloads about 215\u{a0}MB, and 570\u{a0}MB more for words"
+    };
+    theme::setting_row_more(
         ui,
         "Find by subject",
-        Some("Pictures like this one find the same character, pose or kind of study, and words find what pictures show. A vision model reads each picture once, on this computer: about 215 MB to download, 570 MB more for words"),
+        Some(hint),
+        Some("Pictures like this one find the same character, pose or kind of study, and words find what pictures show. A vision model reads each picture once, on this computer"),
         |ui| theme::switch(ui, s.picture_search),
     );
-    if *s.picture_search && !s.picture_status.is_empty() {
-        ui.label(egui::RichText::new(s.picture_status).small().color(theme::TEXT_MUTED));
-    }
 
     theme::section(ui, "Browser extension");
-    theme::setting_row(
+    theme::setting_row_more(
         ui,
         "Receive from the browser",
-        Some("The On-Screen Notes extension for Firefox and Chrome sends pictures, GIFs and videos straight to the slide: right-click one, or pick it. Listens on this computer only, and asks before an extension may send"),
+        Some("Send pictures here from Firefox or Chrome"),
+        Some("The On-Screen Notes extension sends pictures, GIFs and videos straight to the slide: right-click one, or pick it. Listens on this computer only, and asks before an extension may send"),
         |ui| theme::switch(ui, s.browser_link),
     );
-    if *s.browser_link && !s.browser_status.is_empty() {
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(s.browser_status).small().color(theme::TEXT_MUTED));
-            if s.browser_status.contains("connected:") {
+    if *s.browser_link {
+        if let Some((listening, browsers)) = s.browser_status.split_once(" · connected: ") {
+            theme::setting_row_more(ui, "Connected", Some(browsers), Some(listening), |ui| {
                 let tip = "Let every connected browser go: each asks again (Connect) the next time it sends";
-                if ui.small_button("Disconnect all").on_hover_text(tip).clicked() {
+                if ui.button("Disconnect all").on_hover_text(tip).clicked() {
                     *s.forget_browsers = true;
                 }
-            }
-        });
+            });
+        } else if !s.browser_status.is_empty() {
+            ui.label(egui::RichText::new(s.browser_status).small().color(theme::TEXT_MUTED));
+        }
     }
 }
 
@@ -1383,7 +1424,7 @@ mod tests {
             &mut cfg.accent,
             &mut cfg.fit_on_slide_change,
             (&mut cfg.shape_snap, &mut cfg.smart_guides, &mut cfg.keep_proportions),
-            (&mut cfg.beside_fit, &mut cfg.beside_side),
+            (&mut cfg.beside_fit, &mut cfg.beside_side, &mut cfg.beside_wrap),
             (&mut cfg.picture_search, "Reading pictures: 12 of 340", &mut cfg.browser_link, "Listening on 127.0.0.1:47823 · connected: Firefox", &mut false),
             Some((r"C:\Users\Someone\AppData\Roaming\OnScreenNotes\on-screen-notes\data", &mut false)),
             &mut insert,
@@ -1397,6 +1438,40 @@ mod tests {
             &keys,
             pad_open.then_some(&mut cfg.pad_brush_grain),
         );
+    }
+
+    /// Nothing on a settings page is wider than the panel: one row that is
+    /// pushes every row after it out of line with the ones before.
+    #[test]
+    fn every_settings_page_keeps_to_the_panel() {
+        let popup = egui::Id::new(SETTINGS_POPUP);
+        let width = |tab: SettingsTab, cfg: &mut crate::config::AppConfig| {
+            let mut tool = ActiveTool::from_config(cfg);
+            let ctx = egui::Context::default();
+            theme::apply(&ctx);
+            let input = || egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1500.0, 900.0))), ..Default::default() };
+            for _ in 0..3 {
+                let _ = ctx.run(input(), |ctx| {
+                    ctx.memory_mut(|m| m.open_popup(popup));
+                    ctx.data_mut(|d| d.insert_temp(egui::Id::new(SETTINGS_TAB), tab));
+                    show_default(ctx, cfg, &mut tool);
+                });
+            }
+            ctx.memory(|m| m.area_rect(popup)).expect("settings drawn").width()
+        };
+        let mut cfg = crate::config::AppConfig::default();
+        let general = width(SettingsTab::General, &mut cfg);
+        // The panel and its margins, give or take its border.
+        assert!((general - (340.0 + 24.0)).abs() <= 3.0, "{general}");
+        for kind in [SmoothingType::Adaptive, SmoothingType::Weighted, SmoothingType::Stabilizer] {
+            cfg.smoothing.kind = kind;
+            assert_eq!(width(SettingsTab::Pen, &mut cfg), general, "{kind:?}");
+        }
+        for (side, search) in [(BesideSide::Right, false), (BesideSide::Stack, true)] {
+            cfg.beside_side = side;
+            cfg.picture_search = search;
+            assert_eq!(width(SettingsTab::Editing, &mut cfg), general, "{side:?}");
+        }
     }
 
     #[test]
@@ -1446,6 +1521,10 @@ mod tests {
         // whole app's.
         cfg.ui_scale = 1.0;
         cfg.accent = [64, 156, 255];
+        // Beside it, not on it: rows can wrap. Picture search on: how far
+        // it is.
+        cfg.beside_side = BesideSide::Right;
+        cfg.picture_search = true;
         for (tab, name) in [(SettingsTab::General, "accent-general"), (SettingsTab::Editing, "accent-editing")] {
             shoot(name, size, 1.0, &[Step::Idle], |ctx| {
                 ctx.memory_mut(|m| m.open_popup(egui::Id::new(SETTINGS_POPUP)));

@@ -103,6 +103,7 @@ pub fn respond_typed(stream: &mut impl Write, status: u16, ctype: &str, body: &[
         411 => "Length Required",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
+        423 => "Locked",
         503 => "Service Unavailable",
         _ => "Error",
     };

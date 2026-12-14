@@ -235,7 +235,7 @@ mod tests {
                 ctx, &mut tool, &mut cfg.bg_opacity, &mut cfg.bg_color, &mut pal, &mut cfg.smoothing_level, &mut cfg.smoothing,
                 &mut cfg.pressure_curve, &mut cfg.ui_scale, &mut cfg.accent, &mut cfg.fit_on_slide_change,
                 (&mut cfg.shape_snap, &mut cfg.smart_guides, &mut cfg.keep_proportions),
-                (&mut cfg.beside_fit, &mut cfg.beside_side), (&mut cfg.picture_search, "", &mut cfg.browser_link, "", &mut false),
+                (&mut cfg.beside_fit, &mut cfg.beside_side, &mut cfg.beside_wrap), (&mut cfg.picture_search, "", &mut cfg.browser_link, "", &mut false),
                 None, &mut insert, &mut quit, &mut filter, &counts, &mut select, None, false, false, &keys, None,
             );
             crate::ui::arrange_bar::show(ctx, 3, true, false, None, &m, &mut apart, &mut dim, &mut pack, &keys, false, None, false, &[], &[], false, None, &mut None);
@@ -285,7 +285,7 @@ mod tests {
                 ctx, &mut tool, &mut cfg.bg_opacity, &mut cfg.bg_color, &mut pal, &mut cfg.smoothing_level, &mut cfg.smoothing,
                 &mut cfg.pressure_curve, &mut cfg.ui_scale, &mut cfg.accent, &mut cfg.fit_on_slide_change,
                 (&mut cfg.shape_snap, &mut cfg.smart_guides, &mut cfg.keep_proportions),
-                (&mut cfg.beside_fit, &mut cfg.beside_side), (&mut cfg.picture_search, "", &mut cfg.browser_link, "", &mut false),
+                (&mut cfg.beside_fit, &mut cfg.beside_side, &mut cfg.beside_wrap), (&mut cfg.picture_search, "", &mut cfg.browser_link, "", &mut false),
                 None, &mut insert, &mut quit, &mut filter, &counts, &mut select, None, false, false, &keys, None,
             );
         });

@@ -13,6 +13,7 @@
 //! backwards cheap: a step lands in the cache, or the decoder is
 //! restarted a little before the wanted frame and refills it.
 
+use super::drawings::Scan;
 use super::ffmpeg::Tools;
 use super::{Cmd, PlayerStatus};
 use crate::error::{anyhow, Context, Result};
@@ -453,6 +454,17 @@ impl VideoPlayer {
         self.onion = on;
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Start looking for where the drawing changes. `None` until the
+    /// probe is in.
+    pub fn scan_drawings(&self) -> Option<Arc<Scan>> {
+        let (tools, info) = (self.tools.clone()?, self.info()?.clone());
+        Some(Scan::start(tools, &self.path, info))
+    }
+
     fn info(&self) -> Option<&VideoInfo> {
         match &self.probe {
             Probe::Ready(i) => Some(i),
@@ -709,6 +721,12 @@ impl VideoPlayer {
         self.shown.as_ref().map(|(i, _)| *i).unwrap_or(self.want)
     }
 
+    /// The frame steps count from: while paused the one asked for, which
+    /// may still be on its way to the screen.
+    pub fn aim(&self) -> u64 {
+        if self.clock.is_some() { self.current() } else { self.want }
+    }
+
     pub fn position(&self) -> f64 {
         self.info().map_or(0.0, |i| self.current() as f64 / i.fps())
     }
@@ -732,6 +750,7 @@ impl VideoPlayer {
                 }
                 Cmd::Seek { secs, .. } => self.pending_resume = Some(secs),
                 Cmd::ToggleLoop => self.looping = !self.looping,
+                Cmd::Drawing(_) => self.pending_play = false,
             }
             return;
         };
@@ -748,7 +767,7 @@ impl VideoPlayer {
                 }
             }
             Cmd::Step(d) => {
-                let base = if self.clock.is_some() { self.current() } else { self.want };
+                let base = self.aim();
                 self.clock = None;
                 self.want = base.saturating_add_signed(d).min(self.last_frame());
             }
@@ -760,6 +779,14 @@ impl VideoPlayer {
                 }
             }
             Cmd::ToggleLoop => self.looping = !self.looping,
+            // `MediaHub` steps to the drawing once it knows where it is;
+            // this only pauses.
+            Cmd::Drawing(_) => {
+                if self.clock.is_some() {
+                    self.want = self.current();
+                    self.clock = None;
+                }
+            }
         }
     }
 
@@ -785,6 +812,7 @@ impl VideoPlayer {
             loading,
             error: self.error.clone(),
             needs_ffmpeg: self.tools.is_none() && self.error.is_none(),
+            drawings: None,
         }
     }
 }

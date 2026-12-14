@@ -748,6 +748,12 @@ impl CanvasManager {
         self.canvases.get(idx)?.as_ref()
     }
 
+    /// Where pictures sent to slide `idx` go on from. Not an edit: the
+    /// slide is not written for it.
+    pub fn landing_mut(&mut self, idx: usize) -> Option<&mut crate::tools::beside::Landing> {
+        Some(&mut self.canvases.get_mut(idx)?.as_mut()?.landing)
+    }
+
     /// Run `f` on slide `idx` as seen through `pan` / `zoom` instead of
     /// its own view: how the slide window edits the slide it shows. The
     /// tools read the zoom (pens and the eraser work at their size on

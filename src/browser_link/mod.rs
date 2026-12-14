@@ -60,6 +60,16 @@ pub struct Extra {
     pub slide: Option<(usize, String)>,
 }
 
+/// Which of `count` slides, named as `name` says, is the one asked for
+/// (`Extra::slide`): the one at its index, unless that has another name
+/// now — then the one with its name. `None` when it isn't there any more.
+pub fn find_slide<'a>((index, asked): &(usize, String), count: usize, name: impl Fn(usize) -> &'a str) -> Option<usize> {
+    if *index < count && (asked.is_empty() || name(*index) == asked) {
+        return Some(*index);
+    }
+    (0..count).find(|&k| !asked.is_empty() && name(k) == asked)
+}
+
 /// A handle as a tag: no `@`, only what handles are made of, at most 64
 /// characters. Empty when nothing is left.
 pub fn clean_handle(s: &str) -> String {

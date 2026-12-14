@@ -8,6 +8,7 @@
 //! whenever the object is selected.
 
 use crate::canvas::canvas::Canvas;
+use crate::media::drawings::Drawings;
 use crate::media::ffmpeg::{self, Installer};
 use crate::media::{Cmd, MediaHub, PlayerStatus};
 use crate::ui::theme;
@@ -17,6 +18,11 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 const BTN: f32 = 26.0;
 const BAR_H: f32 = 34.0;
+/// The row of drawings under the buttons, once they are known.
+const STRIP_H: f32 = 18.0;
+const STRIP_GAP: f32 = 3.0;
+/// Width of one frame in it.
+const CELL: f32 = 11.0;
 
 /// A media object on the active slide, in screen space.
 #[derive(Debug, Clone, Copy)]
@@ -167,15 +173,18 @@ impl MediaUi {
     fn bar(&mut self, ctx: &egui::Context, o: &OnScreen, st: &PlayerStatus, onion: bool, canvas_rect: Rect, out: &mut MediaUiOut) -> Rect {
         let width = o.rect.width().clamp(300.0, 560.0);
         let gap = 6.0;
+        // A still has no next drawing to look for.
+        let drawings = st.drawings.as_deref().filter(|d| d.frames() > 1);
+        let height = if drawings.is_some() { BAR_H + STRIP_GAP + STRIP_H } else { BAR_H };
         let x = (o.rect.center().x - width * 0.5).clamp(canvas_rect.left() + 4.0, (canvas_rect.right() - width - 4.0).max(canvas_rect.left()));
         let below = o.rect.bottom() + gap;
-        let y = if below + BAR_H <= canvas_rect.bottom() - 4.0 {
+        let y = if below + height <= canvas_rect.bottom() - 4.0 {
             below
-        } else if o.rect.top() - gap - BAR_H >= canvas_rect.top() + 4.0 {
-            o.rect.top() - gap - BAR_H
+        } else if o.rect.top() - gap - height >= canvas_rect.top() + 4.0 {
+            o.rect.top() - gap - height
         } else {
             // No room either side: inside, along the bottom edge.
-            (o.rect.bottom() - BAR_H - gap).min(canvas_rect.bottom() - BAR_H - 4.0)
+            (o.rect.bottom() - height - gap).min(canvas_rect.bottom() - height - 4.0)
         };
         let id = o.id;
         let area = egui::Area::new(egui::Id::new(("osn_media_bar", id)))
@@ -184,6 +193,7 @@ impl MediaUi {
             .show(ctx, |ui| {
                 theme::card_frame().inner_margin(egui::Margin::symmetric(6.0, 4.0)).show(ui, |ui| {
                     ui.set_width(width - 12.0);
+                    ui.spacing_mut().item_spacing.y = STRIP_GAP;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         if st.needs_ffmpeg {
@@ -232,6 +242,10 @@ impl MediaUi {
                             out.clicked = true;
                         }
                     });
+                    if let Some(by) = drawings.and_then(|d| drawing_strip(ui, d, st.frame)) {
+                        out.commands.push((id, Cmd::Step(by)));
+                        out.clicked = true;
+                    }
                 });
             });
         area.response.rect
@@ -384,6 +398,69 @@ fn scrubber(ui: &mut egui::Ui, width: f32, st: &PlayerStatus) -> (Option<Cmd>, b
     (seek, held)
 }
 
+/// The drawings around `frame`, one block each, as long as it is held and
+/// marked with that many frames; the one on screen is solid, with a line
+/// under the frame itself. Beside them, how many frames are left until
+/// the next. Returns the frames to step to the block clicked.
+fn drawing_strip(ui: &mut egui::Ui, d: &Drawings, frame: u64) -> Option<i64> {
+    let frame = frame.min(d.frames() - 1);
+    let note = match d.next_in(frame) {
+        Some(n) => format!("next in {n}"),
+        None => "last drawing".into(),
+    };
+    let font = egui::FontId::proportional(11.0);
+    let lay = |s: String| ui.painter().layout_no_wrap(s, font.clone(), theme::TEXT_MUTED);
+    // Room for the widest note, so the blocks keep still as it changes.
+    let note_w = lay("last drawing".into()).size().x.max(lay("next in 00".into()).size().x) + 8.0;
+    let note = lay(note);
+
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), STRIP_H), egui::Sense::click());
+    let track = Rect::from_min_max(rect.min + Vec2::new(4.0, 0.0), Pos2::new(rect.right() - note_w, rect.bottom()));
+    ui.painter().galley(Pos2::new(rect.right() - 3.0 - note.size().x, rect.center().y - 2.0 - note.size().y * 0.5), note, theme::TEXT_MUTED);
+
+    // The frame on screen sits in the middle, except near the ends.
+    let total = d.frames() as f32 * CELL;
+    let scroll = ((frame as f32 + 0.5) * CELL - track.width() * 0.5).clamp(0.0, (total - track.width()).max(0.0));
+    let x_of = |f: u64| track.left() + f as f32 * CELL - scroll;
+    let hovered = resp.hover_pos().filter(|p| track.contains(*p));
+    let painter = ui.painter().with_clip_rect(track.intersect(ui.clip_rect()));
+    let mut clicked = None;
+    let first = d.at((scroll / CELL) as u64);
+    for k in first..d.len() {
+        let held = d.held(k);
+        if x_of(held.start) >= track.right() {
+            break;
+        }
+        let block = Rect::from_min_max(
+            Pos2::new(x_of(held.start) + 0.5, track.top()),
+            Pos2::new(x_of(held.end) - 0.5, track.bottom() - 4.0),
+        );
+        let here = held.contains(&frame);
+        let over = hovered.is_some_and(|p| (x_of(held.start)..x_of(held.end)).contains(&p.x));
+        let (fill, ink) = if here {
+            (theme::TEXT_PRIMARY, Color32::from_gray(20))
+        } else {
+            (if over { theme::PRESSED } else { theme::HOVER }, theme::TEXT_MUTED)
+        };
+        painter.rect_filled(block, Rounding::same(3.0), fill);
+        // The count sits in the middle of what shows of the block.
+        let seen = block.intersect(track);
+        if seen.width() >= CELL - 1.5 {
+            painter.text(seen.center(), egui::Align2::CENTER_CENTER, held.end - held.start, egui::FontId::proportional(9.5), ink);
+        }
+        if over {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            if resp.clicked() {
+                clicked = Some(held.start as i64 - frame as i64);
+            }
+        }
+    }
+    let mark = Rect::from_min_max(Pos2::new(x_of(frame) + 1.5, track.bottom() - 2.0), Pos2::new(x_of(frame + 1) - 1.5, track.bottom()));
+    painter.rect_filled(mark, Rounding::same(1.0), theme::TEXT_PRIMARY);
+    resp.on_hover_text("Each block is one drawing and how many frames it is held. Click one to go to it.\nPrevious / next drawing — Shift+, / Shift+.");
+    clicked
+}
+
 #[derive(Clone, Copy)]
 enum Icon {
     Play,
@@ -512,6 +589,75 @@ mod tests {
         // Bar inside: nothing to bridge.
         let inside = Rect::from_min_max(Pos2::new(0.0, 60.0), Pos2::new(100.0, 94.0));
         assert!(!gap(o, inside).contains(Pos2::new(50.0, 97.0)));
+    }
+
+    /// A clip whose drawings are held for `held` frames each.
+    fn held_for(held: &[usize]) -> Drawings {
+        let mut c = crate::media::drawings::Compare::default();
+        for (k, n) in held.iter().enumerate() {
+            for _ in 0..*n {
+                c.push(&[if k % 2 == 0 { 0 } else { 255 }; 64], 8);
+            }
+        }
+        c.finish().unwrap()
+    }
+
+    #[test]
+    fn clicking_a_block_steps_to_its_drawing() {
+        let d = held_for(&[2, 2, 3, 1, 4]);
+        let ctx = egui::Context::default();
+        let run = |events: Vec<egui::Event>| {
+            let mut got = None;
+            let input = egui::RawInput {
+                // Tall enough for the tooltip to keep off the strip.
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 400.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| got = drawing_strip(ui, &d, 3));
+            });
+            got
+        };
+        // Frame 8, the first of the last drawing: all 12 frames fit.
+        let pos = Pos2::new(4.0 + 8.5 * CELL, 6.0);
+        let press = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        assert_eq!(run(vec![]), None);
+        assert_eq!(run(vec![egui::Event::PointerMoved(pos)]), None);
+        // The tooltip's first frame lands anywhere; let it move off the strip.
+        assert_eq!(run(vec![]), None);
+        assert_eq!(run(vec![press(true)]), None);
+        assert_eq!(run(vec![press(false)]), Some(5));
+    }
+
+    #[test]
+    #[ignore]
+    fn snapshot_media_bar() {
+        use crate::ui::snapshot;
+        let held: Vec<usize> = [2, 2, 2, 3, 2, 3, 1, 1, 1, 4, 2, 2, 12, 2, 2, 3, 2, 1].repeat(3);
+        let d = std::sync::Arc::new(held_for(&held));
+        let frames = Some(d.frames());
+        let at = |frame: u64, drawings| PlayerStatus {
+            frame,
+            frames,
+            pos: frame as f64 / 24.0,
+            duration: frames.map(|n| n as f64 / 24.0),
+            drawings,
+            ..Default::default()
+        };
+        let mut ui = MediaUi::new();
+        snapshot::shoot("media_bar", [1200.0, 420.0], 2.0, &[snapshot::Step::Idle], |ctx| {
+            snapshot::backdrop(ctx);
+            let area = ctx.screen_rect();
+            let mut out = MediaUiOut::default();
+            let last = d.frames() - 1;
+            let bars = [(40.0, 40.0, 520.0, at(20, Some(d.clone()))), (640.0, 40.0, 520.0, at(57, Some(d.clone()))),
+                (40.0, 160.0, 200.0, at(0, Some(d.clone()))), (640.0, 160.0, 200.0, at(last, Some(d.clone()))), (640.0, 280.0, 400.0, at(20, None))];
+            for (k, (x, y, w, st)) in bars.iter().enumerate() {
+                let o = OnScreen { id: k as u64, rect: Rect::from_min_size(Pos2::new(*x, *y), Vec2::new(*w, 20.0)) };
+                ui.bar(ctx, &o, st, false, area, &mut out);
+            }
+        });
     }
 
     #[test]

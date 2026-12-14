@@ -7,6 +7,7 @@
 //! frame while the rest are still decoding, and stepping backwards is
 //! just an index change.
 
+use super::drawings::{self, Drawings};
 use super::{Cmd, PlayerStatus};
 use crate::error::{Context, Result};
 use egui::ColorImage;
@@ -14,7 +15,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 /// Most memory one GIF's decoded frames may take. Larger GIFs are
@@ -34,6 +35,8 @@ pub struct GifData {
     frames: Mutex<Vec<GifFrame>>,
     done: AtomicBool,
     error: Mutex<Option<String>>,
+    /// Where the drawing changes, once every frame is decoded.
+    drawings: OnceLock<Arc<Drawings>>,
     /// Set when nothing needs this GIF any more; the decoder stops.
     stop: AtomicBool,
 }
@@ -45,6 +48,7 @@ impl GifData {
             frames: Mutex::new(Vec::new()),
             done: AtomicBool::new(false),
             error: Mutex::new(None),
+            drawings: OnceLock::new(),
             stop: AtomicBool::new(false),
         });
         let worker = Arc::clone(&data);
@@ -151,12 +155,23 @@ fn decode_into(path: &Path, data: &GifData) -> Result<()> {
     ];
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let dec = image::codecs::gif::GifDecoder::new(BufReader::new(file)).context("reading GIF")?;
+    let mut compare = drawings::Compare::default();
+    let mut result = Ok(());
     for frame in dec.into_frames() {
         if data.stop.load(Ordering::Acquire) { return Ok(()); }
-        let frame = frame.context("decoding GIF frame")?;
+        let frame = match frame.context("decoding GIF frame") {
+            Ok(f) => f,
+            // Cut short: the frames before it still play.
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        };
         let (num, den) = frame.delay().numer_denom_ms();
         let delay = frame_delay(f64::from(num) / f64::from(den.max(1)));
         let mut buf = frame.into_buffer();
+        let (grey, width) = small_grey(&buf);
+        compare.push(&grey, width);
         if scale < 1.0 {
             buf = image::imageops::resize(&buf, target[0], target[1], image::imageops::FilterType::Triangle);
         }
@@ -164,7 +179,27 @@ fn decode_into(path: &Path, data: &GifData) -> Result<()> {
         let image = Arc::new(ColorImage::from_rgba_unmultiplied(size, buf.as_raw()));
         data.frames.lock().unwrap_or_else(|e| e.into_inner()).push(GifFrame { image, delay });
     }
-    Ok(())
+    if let Some(d) = compare.finish() {
+        let _ = data.drawings.set(Arc::new(d));
+    }
+    result
+}
+
+/// `frame` as the small grey picture drawings are told apart by, and
+/// its width. See-through pixels count as mid grey, so dark and light
+/// ink both show on them.
+fn small_grey(frame: &image::RgbaImage) -> (Vec<u8>, usize) {
+    let [w, h] = drawings::small_size([frame.width(), frame.height()]);
+    let small = image::imageops::thumbnail(frame, w, h);
+    let grey = small
+        .pixels()
+        .map(|p| {
+            let [r, g, b, a] = p.0.map(u32::from);
+            let lum = (299 * r + 587 * g + 114 * b) / 1000;
+            ((lum * a + 128 * (255 - a)) / 255) as u8
+        })
+        .collect();
+    (grey, w as usize)
 }
 
 /// One GIF object's playback state.
@@ -288,6 +323,11 @@ impl GifPlayer {
         self.starts.get(self.index).copied().unwrap_or(0.0) + self.into_frame
     }
 
+    /// The frame steps count from.
+    pub fn aim(&self) -> u64 {
+        self.index as u64
+    }
+
     pub fn is_playing(&self) -> bool {
         self.playing
     }
@@ -313,6 +353,8 @@ impl GifPlayer {
             }
             Cmd::Seek { secs, .. } => self.seek(secs),
             Cmd::ToggleLoop => self.looping = !self.looping,
+            // `MediaHub` steps to the drawing; this only pauses.
+            Cmd::Drawing(_) => self.playing = false,
         }
     }
 
@@ -330,6 +372,7 @@ impl GifPlayer {
             loading: self.frames.is_empty() && error.is_none(),
             error: if self.frames.is_empty() { error } else { None },
             needs_ffmpeg: false,
+            drawings: self.data.drawings.get().cloned(),
         }
     }
 }
@@ -364,6 +407,7 @@ mod tests {
             ),
             done: AtomicBool::new(true),
             error: Mutex::new(None),
+            drawings: OnceLock::new(),
             stop: AtomicBool::new(false),
         });
         GifPlayer::new(data, None, true)

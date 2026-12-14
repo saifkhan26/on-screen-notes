@@ -233,6 +233,11 @@ pub struct AppConfig {
     #[serde(default)]
     pub beside_side: BesideSide,
 
+    /// A row of pictures built up so that reaches the edge of the view
+    /// goes on below, under its start. Off: it goes on to the side.
+    #[serde(default = "default_shape_snap")]
+    pub beside_wrap: bool,
+
     /// The paper a new drawing pad gets: the last one picked, straight
     /// RGBA (alpha is its opacity). White to start.
     #[serde(default = "default_pad_paper")]
@@ -418,6 +423,7 @@ impl Default for AppConfig {
             pack_mode: PackMode::default(),
             beside_fit: BesideFit::default(),
             beside_side: BesideSide::default(),
+            beside_wrap: true,
             pad_paper: default_pad_paper(),
             pad_grain: crate::canvas::grain::Grain::DEFAULT,
             pad_grain_on: false,

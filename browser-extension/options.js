@@ -53,13 +53,57 @@ async function saveKeys() {
   await api.storage.local.set({ keys });
 }
 
+// The number keys' slides (`slots` in storage, as background.js keeps
+// them), and every slide the app has.
+let slots = {};
+let slides = [];
+
+// Which slide number key `n` sends to, to pick.
+function slidePick(n) {
+  const pick = document.createElement("select");
+  pick.setAttribute("aria-label", `Slide for number key ${n}`);
+  const add = (text, value) => {
+    const o = document.createElement("option");
+    o.textContent = text;
+    o.value = value;
+    pick.appendChild(o);
+  };
+  add("Ask when it is pressed", "");
+  const now = slots[n];
+  const at = now ? slides.findIndex((s) => s.index === now.index && s.name === now.name) : -1;
+  slides.forEach((s, i) => add(S.slideTitle(s) + (s.locked ? " (locked)" : ""), String(i)));
+  // Not on the app's list now (or the app isn't running): kept as it is.
+  if (now && at < 0) add(S.slideTitle(now), "kept");
+  pick.value = at >= 0 ? String(at) : now ? "kept" : "";
+  pick.addEventListener("change", async () => {
+    if (pick.value === "kept") return;
+    await api.runtime.sendMessage({ type: "osn-set-slot", slot: n, slide: pick.value === "" ? null : slides[Number(pick.value)] }).catch(() => null);
+  });
+  return pick;
+}
+
+async function loadSlides() {
+  slots = (await api.storage.local.get({ slots: {} })).slots || {};
+  const r = await api.runtime.sendMessage({ type: "osn-slides" }).catch(() => null);
+  slides = (r && r.all) || [];
+  drawKeys();
+}
+
+api.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local" || !changes.slots) return;
+  slots = changes.slots.newValue || {};
+  drawKeys();
+});
+
 function drawKeys() {
-  const table = $("keys");
-  table.textContent = "";
+  $("keys").textContent = "";
+  $("slide-keys").textContent = "";
   for (const a of S.KEY_ACTIONS) {
+    const table = $(a.slot ? "slide-keys" : "keys");
     const tr = document.createElement("tr");
     const name = document.createElement("td");
-    name.textContent = a.label;
+    if (a.slot) name.append(`${a.slot} · `, slidePick(a.slot));
+    else name.textContent = a.label;
     const cell = document.createElement("td");
     cell.className = "key";
     const b = document.createElement("button");
@@ -190,6 +234,7 @@ $("never-add-btn").addEventListener("click", async () => {
   $("answer-in").value = s.answerIn === "app" ? "app" : "browser";
   await loadKeys();
   drawKeys();
+  loadSlides();
   refresh();
   drawNever();
 })();
