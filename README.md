@@ -559,6 +559,7 @@ All hotkeys (globals + in-overlay shortcuts) are configurable via
 | Text mode: commit | `Enter` |
 | Video / GIF: play / pause | `K` |
 | Video / GIF: previous / next frame | `,` / `.` (hold to repeat) |
+| Video / GIF: previous / next drawing, past held frames | `Shift+,` / `Shift+.` |
 | Onion skin on / off (every GIF and video, while paused) | media bar's layers button; or set `media_onion` |
 
 ---
@@ -664,6 +665,8 @@ send_back   = "ctrl+arrowdown"
 media_play_pause = "k"
 media_prev_frame = "comma"
 media_next_frame = "period"
+media_prev_drawing = "shift+comma"
+media_next_drawing = "shift+period"
 ```
 
 Copy / cut / paste are fixed to `Ctrl+C` / `Ctrl+X` / `Ctrl+V`.
@@ -788,6 +791,15 @@ the slide.
   previous frame · play / pause · next frame · seek bar · time and
   frame number · loop · onion skin. Tapping the bar never draws ink.
   The bar is never in screenshots or recordings.
+- **Drawings** — animation holds one drawing for two, three or more
+  frames. Pause, step or seek a video and the app reads it through once
+  (a second or two for a long one) to find where the drawing changes; a
+  GIF is checked as it opens. The bar then gets a second row: one block
+  per drawing with the number of frames it is held, the one on screen
+  solid, and beside them how many frames are left until the next
+  (`next in 2`). Click a block to go to that drawing, or use `Shift+,` /
+  `Shift+.`. Where the whole picture moves — live action, a fast camera
+  move — every frame counts as a new drawing.
 - **Onion skin** — the layers button on the bar (or `media_onion` in
   `hotkeys.toml`, unbound until set) turns it on for every GIF and
   video: while one is paused, the frame before shows in red and the
@@ -795,7 +807,8 @@ the slide.
   what moves stands out and what stays still stays clean. Step with
   `,` / `.` to walk through a motion. A looping GIF wraps round at its
   ends. Screenshots and copies keep the plain frame.
-- **Keys** — `K` play / pause, `,` / `.` previous / next frame (see
+- **Keys** — `K` play / pause, `,` / `.` previous / next frame,
+  `Shift+,` / `Shift+.` previous / next drawing (see
   [In-overlay shortcuts](#in-overlay-shortcuts)).
 - **Screenshots** include the frame each video / GIF is showing.
 

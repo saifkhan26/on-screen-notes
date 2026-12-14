@@ -6,6 +6,7 @@
 //! GPU textures — lives in `MediaHub`, outside the canvas, so playing a
 //! video never marks a slide dirty or lands in the undo history.
 
+pub mod drawings;
 pub mod ffmpeg;
 pub mod gif_player;
 pub mod import;
@@ -16,9 +17,11 @@ pub mod ytdlp;
 
 use crate::canvas::canvas::Canvas;
 use crate::canvas::shape::{MediaKind, MediaMeta};
+use drawings::{Drawings, Scan};
 use egui::{ColorImage, ImageData, TextureHandle, TextureId, TextureOptions};
 use gif_player::{GifData, GifPlayer};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use video_player::VideoPlayer;
@@ -29,6 +32,9 @@ pub enum Cmd {
     TogglePlay,
     /// Pause and move this many frames (negative = back).
     Step(i64),
+    /// Pause and move this many drawings (negative = back): to the first
+    /// frame that shows another drawing, past the frames that hold one.
+    Drawing(i64),
     /// Jump to a time. `preview` while the scrubber is being dragged.
     Seek { secs: f64, preview: bool },
     ToggleLoop,
@@ -50,6 +56,8 @@ pub struct PlayerStatus {
     pub error: Option<String>,
     /// A video that cannot play until FFmpeg is installed.
     pub needs_ffmpeg: bool,
+    /// Where the drawing changes, once known.
+    pub drawings: Option<Arc<Drawings>>,
 }
 
 enum Player {
@@ -86,6 +94,22 @@ impl Player {
         }
     }
 
+    fn command(&mut self, cmd: Cmd) {
+        match self {
+            Player::Gif(p) => p.command(cmd),
+            Player::Video(p) => p.command(cmd, Instant::now()),
+        }
+    }
+
+    /// The frame steps count from: the one asked for, which may still be
+    /// on its way to the screen.
+    fn aim(&self) -> u64 {
+        match self {
+            Player::Gif(p) => p.aim(),
+            Player::Video(p) => p.aim(),
+        }
+    }
+
     fn neighbour(&self, step: i8) -> Option<&Arc<ColorImage>> {
         match self {
             Player::Gif(p) => p.neighbour(isize::from(step)),
@@ -105,9 +129,57 @@ struct Entry {
     made_from: [usize; 3],
     /// `MediaHub::tick` when the object was last seen on screen.
     seen: u64,
+    /// The user played, stepped or sought it since it came on screen: a
+    /// video is then read for its drawings as soon as it is paused.
+    touched: bool,
+    /// Where a video's drawing changes (a GIF's player knows its own).
+    scan: Option<Arc<Scan>>,
+    /// Drawings to move by once it is known where they are.
+    jump: i64,
 }
 
 impl Entry {
+    fn status(&self) -> PlayerStatus {
+        match &self.player {
+            Player::Gif(p) => p.status(self.meta.as_ref()),
+            Player::Video(p) => PlayerStatus {
+                drawings: self.scan.as_ref().and_then(|s| s.drawings()).cloned(),
+                ..p.status(self.meta.as_ref())
+            },
+        }
+    }
+
+    /// A jump to another drawing that has to wait until it is known
+    /// where the drawings are.
+    fn jump_pending(&self) -> bool {
+        self.jump != 0
+    }
+
+    /// Read a paused video for its drawings once the user has touched
+    /// it, and carry out a jump that waited for them.
+    fn find_drawings(&mut self, scans: &mut HashMap<PathBuf, Arc<Scan>>) {
+        if let Player::Video(v) = &self.player {
+            if self.scan.is_none() && self.touched && !v.is_playing() {
+                self.scan = match scans.get(v.path()) {
+                    Some(s) => Some(Arc::clone(s)),
+                    None => v.scan_drawings().inspect(|s| {
+                        scans.insert(v.path().to_path_buf(), Arc::clone(s));
+                    }),
+                };
+            }
+        }
+        if self.jump == 0 { return; }
+        let st = self.status();
+        if let Some(d) = &st.drawings {
+            // A GIF's steps wrap round its ends, as it does.
+            let by = d.step(self.player.aim(), std::mem::take(&mut self.jump), matches!(self.player, Player::Gif(_)));
+            if by != 0 { self.player.command(Cmd::Step(by)); }
+        } else if st.error.is_some() || st.needs_ffmpeg || self.scan.as_ref().is_some_and(|s| s.done()) {
+            // It will never be known.
+            self.jump = 0;
+        }
+    }
+
     /// Put the frame on show into the texture — with `onion` and paused,
     /// its neighbours ghosted in (`onion_skin`).
     fn upload(&mut self, ctx: &egui::Context, id: u64, onion: bool) {
@@ -207,11 +279,14 @@ pub struct MediaHub {
     /// Decoded GIFs by file name, shared by every object showing the
     /// same file, with the time each was last used.
     gifs: HashMap<String, (Arc<GifData>, Instant)>,
+    /// Where the drawing changes in each video the user looked through,
+    /// by file. Kept: it is a few bytes a drawing.
+    scans: HashMap<PathBuf, Arc<Scan>>,
     tick: u64,
     /// The media folder, looked up once: finding it asks the system for
     /// the app's data folder and makes sure it exists, too slow for
     /// every frame.
-    dir: Option<std::path::PathBuf>,
+    dir: Option<PathBuf>,
 }
 
 /// One window's showing, for `MediaHub::sync_views`: the slide it shows
@@ -321,6 +396,7 @@ impl MediaHub {
                         Some((pos, playing)) => (Some(pos), playing),
                         None => (None, false),
                     };
+                    let scan = self.scans.get(&path).cloned();
                     let player = match m.kind {
                         MediaKind::Gif => {
                             let data = match self.gifs.get(&m.file) {
@@ -335,7 +411,7 @@ impl MediaHub {
                         }
                         MediaKind::Video => Player::Video(Box::new(VideoPlayer::new(path, ffmpeg::tools(), resume, playing))),
                     };
-                    v.insert(Entry { player, meta: m.meta, texture: None, uploaded: None, made_from: [0; 3], seen: tick })
+                    v.insert(Entry { player, meta: m.meta, texture: None, uploaded: None, made_from: [0; 3], seen: tick, touched: false, scan, jump: 0 })
                 }
             };
             entry.seen = tick;
@@ -385,9 +461,18 @@ impl MediaHub {
             keep
         });
 
+        // A video nobody shows any more need not be read to its end.
+        let entries = &self.entries;
+        self.scans.retain(|_, s| {
+            let keep = s.done() || entries.values().any(|e| e.scan.as_ref().is_some_and(|x| Arc::ptr_eq(x, s)));
+            if !keep { s.cancel(); }
+            keep
+        });
+
         let onion = self.onion;
         for (id, e) in &mut self.entries {
             e.player.tick(now);
+            e.find_drawings(&mut self.scans);
             e.upload(ctx, *id, onion);
         }
     }
@@ -415,11 +500,7 @@ impl MediaHub {
     }
 
     pub fn status(&self, id: u64) -> Option<PlayerStatus> {
-        let e = self.entries.get(&id)?;
-        Some(match &e.player {
-            Player::Gif(p) => p.status(e.meta.as_ref()),
-            Player::Video(p) => p.status(e.meta.as_ref()),
-        })
+        self.entries.get(&id).map(Entry::status)
     }
 
     /// How soon a GIF or video on screen shows its next frame, while one
@@ -432,6 +513,8 @@ impl MediaHub {
             let next = match &e.player {
                 Player::Gif(p) => p.next_change_in(),
                 Player::Video(v) if v.onion_pending() => Some(0.05),
+                // Being read for its drawings: they show once found.
+                Player::Video(v) if !v.is_playing() && (e.jump_pending() || e.scan.as_ref().is_some_and(|s| !s.done())) => Some(0.05),
                 Player::Video(_) => self.status(*id).filter(|s| s.playing || s.loading).map(|s| {
                     let [num, den] = e.meta.map_or([30, 1], |m| m.frame_rate);
                     if s.loading || num == 0 { 0.05 } else { f64::from(den.max(1)) / f64::from(num) }
@@ -446,10 +529,15 @@ impl MediaHub {
 
     pub fn command(&mut self, id: u64, cmd: Cmd) {
         let Some(e) = self.entries.get_mut(&id) else { return };
-        match &mut e.player {
-            Player::Gif(p) => p.command(cmd),
-            Player::Video(p) => p.command(cmd, Instant::now()),
+        e.touched |= cmd != Cmd::ToggleLoop;
+        match cmd {
+            Cmd::Drawing(by) => e.jump += by,
+            Cmd::ToggleLoop => {}
+            // Anything else the user asks for since replaces a jump
+            // still waiting.
+            _ => e.jump = 0,
         }
+        e.player.command(cmd);
     }
 
     /// Current frame of every playing object, for screenshots. Never the
@@ -472,6 +560,44 @@ mod tests {
         let mut img = ColorImage::new([4, 1], Color32::WHITE);
         img.pixels[x] = Color32::BLACK;
         img
+    }
+
+    #[test]
+    fn drawing_keys_skip_the_held_frames_of_a_gif() {
+        let path = std::env::temp_dir().join(format!("osn-holds-{}.gif", std::process::id()));
+        {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut gif = gif::Encoder::new(file, 64, 64, &[255, 255, 255, 0, 0, 0]).unwrap();
+            // Three drawings, held for 2, 3 and 1 frames.
+            for bar in [0, 0, 20, 20, 20, 40] {
+                let pixels: Vec<u8> = (0..64 * 64).map(|i| u8::from((bar..bar + 10).contains(&(i % 64)))).collect();
+                gif.write_frame(&gif::Frame { width: 64, height: 64, buffer: pixels.into(), delay: 4, ..Default::default() }).unwrap();
+            }
+        }
+        let mut hub = MediaHub::new();
+        let player = Player::Gif(GifPlayer::new(GifData::load(path.clone()), None, true));
+        hub.entries.insert(1, Entry { player, meta: None, texture: None, uploaded: None, made_from: [0; 3], seen: 0, touched: false, scan: None, jump: 0 });
+        // Pressed before the GIF is decoded: it waits.
+        hub.command(1, Cmd::Drawing(1));
+        let start = Instant::now();
+        let frame = |hub: &mut MediaHub| {
+            let MediaHub { entries, scans, .. } = hub;
+            let e = entries.get_mut(&1).unwrap();
+            while e.jump != 0 && start.elapsed() < Duration::from_secs(10) {
+                e.player.tick(Instant::now());
+                e.find_drawings(scans);
+            }
+            (e.status().frame, e.status().playing)
+        };
+        assert_eq!(frame(&mut hub), (2, false), "and pauses");
+        hub.command(1, Cmd::Step(1));
+        hub.command(1, Cmd::Drawing(1));
+        assert_eq!(frame(&mut hub).0, 5, "from inside a hold");
+        hub.command(1, Cmd::Drawing(1));
+        assert_eq!(frame(&mut hub).0, 0, "round the end, as a GIF does");
+        hub.command(1, Cmd::Drawing(-2));
+        assert_eq!(frame(&mut hub).0, 2);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

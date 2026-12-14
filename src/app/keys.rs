@@ -243,6 +243,10 @@ impl OnScreenNotesApp {
                                 media_keys.push(crate::media::Cmd::Step(-1));
                             } else if hit(c.media_next_frame) {
                                 media_keys.push(crate::media::Cmd::Step(1));
+                            } else if hit(c.media_prev_drawing) {
+                                media_keys.push(crate::media::Cmd::Drawing(-1));
+                            } else if hit(c.media_next_drawing) {
+                                media_keys.push(crate::media::Cmd::Drawing(1));
                             } else if hit(c.media_loop) {
                                 media_keys.push(crate::media::Cmd::ToggleLoop);
                             }

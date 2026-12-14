@@ -861,6 +861,7 @@ fn fixed_help_sections(keys: &ParsedHotkeys) -> Vec<HelpSection> {
             ("Insert",                      s("film button / drop a file")),
             ("Play / pause",                k(c.media_play_pause)),
             ("Previous / next frame",       k2(c.media_prev_frame, c.media_next_frame)),
+            ("Previous / next drawing",     k2(c.media_prev_drawing, c.media_next_drawing)),
             ("Highlight by type",           s("funnel button")),
         ]),
         ("Slides", vec![
