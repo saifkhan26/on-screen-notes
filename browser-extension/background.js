@@ -161,6 +161,10 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (sender.tab) api.tabs.sendMessage(sender.tab.id, { type: "osn-run", back: msg.back }, { frameId: msg.frameId }).catch(() => {});
     return;
   }
+  if (msg.type === "osn-job-again") {
+    if (sender.tab) sendAgainHere(msg.go || [], msg.title || "", sender.tab);
+    return;
+  }
   if (msg.type === "osn-send-again") {
     if (sender.tab) sendFromHere(msg.desc, sender.tab, msg.pics || []);
     return;
@@ -289,6 +293,242 @@ api.runtime.onConnect.addListener((port) => {
     }
   });
 });
+
+// ---- Sends handed over whole ---------------------------------------------
+// A page hands a send over as soon as it is asked for (an `osn-job` port):
+// first the pictures as it described them (`start`), then, once it has
+// asked what it must (copies already on a slide), which go and how
+// (`go`), or none (`cancel`). The sending is done here, so it goes on when
+// the page goes away (its tab closed, another page opened): with no `go`
+// yet it decides alone, as the page would have, and what came of it shows
+// in the tab you are in then. What only the page can do (record a video
+// as it plays, send a file it holds, say where a picture is for a screen
+// grab) it is asked for while it is there.
+
+api.runtime.onConnect.addListener((port) => {
+  if (port.name === "osn-job") takeJob(port);
+});
+
+function takeJob(port) {
+  const job = { port, tab: port.sender && port.sender.tab, gone: false, asks: new Map(), n: 0, start: null };
+  let decide = () => {};
+  const decided = new Promise((r) => (decide = r));
+  port.onMessage.addListener((msg) => {
+    if (msg.start) job.start = msg.start;
+    else if (msg.go) decide(msg.go);
+    else if (msg.cancel) decide([]);
+    else if (msg.answer) {
+      const a = job.asks.get(msg.answer);
+      job.asks.delete(msg.answer);
+      if (a) a(msg.r);
+    }
+  });
+  port.onDisconnect.addListener(() => {
+    job.gone = true;
+    for (const a of job.asks.values()) a(null);
+    job.asks.clear();
+    // Gone before it said which go: decided here.
+    decide(null);
+  });
+  const done = stayAwake();
+  runJob(job, decided)
+    .catch(() => {})
+    .finally(done);
+}
+
+// Ask the job's page for `msg` (`work`: do item k, `rect`: where item k is);
+// its answer, or null once it is gone (or after `ms`, if given).
+function askPage(job, msg, ms = 0) {
+  if (job.gone) return Promise.resolve(null);
+  const key = `a${++job.n}`;
+  return new Promise((resolve) => {
+    const timer = ms ? setTimeout(() => job.asks.delete(key) && resolve(null), ms) : 0;
+    job.asks.set(key, (r) => {
+      clearTimeout(timer);
+      resolve(r);
+    });
+    try {
+      job.port.postMessage({ ...msg, ask: key });
+    } catch {
+      job.asks.delete(key);
+      resolve(null);
+    }
+  });
+}
+
+// How the job is going, on its card: in its page while it is there, else
+// on the card it was tried again from (if it was), else nowhere until the end.
+function sayInJob(job, text, pics) {
+  if (!job.gone) {
+    try {
+      job.port.postMessage({ note: text, pics });
+    } catch {
+      /* gone this moment */
+    }
+  } else if (job.card) toast(job.card.tab, text, "", [], pics, job.card.id);
+}
+
+async function runJob(job, decided) {
+  let go = await decided;
+  const s = job.start;
+  if (!s) return;
+  let left = 0;
+  if (go === null) {
+    const alone = await decideAlone(s);
+    if (alone.error) return report(job, s, [], [], 0, alone.error);
+    go = alone.go;
+    left = alone.left;
+  }
+  // Called off by the page (it said why there).
+  if (!go.length && !left) return;
+  const results = await sendItems(job, go);
+  if (!job.gone) {
+    try {
+      job.port.postMessage({ end: results });
+      return;
+    } catch {
+      /* gone this moment: told here */
+    }
+  }
+  await report(job, s, go, results, left);
+}
+
+async function sendItems(job, go) {
+  const results = [];
+  for (const [i, w] of go.entries()) {
+    if (go.length > 1) sayInJob(job, `Sending ${i + 1} of ${go.length}…`, [w.pic]);
+    results.push(await sendItem(job, w).catch((e) => ({ ok: false, error: e?.message || String(e) })));
+  }
+  return results;
+}
+
+// One of a job's: `w` as `go` gives it (`{ k, desc, link, same, page, pic }`).
+async function sendItem(job, w) {
+  if (w.same) return { ok: true, message: "Coming with the post's download" };
+  const again = (why, n, of) => sayInJob(job, `${why} — trying again (${n} of ${of})…`, [w.pic]);
+  const { keepTrying } = globalThis.OSNSites;
+  if (w.link) {
+    const r = await keepTrying((more) => sendLink({ ...w.desc, more }, w.link, job.tab), { again });
+    if (r.ok || !r.fallback) return r;
+  }
+  if (w.link || w.page) {
+    const r = await askPage(job, { work: w.k, record: !!w.link });
+    const gone = w.link || !w.blob ? "Not recorded: its page was closed (a video is recorded as it plays there)" : "Not sent: its page was closed before the file it held was read";
+    return r || { ok: false, error: gone };
+  }
+  return keepTrying((more) => send({ ...w.desc, more }, job.tab, null, () => askPage(job, { rect: w.k }, 3000)), { again });
+}
+
+// What the page would have decided, as far as it can be without it:
+// pictures already on a slide are left out if it would have asked (none
+// can be asked now), and "Send, tagged" tags with who posted each, or whom
+// the post credits when the poster reposts others' art.
+async function decideAlone(s) {
+  const t = await targetState(s.slot || 0);
+  if (!t.ok) return { error: t.error };
+  const authors = s.items.map((it) => it.desc.author).filter(Boolean);
+  const info = authors.length ? await artistsInfo(authors, true).catch(() => ({})) : {};
+  const go = [];
+  const links = new Set();
+  let left = 0;
+  for (const [k, it] of s.items.entries()) {
+    if (s.ask && !it.link && !it.page) {
+      const c = await checkPicture(it.desc, true);
+      if (c.ok && c.found.length) {
+        left++;
+        continue;
+      }
+    }
+    let d = it.desc;
+    let artistless = false;
+    const who = d.author ? info[d.author.toLowerCase()] : null;
+    if (it.fixed) {
+      /* sent with its copy's tags */
+    } else if (s.mode === "tagged") {
+      const name = who && who.never ? it.credit : d.author;
+      if (name) d = { ...d, author: name, tags: [...(d.tags || []), name] };
+      artistless = !name;
+    } else artistless = !d.author || !!(who && who.never);
+    const w = { k, desc: d, link: it.link, page: it.page, blob: it.blob, pic: it.pic, artistless };
+    if (w.link && links.has(w.link)) w.same = true;
+    else if (w.link) links.add(w.link);
+    go.push(w);
+  }
+  return { go, left };
+}
+
+// What came of a send whose page went away: in the tab you are in now (or
+// on the card it was tried again from), with *Retry* for what didn't go
+// and the box to say who made what went with no artist.
+async function report(job, s, go, results, left, error = "") {
+  const tab = job.card ? job.card.tab : await tabHere();
+  if (!tab || !(await ensureContent(tab))) return;
+  const from = job.card ? "" : ` from “${(s.title || "its page").slice(0, 60)}” (its page was closed)`;
+  const n = go.length;
+  const failed = [];
+  const whys = new Set();
+  const doubts = new Set();
+  const boxes = [];
+  let sent = 0;
+  let small = 0;
+  results.forEach((r, i) => {
+    const w = go[i];
+    if (r && r.ok) {
+      sent++;
+      if (r.doubt) {
+        small++;
+        doubts.add(r.doubt);
+      }
+      if (w.artistless && Number.isInteger(r.sent)) {
+        boxes.push({ sent: r.sent, page: w.desc.page || "", post: w.desc.post || "", media: (w.desc.urls || []).find((u) => /^https?:/i.test(u)) || "" });
+      }
+    } else {
+      failed.push(w);
+      whys.add((r && r.error) || "Couldn't send it");
+    }
+  });
+  const why = [...whys].join(" · ");
+  let text;
+  if (error) text = `Not sent${from}: ${error}`;
+  else if (!n) text = `Not sent${from}: ${left === 1 ? "it is" : `all ${left} are`} on your slides already`;
+  else if (n === 1) text = sent ? `${results[0].message}${from}` : `Not sent${from}: ${why}`;
+  else text = `Sent ${sent} of ${n} to On-Screen Notes${from}${failed.length ? ` — ${failed.length} not sent: ${why}` : ""}`;
+  if (small) text += ` — ${n > 1 ? `${small} ` : ""}maybe not in full: ${[...doubts].slice(0, 2).join(" · ")}`;
+  if (boxes.length) text += n > 1 ? ` · ${boxes.length} with no artist found` : " — no artist found";
+  if (left && n) text += ` · left out ${left} already on your slides`;
+  const actions = [];
+  // What needs its page can't go now.
+  const again = failed.filter((w) => !w.page && !w.blob).map((w) => ({ ...w, same: false, k: -1 }));
+  if (again.length) actions.push({ label: again.length > 1 ? `Retry those ${again.length}` : "Retry", msg: { type: "osn-job-again", go: again, title: s.title } });
+  if (boxes.length) {
+    const many = boxes.length > 1;
+    actions.push({ label: "Tag", input: { placeholder: many ? `Who made these ${boxes.length}? @handle` : "Who made it? @handle", field: "author", busy: "Tagging" }, msg: { type: "osn-tag-typed", items: boxes } });
+  }
+  const kind = error || failed.length ? "error" : small || !n ? "warn" : "ok";
+  const pics = (failed.length ? failed : go.length ? go : s.items).map((w) => w.pic).filter(Boolean);
+  toast(tab, text, kind, actions, pics, job.card ? job.card.id : "");
+}
+
+// The tab you are in: the one in front, else the one used last.
+async function tabHere() {
+  const [front] = await api.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
+  if (front) return front;
+  const all = await api.tabs.query({}).catch(() => []);
+  return all.sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0))[0] || null;
+}
+
+// *Retry* on a card about a send whose page went away: those again, from
+// here, on a card in `tab`.
+async function sendAgainHere(go, title, tab) {
+  const job = { gone: true, card: { tab, id: crypto.randomUUID() }, start: { title, items: [] } };
+  toast(tab, go.length > 1 ? `Sending ${go.length} to On-Screen Notes…` : "Sending to On-Screen Notes…", "", [], go.map((w) => w.pic), job.card.id);
+  const done = stayAwake();
+  try {
+    await report(job, job.start, go, await sendItems(job, go), 0);
+  } finally {
+    done();
+  }
+}
 
 // The content scripts are not in tabs that were open before the
 // extension came: put them in when needed.
@@ -1032,12 +1272,17 @@ async function screenGrab(tab, desc) {
 
 // `{ blob, name, grabbed, smaller }` for what `desc` describes. `desc.more`:
 // it is asked for again if this fails for a reason that may pass.
-// `smaller`: why it isn't the best version the page has.
-async function getFile(desc, tab) {
+// `smaller`: why it isn't the best version the page has. `where()`, if
+// given: where the picture is in the window now (`{ rect, vw }`), or null
+// once its page is gone; a screen grab is taken only there.
+async function getFile(desc, tab, where = null) {
+  const now = async () => (where ? where() : {});
   // A video's frame the page wouldn't let be read: what the screen shows.
   if (desc.frame && !desc.dataUrl) {
     if (!desc.topFrame) throw new Error("Can't take a frame from inside an embedded player");
-    return { blob: await screenGrab(tab, desc), name: named(desc.name, "image/png"), grabbed: true };
+    const at = await now();
+    if (!at) throw new Error("Its page was closed before the frame could be taken off the screen");
+    return { blob: await screenGrab(tab, { ...desc, ...at }), name: named(desc.name, "image/png"), grabbed: true };
   }
   if (desc.dataUrl) {
     const blob = dataUrlToBlob(desc.dataUrl);
@@ -1076,7 +1321,8 @@ async function getFile(desc, tab) {
   if (hiccup && desc.more) throw hiccup;
   if (desc.kind !== "video" && desc.topFrame && desc.rect) {
     try {
-      return { blob: await screenGrab(tab, desc), name: named(desc.name || "screen-grab", "image/png"), grabbed: true };
+      const at = await now();
+      if (at) return { blob: await screenGrab(tab, { ...desc, ...at }), name: named(desc.name || "screen-grab", "image/png"), grabbed: true };
     } catch {
       /* the fetch's error says more */
     }
@@ -1270,11 +1516,12 @@ async function sendLink(desc, link, tab) {
   }
 }
 
-// Fetch what `desc` describes (or take `blob`, already fetched) and send
+// Fetch what `desc` describes (or take `blob`, already fetched; `where`:
+// as `getFile` takes it) and send
 // it to the app: `{ ok, message, doubt }` (`doubt`: why it may not be the
 // picture in full) or `{ ok: false, error, retry }` (`retry`: it may work
 // in a moment; `OSNSites.keepTrying` sees to that).
-async function send(desc, tab, blob = null) {
+async function send(desc, tab, blob = null, where = null) {
   const done = stayAwake();
   try {
     // Asked first, so nothing is fetched for an app that isn't there,
@@ -1286,7 +1533,7 @@ async function send(desc, tab, blob = null) {
       toast(tab, "Connecting — press Connect in On-Screen Notes", "");
       token = await connect();
     }
-    const file = blob ? await fromPage(blob, desc) : await getFile(desc, tab);
+    const file = blob ? await fromPage(blob, desc) : await getFile(desc, tab, where);
     const x = await extras(desc);
     let r = await post(file, desc, token, port, x.headers);
     if (r.status === 401) {
