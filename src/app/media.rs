@@ -429,8 +429,10 @@ impl OnScreenNotesApp {
         for (id, cmd) in out.commands {
             self.media.command(id, cmd);
         }
+        // The window whose bar it was keeps the keys: in a slide window
+        // `ws.hwnd` is that window's, so a play there stays there.
         if out.clicked {
-            crate::platform::reclaim_foreground(self.osn_hwnd);
+            crate::platform::reclaim_foreground(self.ws.hwnd);
         }
         if let Some(p) = out.located {
             self.config.ffmpeg_path = Some(p);
@@ -441,8 +443,9 @@ impl OnScreenNotesApp {
             for (path, at) in std::mem::take(&mut self.media_waiting) {
                 self.start_media_import(path, at);
             }
-        } else if !self.ws.media_ui.ffmpeg_window {
-            // Set-up window closed without FFmpeg: give up on those.
+        } else if !self.ws.media_ui.ffmpeg_window && !self.canvases.in_view() {
+            // Set-up window closed without FFmpeg: give up on those. Only
+            // the main window's: files wait on its set-up window.
             self.media_waiting.clear();
         }
         if let Some(t) = out.toast {

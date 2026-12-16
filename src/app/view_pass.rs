@@ -388,9 +388,8 @@ impl OnScreenNotesApp {
                 && !self.ws.pin_tool.dragging();
             let mut media_out =
                 self.ws.media_ui.show(ctx, &self.media, &media_objs, media_selected, canvas_rect, show_media_bars);
-            if !self.canvases.in_view() {
-                self.ws.media_ui.ffmpeg_window(ctx, self.osn_hwnd, &mut media_out);
-            }
+            // Each window's "Set up…" opens the FFmpeg window in that window.
+            self.ws.media_ui.ffmpeg_window(ctx, self.ws.hwnd, &mut media_out);
             self.apply_media_out(media_out);
             self.show_delete_confirm(ctx);
             self.show_edit_confirm(ctx);

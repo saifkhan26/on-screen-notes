@@ -60,6 +60,15 @@ browsers (Manifest V3).
   screenshots and video frames are kept, so *Retry* sends the same one. While a
   send is under way the extension keeps the browser from putting it to sleep
   (it did after 30 seconds, losing slow sends).
+- **Closing the tab** (or going to another page in it) doesn't stop a send: the
+  page hands it to the extension's background as soon as you ask, and that
+  sends, and tries again, with or without the page. What came of it then shows
+  in the tab you are in ("Sent 6 of 6 … (its page was closed)"), with *Retry*
+  and the box for who made what went with no artist. Closed before the page
+  could ask whether to send copies already on a slide, those are left out.
+  Only these need the page to stay: a video recorded as it plays, a video file
+  the page holds, and a screen grab of a picture the site won't hand over.
+  Quitting the browser stops everything.
 - **Already on a slide?** Sending a picture you have asks first, on a yellow
   note: the same key again sends it anyway (or *Send it anyway* / *Show it* on
   the note). Several

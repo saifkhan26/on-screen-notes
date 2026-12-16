@@ -1033,17 +1033,18 @@
     return c.toDataURL("image/png");
   }
 
-  async function sendFrame(m, id) {
-    if (m.kind !== "video") return sendOne(m, false, new Set(), false, id);
-    // Trying again: the frame it was for, not the one it shows by now.
-    const d = m.frame || (await describe(m, true));
+  // `m` described for sending, once: kept for trying again, when the page
+  // may have dropped it, and with it who posted it. For "frame" (`mode`),
+  // a video is the frame it shows now, not the one it shows by then.
+  async function described(m, mode) {
+    if (mode !== "frame" || m.kind !== "video") return (m.kept = m.kept || (await describe(m)));
     if (!m.frame) {
+      const d = await describe(m, true);
       const v = m.el;
       const t = Math.floor(v.currentTime || 0);
       d.kind = "image";
       d.urls = [];
       d.name = `${d.author || "video"}-frame-${Math.floor(t / 60)}m${String(t % 60).padStart(2, "0")}s`;
-      d.sendId = m.sendId;
       try {
         d.dataUrl = frameDataUrl(v);
       } catch {
@@ -1051,8 +1052,7 @@
       }
       m.frame = d;
     }
-    const r = await tries((more) => api.runtime.sendMessage({ type: "osn-send", desc: { ...placed(m, d), more } }), m, id);
-    return withBox(r, d, await noArtist(d));
+    return m.frame;
   }
 
   // `go(more)` sends `m` (`more`: another try follows if it fails): tried
@@ -1184,10 +1184,7 @@
   // these instead (its copy's: `withTags`). `slot`: to that number key's
   // slide. `{ ok, message }` or `{ ok: false, error }`.
   async function sendOne(m, record = false, links = new Set(), tagged = false, id = "", slot = 0) {
-    // Kept for trying again: by then the page may have dropped it, and with
-    // it who posted it.
-    m.kept = m.kept || (await describe(m));
-    let d = { ...m.kept, sendId: m.sendId };
+    let d = { ...(await described(m, "send")), sendId: m.sendId };
     if (slot) d.slot = slot;
     let after = "";
     let actions = [];
@@ -1291,17 +1288,132 @@
       const r = await tries((more) => api.runtime.sendMessage({ type: "osn-link", desc: { ...d, more }, link }), m, id);
       if (r.ok || !r.fallback) return r;
     }
+    return recordAndSend(m, d, id);
+  }
+
+  // Record `m` as it plays (once: trying again sends that recording) and
+  // send it.
+  async function recordAndSend(m, d, id) {
     try {
       if (!m.recorded) {
         note("Recording the video as it plays…", "", [], [picOf(m)], id);
         m.recorded = await recordVideo(m.el, id);
       }
-      d.name = `${d.author || "video"}-recording`;
       note("Sending the recording…", "", [], [picOf(m)], id);
-      return await tries((more) => uploadBlob(m.recorded, { ...d, more }), m, id);
+      return await tries((more) => uploadBlob(m.recorded, { ...d, name: `${d.author || "video"}-recording`, more }), m, id);
     } catch (e) {
       return { ok: false, error: e.message || String(e) };
     }
+  }
+
+  // ---- Sends handed to the background ------------------------------------
+  // A send of these kinds is handed to background.js as soon as it is asked
+  // for (`osn-job`): the sending is done there, so it goes on if this page
+  // goes away (its tab closed, another page opened), and what came of it
+  // then shows in the tab you are in. While this page is here it asks what
+  // it must (copies already on a slide), says which go, shows how it goes,
+  // and does what only a page can (record a video, send a file it holds).
+  const JOB_MODES = new Set(["send", "tagged", "frame"]);
+
+  // Hand over `start` (`{ mode, slot, ask, title, items }`), card `id`
+  // showing how it goes. `go(list, work)` says which go and waits for what
+  // came of each (null if the background stopped); `work(msg)` answers
+  // what it asks of this page. `drop()` lets go of it, called off if it
+  // wasn't said which go.
+  function handOver(id, start) {
+    const port = api.runtime.connect({ name: "osn-job" });
+    let work = async () => null;
+    let end = () => {};
+    const ended = new Promise((r) => (end = r));
+    let open = true;
+    let said = false;
+    const post = (msg) => {
+      if (!open) return;
+      try {
+        port.postMessage(msg);
+      } catch {
+        open = false;
+      }
+    };
+    port.onMessage.addListener(async (msg) => {
+      if (msg.note) note(msg.note, "", [], msg.pics || [], id);
+      else if (msg.end) end(msg.end);
+      else if (msg.ask) post({ answer: msg.ask, r: await work(msg).catch(() => null) });
+    });
+    port.onDisconnect.addListener(() => {
+      open = false;
+      end(null);
+    });
+    post({ start });
+    return {
+      go(list, doer) {
+        work = doer;
+        said = true;
+        post({ go: list });
+        return ended;
+      },
+      drop() {
+        if (!said) post({ cancel: true });
+        if (open) port.disconnect();
+        open = false;
+      },
+    };
+  }
+
+  // `m` as it is handed over: described, with what it goes with. `page`:
+  // only this page can send it (a file it holds, `blob`, or a recording);
+  // `link`: a streamed video's post, which the app downloads (else it is
+  // recorded here); `credit`: whom the post's words credit, for "Send,
+  // tagged" when the poster reposts others' art; `fixed`: its tags are
+  // given (its copy's).
+  async function handed(m, mode, slot) {
+    const d = { ...(await described(m, mode)), sendId: m.sendId };
+    if (slot) d.slot = slot;
+    if (m.tags) d.tags = [...(d.tags || []), ...m.tags];
+    const stream = mode !== "frame" && m.kind === "video" && d.stream && !m.blob;
+    const link = stream && !m.recorded ? d.post || (S.isFeedUrl(d.page) ? "" : d.page) : "";
+    return {
+      desc: d,
+      pic: picOf(m),
+      fixed: !!m.tags,
+      link,
+      blob: !!m.blob,
+      page: !!m.blob || !!m.recorded || (stream && !link),
+      credit: mode === "tagged" && d.author ? S.creditIn(postText(m.el), d.author) : "",
+    };
+  }
+
+  // What a handed-over one goes with, once it is to go: tags (`taggedBy`),
+  // and what its note adds.
+  async function readied(x, mode) {
+    let d = x.w.desc;
+    let after = "";
+    let actions = [];
+    let artistless = false;
+    if (x.w.fixed) {
+      /* its copy's tags */
+    } else if (mode === "tagged") {
+      const t = await taggedBy(x.m, d);
+      d = t.desc;
+      after = t.note;
+      actions = t.actions;
+      artistless = !(d.author && (d.tags || []).includes(d.author));
+    } else artistless = await noArtist(d);
+    return { ...x, desc: d, after, actions, artistless };
+  }
+
+  // What the background asks of this page about `ready[k]`: where it is
+  // now (`rect`), or to send it from here (`work`: a file it holds, or a
+  // video to record, `record`, when the app can't download it).
+  async function pageWork(ready, msg, id) {
+    if (msg.rect !== undefined) {
+      const x = ready[msg.rect];
+      return x && x.m.el.isConnected ? placed(x.m, {}) : null;
+    }
+    const x = ready[msg.work];
+    if (!x) return null;
+    if (x.m.blob && !msg.record) return tries((more) => uploadBlob(x.m.blob, { ...x.desc, more }), x.m, id);
+    return recordAndSend(x.m, x.desc, id);
   }
 
   // ---- The picker -----------------------------------------------------
@@ -1543,6 +1655,27 @@
     const doing = slot && slots[slot] ? `Sending to ${S.slideTitle(slots[slot])}…` : UNDER_WAY[mode] || "Working on it…";
     note(many ? `Sending ${list.length} to On-Screen Notes…` : doing, "", [], list.map(picOf), id);
     const asking = (mode === "send" || mode === "tagged") && !force && dupMode !== "send";
+    // Handed over before anything is asked: from here it goes on if the
+    // page goes away.
+    let job = null;
+    const items = new Map(); // `list`'s → { it, m, w } (`w`: as handed over)
+    if (JOB_MODES.has(mode)) {
+      for (const it of list) {
+        // Its own for this send (`it` may be sent again another time),
+        // known to the app by `sendId`, however often it is tried.
+        const m = { ...it, sendId: it.sendId || opId() };
+        items.set(it, { it, m, w: await handed(m, mode, slot) });
+      }
+      job = handOver(id, { mode, slot, ask: asking, title: document.title, items: [...items.values()].map((x) => x.w) });
+    }
+    try {
+      await sendRest(list, mode, force, id, slot, asking, job, items);
+    } finally {
+      if (job) job.drop();
+    }
+  }
+
+  async function sendRest(list, mode, force, id, slot, asking, job, items) {
     if (mode !== "look") {
       // Asked meanwhile, so neither waits for the other.
       if (asking) list.forEach(onSlides);
@@ -1569,17 +1702,11 @@
     const small = [];
     const doubts = new Set();
     const one = (m) => {
-      if (mode === "frame") return sendFrame(m, id);
       if (mode === "look") return lookFor(m);
       if (mode === "artist") return findArtist(m);
       return sendOne(m, mode === "record" && m.kind === "video", links, mode === "tagged", id, slot);
     };
-    for (const [i, it] of list.entries()) {
-      // Its own for this send (`it` may be sent again another time), known
-      // to the app by `sendId`, however often it is tried.
-      const m = { ...it, sendId: it.sendId || opId() };
-      if (list.length > 1) note(`Sending ${i + 1} of ${list.length}…`, "", [], [picOf(m)], id);
-      const r = await one(m).catch((e) => ({ ok: false, error: String(e?.message || e) }));
+    const count = (it, m, r) => {
       last = r;
       if (r && r.ok) {
         sent++;
@@ -1594,6 +1721,31 @@
       } else {
         failed.push(m);
         whys.add((r && r.error) || "Couldn't send it");
+      }
+    };
+    // None left to go: dropping the job calls it off.
+    if (job && list.length) {
+      // Which go and how; the background sends them, telling this card.
+      const ready = [];
+      for (const it of list) ready.push(await readied(items.get(it), mode));
+      const wires = ready.map((x, k) => {
+        const w = { ...x.w, k, desc: x.desc, artistless: x.artistless };
+        if (w.link && links.has(w.link)) w.same = true;
+        else if (w.link) links.add(w.link);
+        return w;
+      });
+      const stopped = { ok: false, error: "The browser stopped the extension while it was sending" };
+      const results = (await job.go(wires, (msg) => pageWork(ready, msg, id))) || wires.map(() => stopped);
+      ready.forEach((x, k) => {
+        let r = results[k] || stopped;
+        if (r.ok && (x.after || x.actions.length)) r = { ...r, message: `${r.message}${x.after}`, actions: x.actions };
+        count(x.it, x.m, withBox(r, x.desc, x.artistless));
+      });
+    } else if (!job) {
+      for (const [i, it] of list.entries()) {
+        const m = { ...it, sendId: it.sendId || opId() };
+        if (list.length > 1) note(`Sending ${i + 1} of ${list.length}…`, "", [], [picOf(m)], id);
+        count(it, m, await one(m).catch((e) => ({ ok: false, error: String(e?.message || e) })));
       }
     }
     const retry = failed.length ? [{ label: failed.length > 1 ? `Retry those ${failed.length}` : "Retry", run: () => sendAll(failed, mode, true, opId(), slot) }] : [];
