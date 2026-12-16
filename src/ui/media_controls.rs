@@ -171,12 +171,11 @@ impl MediaUi {
     }
 
     fn bar(&mut self, ctx: &egui::Context, o: &OnScreen, st: &PlayerStatus, onion: bool, canvas_rect: Rect, out: &mut MediaUiOut) -> Rect {
-        let width = o.rect.width().clamp(300.0, 560.0);
         let gap = 6.0;
         // A still has no next drawing to look for.
         let drawings = st.drawings.as_deref().filter(|d| d.frames() > 1);
         let height = if drawings.is_some() { BAR_H + STRIP_GAP + STRIP_H } else { BAR_H };
-        let x = (o.rect.center().x - width * 0.5).clamp(canvas_rect.left() + 4.0, (canvas_rect.right() - width - 4.0).max(canvas_rect.left()));
+        let (x, width) = bar_x(o.rect, canvas_rect);
         let below = o.rect.bottom() + gap;
         let y = if below + height <= canvas_rect.bottom() - 4.0 {
             below
@@ -358,6 +357,17 @@ fn time_label(st: &PlayerStatus) -> String {
         Some(n) => format!("{time} · {}/{n}", st.frame + 1),
         None => format!("{time} · {}", st.frame + 1),
     }
+}
+
+/// Where a bar for `obj` starts across, and how wide it is: as wide as the
+/// object (300 to 560 points), centred under it, kept 4 points inside the
+/// canvas — and narrower when the canvas is (a small slide window), never
+/// past its left edge.
+fn bar_x(obj: Rect, canvas_rect: Rect) -> (f32, f32) {
+    let width = obj.width().clamp(300.0, 560.0).min((canvas_rect.width() - 8.0).max(120.0));
+    let left = canvas_rect.left() + 4.0;
+    let x = (obj.center().x - width * 0.5).clamp(left, (canvas_rect.right() - width - 4.0).max(left));
+    (x, width)
 }
 
 /// The strip between an object and its bar, so the pointer can cross
@@ -571,6 +581,29 @@ mod tests {
         assert_eq!(hotkey_target(&objs, None, Some(Pos2::new(75.0, 10.0))), Some(2));
         assert_eq!(hotkey_target(&objs, None, Some(Pos2::new(500.0, 10.0))), None);
         assert_eq!(hotkey_target(&objs[..1], None, None), Some(1));
+    }
+
+    /// A video filling a small slide window used to panic here (`clamp`
+    /// with its lower bound above its upper one) and abort the app.
+    #[test]
+    fn bar_fits_a_narrow_window() {
+        let canvas = |w: f32| Rect::from_min_max(Pos2::new(1000.0, 0.0), Pos2::new(1000.0 + w, 400.0));
+        for w in [100.0, 307.0, 320.0, 500.0, 567.0, 568.0, 1920.0] {
+            let c = canvas(w);
+            // Video as wide as the window, and wider.
+            for obj_w in [w, w * 2.0] {
+                let o = Rect::from_center_size(c.center(), Vec2::new(obj_w, 200.0));
+                let (x, width) = bar_x(o, c);
+                assert!(x >= c.left() + 4.0, "w {w}: bar starts left of the canvas");
+                if w >= 128.0 {
+                    assert!(x + width <= c.right() - 4.0 + 1e-3, "w {w}: bar runs past the canvas");
+                }
+            }
+        }
+        // Wide canvas: as wide as the object, centred under it.
+        let c = canvas(1920.0);
+        let o = Rect::from_min_max(Pos2::new(1400.0, 0.0), Pos2::new(1800.0, 100.0));
+        assert_eq!(bar_x(o, c), (1400.0, 400.0));
     }
 
     #[test]
