@@ -38,9 +38,15 @@ impl OnScreenNotesApp {
     /// the canvas's top-left: the canvas less a margin, and below the
     /// toolbar and the bar under it while they show.
     pub(super) fn fit_area(&self, ctx: &egui::Context) -> [f32; 4] {
+        self.fit_area_under(ctx, self.ws.ui_visible)
+    }
+
+    /// `fit_area`, below the top bars only when `bars`: without them it
+    /// is the same whether the UI shows or not.
+    pub(super) fn fit_area_under(&self, ctx: &egui::Context, bars: bool) -> [f32; 4] {
         const MARGIN: f32 = 32.0;
         let r = self.overlay_cache.canvas_rect(ctx);
-        let top = if self.ws.ui_visible {
+        let top = if bars {
             // The find bar too: what it goes to should not land under it.
             [
                 ("osn_toolbar", egui::Order::Middle),
