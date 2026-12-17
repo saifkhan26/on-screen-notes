@@ -57,8 +57,9 @@ pub fn show(
     // settings popup.
     services: (&mut bool, &str, &mut bool, &str, &mut bool),
     // Where the data folder is, in the settings popup, and "Move…" (set
-    // when clicked); `None` hides the row.
-    data_folder: Option<(&str, &mut bool)>,
+    // when clicked); `None` hides the row. Then "Hide media files"
+    // (`AppConfig::hide_media_files`); `None` hides that row.
+    data_folder: (Option<(&str, &mut bool)>, Option<&mut bool>),
     // Set when the "Insert video / GIF" button is clicked.
     insert_media: &mut bool,
     // Set when the close button (the bar's last) is clicked.
@@ -186,7 +187,8 @@ pub fn show(
                         browser_link: services.2,
                         browser_status: services.3,
                         forget_browsers: services.4,
-                        data_folder,
+                        data_folder: data_folder.0,
+                        hide_media: data_folder.1,
                         keys,
                     };
                     interacted |= settings_btn(ui, settings);
@@ -1026,6 +1028,7 @@ struct Settings<'a> {
     browser_status: &'a str,
     forget_browsers: &'a mut bool,
     data_folder: Option<(&'a str, &'a mut bool)>,
+    hide_media: Option<&'a mut bool>,
     keys: &'a ParsedHotkeys,
 }
 
@@ -1114,6 +1117,15 @@ fn general_page(ui: &mut egui::Ui, s: Settings) {
                 *move_it = true;
             }
         });
+    }
+    if let Some(hide) = s.hide_media {
+        theme::setting_row_more(
+            ui,
+            "Hide media files",
+            Some("Explorer can't preview or open them"),
+            Some("Their files lose their file types, so Explorer shows no previews and opens none of them, and the media folder is hidden. The app shows them as before. Files already there are renamed the next time the app starts"),
+            |ui| theme::switch(ui, hide),
+        );
     }
 
     theme::section(ui, "Background");
@@ -1426,7 +1438,7 @@ mod tests {
             (&mut cfg.shape_snap, &mut cfg.smart_guides, &mut cfg.keep_proportions),
             (&mut cfg.beside_fit, &mut cfg.beside_side, &mut cfg.beside_wrap),
             (&mut cfg.picture_search, "Reading pictures: 12 of 340", &mut cfg.browser_link, "Listening on 127.0.0.1:47823 · connected: Firefox", &mut false),
-            Some((r"C:\Users\Someone\AppData\Roaming\OnScreenNotes\on-screen-notes\data", &mut false)),
+            (Some((r"C:\Users\Someone\AppData\Roaming\OnScreenNotes\on-screen-notes\data", &mut false)), Some(&mut cfg.hide_media_files)),
             &mut insert,
             &mut quit,
             &mut filter,

@@ -954,7 +954,7 @@ impl OnScreenNotesApp {
                 let Some(Shape::Raster { png, picture, .. }) = layer.shapes.get(*i) else { continue };
                 use crate::browser_link::queue::Picture;
                 let pic = match (picture, &media_dir) {
-                    (Some(p), Some(dir)) => Picture::Stored(dir.join(&p.file), (**p).clone()),
+                    (Some(p), Some(dir)) => Picture::Stored(crate::persistence::media_files::path(dir, &p.file), (**p).clone()),
                     // Kept in the slide, or a video's or GIF's poster.
                     _ => Picture::Bytes(Arc::clone(png)),
                 };

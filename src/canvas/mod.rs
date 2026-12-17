@@ -2135,28 +2135,20 @@ impl CanvasManager {
 /// picture being stored as the app closes may not be in a slide yet.
 const SWEEP_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Whether `name` is one of the app's own media files: 16 lowercase hex
-/// digits (a hash of the contents) and an extension. Nothing else in the
-/// folder is ever swept.
-fn is_app_media_name(name: &str) -> bool {
-    let Some((stem, ext)) = name.split_once('.') else { return false };
-    stem.len() == 16
-        && stem.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        && (1..=5).contains(&ext.len())
-        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
-}
-
 /// Delete from `dir` the app's media files that `used` does not name and
 /// that were not written in the last `grace`. Returns how many went and
 /// their bytes. A file that cannot be deleted (open elsewhere) is logged
-/// and left for next time.
+/// and left for next time. A file under its hidden name
+/// (`persistence::media_files`) counts as the name the slides know it by;
+/// nothing but the app's own media files is ever swept.
 fn sweep_media_in(dir: &std::path::Path, used: &HashSet<String>, grace: std::time::Duration) -> (usize, u64) {
     let Ok(entries) = std::fs::read_dir(dir) else { return (0, 0) };
     let now = std::time::SystemTime::now();
     let (mut n, mut bytes) = (0, 0);
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if !is_app_media_name(&name) || used.contains(&name) {
+        let Some(known) = crate::persistence::media_files::known_as(&name) else { continue };
+        if used.contains(&known) {
             continue;
         }
         let Ok(meta) = e.metadata() else { continue };
@@ -2237,11 +2229,13 @@ fn delete_media_files_in(dir: &std::path::Path, names: &[String]) {
             log::warn!("not deleting media {name:?}: not a plain file name");
             continue;
         }
-        let path = dir.join(name);
-        match std::fs::remove_file(&path) {
-            Ok(()) => log::info!("deleted unused media {}", path.display()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => log::warn!("could not delete unused media {}: {e}", path.display()),
+        // Under its usual name or its hidden one (`media_files`).
+        for path in crate::persistence::media_files::paths(dir, name) {
+            match std::fs::remove_file(&path) {
+                Ok(()) => log::info!("deleted unused media {}", path.display()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => log::warn!("could not delete unused media {}: {e}", path.display()),
+            }
         }
     }
 }
@@ -2367,6 +2361,52 @@ mod media_cleanup_tests {
         let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         left.sort();
         assert_eq!(left, vec![".store-12-3.tmp", "0123456789abcdef.png", "ABCDEFABCDEFABCD.png", "notes.txt"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_exit_sweep_knows_hidden_names() {
+        use crate::persistence::media_files::hidden_name;
+        let dir = std::env::temp_dir().join(format!("osn-media-sweep-hidden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hidden = |n: &str| hidden_name(n).unwrap();
+        let files = [
+            hidden("0123456789abcdef.png"), // used, hidden: stays
+            "1111111111111111.gif".to_string(), // used, usual name: stays
+            hidden("fedcba9876543210.jpg"), // unused, hidden: goes
+            hidden("aaaaaaaaaaaaaaaa.mp4"), // unused, hidden: goes
+            "0123456789abcdef".to_string(), // not a name the app writes: stays
+            "desktop".to_string(),          // likewise
+        ];
+        for f in &files {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        let used = names(&["0123456789abcdef.png", "1111111111111111.gif"]);
+        assert_eq!(sweep_media_in(&dir, &used, std::time::Duration::from_secs(3600)), (0, 0));
+        assert_eq!(sweep_media_in(&dir, &used, std::time::Duration::ZERO), (2, 2));
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        let mut want = vec![hidden("0123456789abcdef.png"), "1111111111111111.gif".into(), "0123456789abcdef".into(), "desktop".into()];
+        want.sort();
+        assert_eq!(left, want);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn deleting_unused_media_takes_it_by_either_name() {
+        use crate::persistence::media_files::hidden_name;
+        let dir = std::env::temp_dir().join(format!("osn-media-delete-hidden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let both = "0123456789abcdef.png";
+        let kept = "1111111111111111.gif";
+        for f in [both.to_string(), hidden_name(both).unwrap(), hidden_name("2222222222222222.mp4").unwrap(), hidden_name(kept).unwrap()] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        delete_media_files_in(&dir, &[both.into(), "2222222222222222.mp4".into(), "3333333333333333.png".into()]);
+        let left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left, vec![hidden_name(kept).unwrap()]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

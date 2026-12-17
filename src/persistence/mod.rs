@@ -12,6 +12,7 @@ mod blobs;
 pub mod artist_tags;
 pub mod copy_ignores;
 pub mod location;
+pub mod media_files;
 pub mod paths;
 pub mod sources;
 pub mod tag_rejections;
@@ -50,6 +51,13 @@ pub fn load_config() -> AppConfig {
             AppConfig::default()
         }
     }
+}
+
+/// `AppConfig` as saved. `None` when there is no config file or it cannot
+/// be read: unlike `load_config`, no defaults stand in for it.
+pub fn saved_config() -> Option<AppConfig> {
+    let text = std::fs::read_to_string(paths::config_file().ok()?).ok()?;
+    ron::from_str(&text).ok()
 }
 
 /// Write `AppConfig` to disk atomically.

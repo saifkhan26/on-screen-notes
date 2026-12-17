@@ -269,6 +269,13 @@ pub struct AppConfig {
     /// near-white default keeps the UI black, white and grey.
     #[serde(default = "default_accent")]
     pub accent: [u8; 3],
+
+    /// The media folder's pictures, videos and GIFs go by names with no
+    /// file type (`persistence::media_files`), so Explorer shows no
+    /// previews and opens none of them, and the folder is hidden. Files
+    /// already there are renamed the next time the app starts.
+    #[serde(default)]
+    pub hide_media_files: bool,
 }
 
 fn default_accent() -> [u8; 3] { crate::ui::theme::MONO }
@@ -428,6 +435,7 @@ impl Default for AppConfig {
             pad_grain: crate::canvas::grain::Grain::DEFAULT,
             pad_grain_on: false,
             pad_brush_grain: crate::canvas::pad::BrushGrain::default(),
+            hide_media_files: false,
         }
     }
 }

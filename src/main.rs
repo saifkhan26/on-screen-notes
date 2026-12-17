@@ -57,6 +57,39 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// Give the media files the names "Hide media files" asks for, before
+/// anything reads one (`persistence::media_files`), and tell new files
+/// which names to take. `alone`: no other copy of the app has the folder
+/// open, so files may be renamed. With no config to go by (missing or
+/// unreadable) nothing is renamed: the files are found by either name.
+fn tidy_media(alone: bool) {
+    use crate::persistence::{media_files, paths};
+    let Some(config) = persistence::saved_config() else {
+        log::info!("media files keep their names: no saved settings to go by");
+        return;
+    };
+    let hide = config.hide_media_files;
+    media_files::set_hidden(hide);
+    if !alone {
+        log::info!("media files keep their names this run: another copy of the app is open");
+        return;
+    }
+    let Ok(dir) = paths::media_dir() else { return };
+    let started = std::time::Instant::now();
+    let done = media_files::tidy(&dir, hide);
+    if done == media_files::Tidied::default() {
+        log::debug!("media files: all named as the settings say, checked in {:.0} ms", started.elapsed().as_secs_f64() * 1000.0);
+    } else {
+        log::info!(
+            "media files: {} given {} names, {} left as they were, in {:.0} ms",
+            done.renamed,
+            if hide { "hidden" } else { "their usual" },
+            done.left,
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+}
+
 /// Run the app, or the small window that stands in for it while the data
 /// folder is moved or missing.
 fn run(args: &[std::ffi::OsString]) -> Result<()> {
@@ -70,6 +103,7 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
     }
     // A run on a folder of its own (`OSN_DATA_DIR`) has no part in moves.
     let _open = if location::set_by_env() {
+        tidy_media(true);
         None
     } else {
         if let [flag, to, ..] = args {
@@ -77,8 +111,27 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
                 return ui::data_move::run_move(to.into());
             }
         }
-        // Held until the app has closed: a move waits for it.
-        match location::hold_open() {
+        // Media files are renamed only while no other copy of the app has
+        // the folder open: it could be about to read one by its old name.
+        // The lock a move takes says so, and keeps one from starting
+        // meanwhile.
+        match location::hold_for_move() {
+            Ok(Some(alone)) => {
+                tidy_media(true);
+                drop(alone);
+            }
+            _ => tidy_media(false),
+        }
+        // Held until the app has closed: a move waits for it. Another copy
+        // of the app starting up holds the folder for a moment (above),
+        // so a refusal is asked about again before it counts as a move.
+        let mut held = location::hold_open();
+        let asked = std::time::Instant::now();
+        while matches!(held, Ok(None)) && asked.elapsed() < std::time::Duration::from_secs(3) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            held = location::hold_open();
+        }
+        match held {
             Ok(Some(lock)) => Some(lock),
             Ok(None) => {
                 return ui::data_move::run_message("Your slides are being moved", "Wait for that to finish, then open On-Screen Notes again.".into());

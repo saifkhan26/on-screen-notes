@@ -387,7 +387,9 @@ impl MediaHub {
             let entry = match self.entries.entry(m.id) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(v) => {
-                    let path = dir.as_ref().map(|d| d.join(&m.file)).unwrap_or_default();
+                    // Its usual name or its hidden one
+                    // (`persistence::media_files`).
+                    let path = dir.as_ref().map(|d| crate::persistence::media_files::path(d, &m.file)).unwrap_or_default();
                     // Nothing autoplays: a player starts paused unless
                     // the user had this object playing when it left the
                     // screen. Ids are minted per run, so after a restart

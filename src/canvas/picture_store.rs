@@ -178,7 +178,7 @@ impl PictureStore {
                 // The file can be gone: stored for a copy of the picture
                 // on a slide since deleted, whose media cleanup took it.
                 // Stored again on the next look.
-                if !dir.join(&st.picture.file).is_file() {
+                if !crate::persistence::media_files::is_file(dir, &st.picture.file) {
                     self.known.remove(&key);
                     continue;
                 }
@@ -554,7 +554,7 @@ mod tests {
                             Shape::Raster { pos: p2, size: s2, color: c2, rotation: r2, kind: k2, media: None, picture: Some(p), pin: pin2, .. },
                         ) => {
                             assert_eq!((pos, size, color, rotation, kind, pin), (p2, s2, c2, r2, k2, pin2), "{name:?}: moved");
-                            let file = std::fs::read(after.join("media").join(&p.file)).unwrap();
+                            let file = std::fs::read(crate::persistence::media_files::path(&after.join("media"), &p.file)).unwrap();
                             assert!(file == **png, "{name:?}: {} differs from the picture it holds", p.file);
                             let img = image::load_from_memory(png).unwrap();
                             assert_eq!(p.size, [img.width(), img.height()]);

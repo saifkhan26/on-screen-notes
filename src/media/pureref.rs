@@ -686,7 +686,8 @@ impl Store {
     /// and stay.
     fn remove_created(&self) {
         for name in lock(&self.created).drain(..) {
-            let _ = std::fs::remove_file(self.dir.join(name));
+            // Under the name it was written with (`media_files`).
+            let _ = std::fs::remove_file(crate::persistence::media_files::path(&self.dir, &name));
         }
     }
 }
@@ -2895,7 +2896,7 @@ mod tests {
             println!("  {} groups holding {grouped} of {} items", groups.len(), shapes.len());
             let mut used = HashSet::new();
             canvas.media_files(&mut used);
-            let stored: u64 = used.iter().map(|f| std::fs::metadata(media_dir.join(f)).map_or(0, |m| m.len())).sum();
+            let stored: u64 = used.iter().map(|f| std::fs::metadata(crate::persistence::media_files::path(&media_dir, f)).map_or(0, |m| m.len())).sum();
             let text = crate::persistence::serialize_canvas(&canvas).unwrap();
             let back = crate::persistence::parse_canvas(&text, 3).unwrap();
             assert_eq!(back.layers[0].shapes.len(), canvas.layers[0].shapes.len());

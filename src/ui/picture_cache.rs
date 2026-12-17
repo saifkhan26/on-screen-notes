@@ -584,7 +584,7 @@ fn color_image(img: image::RgbaImage) -> ColorImage {
 
 /// Decode a stored picture's file, premultiplied.
 fn load_file(picture: &PictureRef) -> Option<image::RgbaImage> {
-    let path = crate::persistence::paths::media_dir().ok()?.join(&picture.file);
+    let path = crate::persistence::media_files::path(&crate::persistence::paths::media_dir().ok()?, &picture.file);
     let decoded = image::ImageReader::open(&path)
         .and_then(|r| r.with_guessed_format())
         .map_err(|e| e.to_string())
