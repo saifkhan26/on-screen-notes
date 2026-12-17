@@ -365,9 +365,11 @@ impl OnScreenNotesApp {
     /// Pack the selection the way the arrange bar's arrow says, onto the
     /// screen: inside the view when it fits there at its size, as near
     /// where it was as it can be; else into a block shaped like the view,
-    /// which the view glides out to show whole. One undo step.
+    /// which the view glides out to show whole. One undo step. The top
+    /// bars are left out of the screen, so a pack comes out the same
+    /// whether the UI shows or not.
     pub(super) fn pack_selection(&mut self, ctx: &egui::Context) {
-        let area = self.fit_area(ctx);
+        let area = self.fit_area_under(ctx, false);
         let c = self.canvases.active();
         let li = c.active_layer;
         let Some(layer) = c.layers.get(li) else { return };
@@ -384,7 +386,7 @@ impl OnScreenNotesApp {
         let slack = 0.5 / zoom;
         let on_screen = block[0] >= view[0] - slack && block[1] >= view[1] - slack && block[2] <= view[2] + slack && block[3] <= view[3] + slack;
         if !on_screen {
-            let to = self.view_fitting(block, zoom, ctx);
+            let to = interaction::zoom_pan::fit_view(block, area, zoom);
             self.glide_view(to, ctx);
         } else if !moved {
             self.toast = Some(("Nothing to move".to_string(), std::time::Instant::now()));
