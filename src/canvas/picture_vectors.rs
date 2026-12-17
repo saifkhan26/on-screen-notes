@@ -485,7 +485,7 @@ fn read(source: &Source, media: Option<&Path>) -> Vec<RgbaImage> {
     let picture = |b: &[u8]| image::load_from_memory(b).ok().map(|i| i.to_rgba8());
     match source {
         Source::Stored(p) => {
-            let Some(path) = media.map(|m| m.join(&p.file)) else { return Vec::new() };
+            let Some(path) = media.map(|m| crate::persistence::media_files::path(m, &p.file)) else { return Vec::new() };
             let img = image::ImageReader::open(path).ok().and_then(|r| r.with_guessed_format().ok()).and_then(|r| r.decode().ok());
             img.map(|img| {
                 let img = img.to_rgba8();
@@ -497,7 +497,7 @@ fn read(source: &Source, media: Option<&Path>) -> Vec<RgbaImage> {
         }
         Source::Media { file, kind, poster } => {
             let mut frames: Vec<RgbaImage> = picture(poster).into_iter().collect();
-            if let Some(path) = media.map(|m| m.join(file)) {
+            if let Some(path) = media.map(|m| crate::persistence::media_files::path(m, file)) {
                 match spread(&path, *kind) {
                     Ok(more) => frames.extend(more.iter().map(prep::shrink)),
                     Err(e) => log::info!("picture search reads only the poster of {file}: {e}"),

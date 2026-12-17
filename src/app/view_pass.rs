@@ -97,6 +97,7 @@ impl OnScreenNotesApp {
             let in_settings = ctx.memory(|m| m.is_popup_open(egui::Id::new(ui::toolbar::SETTINGS_POPUP)));
             let data_folder = if in_settings { self.data_folder_label() } else { None };
             let mut move_data = false;
+            let hid_media = self.config.hide_media_files;
             // The slide window has no toolbar, only its bar's colours (see
             // `ui::slide_window::chrome`); every tool and action is the
             // keys', the palette's, the arrange bar's, as here.
@@ -120,7 +121,7 @@ impl OnScreenNotesApp {
                     (&mut self.config.shape_snap, &mut self.config.smart_guides, &mut self.config.keep_proportions),
                     (&mut self.config.beside_fit, &mut self.config.beside_side, &mut self.config.beside_wrap),
                     (&mut self.config.picture_search, picture_status.as_str(), &mut self.config.browser_link, browser_status.as_str(), &mut forget_browsers),
-                    data_folder.as_deref().map(|d| (d, &mut move_data)),
+                    (data_folder.as_deref().map(|d| (d, &mut move_data)), Some(&mut self.config.hide_media_files)),
                     &mut insert_media,
                     &mut quit,
                     &mut self.media_filter,
@@ -142,6 +143,18 @@ impl OnScreenNotesApp {
             }
             if move_data {
                 self.pick_data_folder();
+            }
+            if self.config.hide_media_files != hid_media {
+                // New files take the name it says from now on; the ones
+                // there are renamed at the next start, before anything
+                // reads them (`persistence::media_files`).
+                crate::persistence::media_files::set_hidden(self.config.hide_media_files);
+                let said = if self.config.hide_media_files {
+                    "Media files are hidden from now on — the ones already there get hidden names the next time the app starts"
+                } else {
+                    "New media files keep their usual names — hidden ones get them back the next time the app starts"
+                };
+                self.toast = Some((said.to_string(), Instant::now()));
             }
             if quit {
                 self.request_quit(ctx);

@@ -10,6 +10,7 @@
 use super::{ffmpeg, gif_player, video_player};
 use crate::canvas::shape::{fresh_media_id, MediaKind, MediaMeta, MediaRef};
 use crate::error::{anyhow, Context, Result};
+use crate::persistence::media_files;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -142,7 +143,7 @@ fn run(path: &Path) -> std::result::Result<Imported, ImportError> {
             // away before it is copied.
             let info = video_player::probe(&tools, path).map_err(failed)?;
             let file = copy_hashed(path).map_err(failed)?;
-            let stored = crate::persistence::paths::media_dir().map_err(failed)?.join(&file);
+            let stored = media_files::path(&crate::persistence::paths::media_dir().map_err(failed)?, &file);
             let poster = video_player::grab_first_frame(&tools, &stored, &info, fit_side(info.size, POSTER_SIDE)).map_err(failed)?;
             Ok(Imported {
                 png: encode_png(&poster).map_err(failed)?,
@@ -231,12 +232,19 @@ pub(crate) fn media_name(hash: u64, ext: &str) -> String {
 /// call created the file (`false`: the same content was already there,
 /// so something else may be using it).
 pub(crate) fn store_bytes_into(dir: &Path, bytes: &[u8], ext: &str) -> Result<(String, bool)> {
+    store_bytes_into_as(dir, bytes, ext, media_files::hidden())
+}
+
+/// `store_bytes_into`, the file getting its hidden name (`media_files`)
+/// when `hide`.
+fn store_bytes_into_as(dir: &Path, bytes: &[u8], ext: &str, hide: bool) -> Result<(String, bool)> {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let name = media_name(crate::canvas::board_link::Fnv::of(bytes), ext);
-    let dest = dir.join(&name);
-    if dest.is_file() {
+    // There already under either name: the same content.
+    if media_files::is_file(dir, &name) {
         return Ok((name, false));
     }
+    let dest = media_files::new_path_as(dir, &name, hide);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = dir.join(format!(".store-{}-{n}.tmp", std::process::id()));
     let written = (|| -> Result<()> {
@@ -252,6 +260,12 @@ pub(crate) fn store_bytes_into(dir: &Path, bytes: &[u8], ext: &str) -> Result<(S
 }
 
 fn copy_hashed_into(src: &Path, dir: &Path) -> Result<String> {
+    copy_hashed_into_as(src, dir, media_files::hidden())
+}
+
+/// `copy_hashed_into`, the copy getting its hidden name (`media_files`)
+/// when `hide`.
+fn copy_hashed_into_as(src: &Path, dir: &Path, hide: bool) -> Result<String> {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = dir.join(format!(".import-{}-{n}.tmp", std::process::id()));
@@ -280,10 +294,10 @@ fn copy_hashed_into(src: &Path, dir: &Path) -> Result<String> {
         }
     };
     let name = hashed_name(hash, src);
-    let dest = dir.join(&name);
-    if dest.is_file() {
+    // There already under either name: the same content.
+    if media_files::is_file(dir, &name) {
         let _ = std::fs::remove_file(&tmp);
-    } else if let Err(e) = std::fs::rename(&tmp, &dest) {
+    } else if let Err(e) = std::fs::rename(&tmp, media_files::new_path_as(dir, &name, hide)) {
         let _ = std::fs::remove_file(&tmp);
         return Err(anyhow!("storing the media copy: {e}"));
     }
@@ -383,9 +397,92 @@ mod tests {
         let m = v.media.expect("video media");
         assert_eq!((m.kind, v.size, v.png_size), (MediaKind::Video, [1280, 720], [480, 270]));
         assert_eq!(m.meta.unwrap().frames, 180);
-        let stored = crate::persistence::paths::media_dir().unwrap().join(&m.file);
+        let stored = media_files::path(&crate::persistence::paths::media_dir().unwrap(), &m.file);
         assert_eq!(std::fs::metadata(&stored).unwrap().len(), std::fs::metadata(&mp4).unwrap().len());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hidden_copies_are_stored_once_whatever_the_name() {
+        let root = std::env::temp_dir().join(format!("osn-import-hidden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let media = root.join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        let listed = || {
+            let mut v: Vec<String> = std::fs::read_dir(&media).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            v.sort();
+            v
+        };
+        let a = root.join("a.mp4");
+        std::fs::write(&a, b"video bytes").unwrap();
+        let name = copy_hashed_into_as(&a, &media, true).unwrap();
+        let hidden = media_files::hidden_name(&name).unwrap();
+        assert_eq!(listed(), vec![hidden.clone()], "stored under its hidden name, no temp file left");
+        assert_eq!(std::fs::read(media.join(&hidden)).unwrap(), b"video bytes");
+        assert_eq!(copy_hashed_into_as(&a, &media, false).unwrap(), name);
+        assert_eq!(listed(), vec![hidden.clone()], "found under its hidden name: not stored again");
+
+        let (png, created) = store_bytes_into_as(&media, b"picture bytes", "png", true).unwrap();
+        assert!(created);
+        assert_eq!(store_bytes_into_as(&media, b"picture bytes", "png", false).unwrap(), (png.clone(), false));
+        let mut want = vec![hidden, media_files::hidden_name(&png).unwrap()];
+        want.sort();
+        assert_eq!(listed(), want);
+
+        // Kept under its usual name (from before the setting was on).
+        let (usual, created) = store_bytes_into_as(&media, b"older", "jpg", false).unwrap();
+        assert!(created && media.join(&usual).is_file());
+        assert_eq!(store_bytes_into_as(&media, b"older", "jpg", true).unwrap(), (usual.clone(), false));
+        assert!(!media.join(media_files::hidden_name(&usual).unwrap()).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Needs ffmpeg. A video and a GIF kept under hidden names (no
+    /// extension) still probe, decode and seek: ffmpeg and the GIF reader
+    /// go by the bytes.
+    #[test]
+    #[ignore]
+    fn hidden_videos_and_gifs_still_play() {
+        let tools = ffmpeg::tools().expect("ffmpeg");
+        let root = std::env::temp_dir().join(format!("osn-import-hidden-play-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let media = root.join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        let (gif, mp4, webm) = (root.join("anim.gif"), root.join("clip.mp4"), root.join("clip.webm"));
+        let make = |args: &[&str], out: &Path| {
+            let ok = tools.ffmpeg_cmd().args(["-y", "-v", "error"]).args(args).arg(out).status().unwrap().success();
+            assert!(ok, "ffmpeg failed making {}", out.display());
+        };
+        make(&["-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=2"], &gif);
+        make(&["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=3", "-c:v", "libx264", "-pix_fmt", "yuv420p"], &mp4);
+        make(&["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=3", "-c:v", "libvpx-vp9"], &webm);
+        for video in [&mp4, &webm] {
+            let name = copy_hashed_into_as(video, &media, true).unwrap();
+            let stored = media_files::path(&media, &name);
+            assert_eq!(stored.file_name().unwrap().to_string_lossy(), media_files::hidden_name(&name).unwrap());
+            let info = video_player::probe(&tools, &stored).unwrap();
+            assert_eq!(info.size, [320, 240], "{name}");
+            let first = video_player::grab_first_frame(&tools, &stored, &info, [160, 120]).unwrap();
+            assert_eq!(first.dimensions(), (160, 120));
+            let later = video_player::grab_frame(&tools, &stored, &info, 45, [160, 120]).unwrap();
+            assert_eq!(later.dimensions(), (160, 120));
+            assert_ne!(first.as_raw(), later.as_raw(), "{name}: seeking reached a later frame");
+            // The player the slides use, playing it.
+            let mut player = video_player::VideoPlayer::new(stored.clone(), Some(tools.clone()), None, true);
+            let started = std::time::Instant::now();
+            while player.frame().is_none() && started.elapsed() < std::time::Duration::from_secs(15) {
+                player.tick(std::time::Instant::now());
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let frame = player.frame().unwrap_or_else(|| panic!("{name}: the player showed no frame"));
+            assert!(frame.size[0] > 0 && frame.size[1] > 0);
+        }
+        let name = copy_hashed_into_as(&gif, &media, true).unwrap();
+        let stored = media_files::path(&media, &name);
+        assert!(!stored.to_string_lossy().ends_with(".gif"));
+        assert_eq!(gif_player::scan(&stored).unwrap().frames, 20);
+        assert_eq!(gif_player::first_frame(&stored).unwrap().dimensions(), (160, 120));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

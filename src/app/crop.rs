@@ -146,7 +146,8 @@ impl OnScreenNotesApp {
     fn crop_whole(&mut self) {
         let Some((shape, at)) = self.crop_target().map(|(s, i)| (s.clone(), i)) else { return };
         let Shape::Raster { picture: Some(p), .. } = &shape else { return };
-        let read = crate::persistence::paths::media_dir().ok().and_then(|d| image::open(d.join(&p.file)).ok());
+        use crate::persistence::media_files;
+        let read = crate::persistence::paths::media_dir().ok().and_then(|d| media_files::open_image(&media_files::path(&d, &p.file)).ok());
         let Some(img) = read.map(|i| i.to_rgba8()) else {
             self.toast = Some(("Could not read the picture's file".to_string(), Instant::now()));
             return;

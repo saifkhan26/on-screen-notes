@@ -513,8 +513,8 @@ pub(super) fn draw_shape(
             // its preview.
             let live = media.as_ref().and_then(|m| media_frames?.get(&m.id));
             let full = picture.as_ref().filter(|_| media_frames.is_some()).and_then(|p| {
-                let path = crate::persistence::paths::media_dir().ok()?.join(&p.file);
-                let img = image::open(path).ok()?.to_rgba8();
+                let path = crate::persistence::media_files::path(&crate::persistence::paths::media_dir().ok()?, &p.file);
+                let img = crate::persistence::media_files::open_image(&path).ok()?.to_rgba8();
                 rgba_pixmap(&p.view(&img, u32::MAX))
             });
             let src = match (live, full) {

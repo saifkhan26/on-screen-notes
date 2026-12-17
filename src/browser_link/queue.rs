@@ -122,7 +122,7 @@ impl Queue {
 pub fn jpeg(picture: &Picture) -> Result<Vec<u8>, String> {
     let rgba = match picture {
         Picture::Stored(path, pref) => {
-            let img = image::open(path).map_err(|e| format!("reading {}: {e}", path.display()))?.to_rgba8();
+            let img = crate::persistence::media_files::open_image(path).map_err(|e| format!("reading {}: {e}", path.display()))?.to_rgba8();
             pref.view(&img, SIDE)
         }
         Picture::Bytes(bytes) => {

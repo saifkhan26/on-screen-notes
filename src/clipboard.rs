@@ -123,7 +123,8 @@ fn unflipped_pixels(shape: &Shape, frames: &MediaFrames, media_dir: Option<&Path
         return image::RgbaImage::from_raw(w as u32, h as u32, bytes);
     }
     if let (Some(p), Some(dir)) = (picture, media_dir) {
-        match image::open(dir.join(&p.file)) {
+        use crate::persistence::media_files;
+        match media_files::open_image(&media_files::path(dir, &p.file)) {
             Ok(img) => return Some(p.view(&img.to_rgba8(), u32::MAX)),
             Err(e) => log::warn!("could not read picture {} for the clipboard: {e}", p.file),
         }
