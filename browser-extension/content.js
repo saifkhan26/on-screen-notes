@@ -10,6 +10,7 @@
 
   const api = globalThis.browser ?? globalThis.chrome;
   const S = globalThis.OSNSites;
+  const T = globalThis.OSNTaught;
   const top = window === window.top;
 
   // Smaller than this on a side is an icon, not a picture worth sending.
@@ -271,10 +272,86 @@
     return source ? { author: "", site: "", post: source } : null;
   }
 
+  // ArtStation: a card links to its artwork and shows only its artist's
+  // display name, so the site is asked for the handle; on an artwork's own
+  // page the link beside it names them too.
+  function fromArtStation(el) {
+    const a = el.closest("a[href]");
+    let work = a ? S.artstationWork(a.href) : "";
+    // A link to someone, with their avatar.
+    const linked = a && !work ? S.authorFromLink(a.href, "") : null;
+    if (linked) return linked;
+    const owner = S.ownerOfPage(location.href);
+    const here = S.artstationWork(location.href);
+    work = work || here;
+    if (!work) return owner;
+    const post = `https://www.artstation.com/artwork/${work}`;
+    if (owner) return { ...owner, post };
+    const beside = work === here ? document.querySelector("a.project-user-avatar[href]") : null;
+    const shown = beside && S.authorFromLink(beside.href, "");
+    return { author: "", site: "ArtStation", post, ask: { url: `${location.origin}/projects/${work}.json`, read: S.artstationUser, else: shown ? shown.author : "" } };
+  }
+
+  // Cara: a post's header links to its poster three times (picture, name,
+  // "@handle"). A picture in a grid has no header: its file may be named
+  // for them, else its address holds its post's id, and the site is asked
+  // whose that is.
+  function fromCara(el) {
+    const postOf = (e) => S.caraPost(e.currentSrc || e.src || e.href || e.poster || "");
+    const file = el.currentSrc || el.src || backgroundUrl(el) || "";
+    let id = postOf(el) || S.caraPost(file);
+    const a = el.closest("a[href]");
+    if (!id && a) {
+      id = S.caraPost(a.href);
+      const linked = id ? null : S.authorFromLink(a.href, "");
+      if (linked) return linked;
+    }
+    let author = "";
+    for (let box = el.parentElement; box && box !== document.body; box = box.parentElement) {
+      const ids = new Set([...box.querySelectorAll('img[src*="/posts/"], video, a[href*="/post/"]')].map(postOf).filter(Boolean));
+      if (id) ids.add(id);
+      // More than one post: whatever header is in there may be another's.
+      if (ids.size > 1) break;
+      if (ids.size) [id] = ids;
+      const links = [...box.querySelectorAll('a[href^="/"]')].map((l) => [l.getAttribute("href"), l.textContent.trim()]);
+      // Not one the post's words mention: that is a single link.
+      const head = links.find(([href, text]) => text.startsWith("@") && href.toLowerCase() === `/${text.slice(1).toLowerCase()}` && links.filter(([h]) => h === href).length > 1);
+      if (head) {
+        author = head[1].slice(1);
+        break;
+      }
+    }
+    const owner = author ? null : S.ownerOfPage(location.href);
+    author = author || (owner ? owner.author : S.caraFileUser(file));
+    if (!author && !id) return null;
+    const who = { author, site: "Cara", post: id ? `https://cara.app/post/${id}` : "" };
+    if (!author) who.ask = { url: `${location.origin}/post/${id}`, read: S.caraUser };
+    return who;
+  }
+
+  // The rules the user taught it (taught.js), by site.
+  let taught = {};
+  const taughtRead = api.storage.local.get({ taught: {} }).then((s) => void (taught = s.taught || {}), () => {});
+  api.storage.onChanged.addListener((changes, area) => {
+    if (area === "local" && changes.taught) taught = changes.taught.newValue || {};
+  });
+
+  // Who posted `el`: `{ author, site, post }` or null. With no `author`
+  // but `ask`, the site can be asked (`whoIs`). What the user taught it
+  // about a site goes before what it knows.
   function whoPosted(el) {
+    const host = T.hostOf(location.hostname);
+    const who = whoBySite(el);
+    const author = taught[host] ? T.artistOf(taught[host], el, location.href) : "";
+    return author ? { site: host, post: "", ...who, author } : who;
+  }
+
+  function whoBySite(el) {
     const host = location.hostname.replace(/^(www|mobile|m)\./, "");
     const fromUrl = S.authorFromUrl(location.href);
     try {
+      if (host === "artstation.com") return fromArtStation(el);
+      if (host === "cara.app") return fromCara(el);
       if (host === "x.com" || host === "twitter.com") return fromX(el) || fromUrl;
       if (host === "instagram.com") return fromUrl || fromInstagram(el);
       if (host === "bsky.app") return fromBluesky(el) || fromUrl;
@@ -283,6 +360,69 @@
       /* a page laid out unlike the one this was written for */
     }
     return fromUrl;
+  }
+
+  // ---- Asking the site who posted it ------------------------------------
+
+  // A send waits for the answer, so not for long. Sites shut out who asks
+  // too much at once: few at a time, with a pause between.
+  const ASK_MS = 4000;
+  const ASK_AT_ONCE = 2;
+  const ASK_GAP_MS = 250;
+  // Refused, or this many in a row without an answer: left alone a while.
+  const ASK_FAILS = 2;
+  const ASK_REST_MS = 5 * 60_000;
+  const answers = new Map(); // address → Promise of the name, "" for none
+  const askLine = [];
+  let askNow = 0;
+  let askFails = 0;
+  let askAfter = 0;
+
+  // What `read` finds in what this site answers at `url`: a name, or ""
+  // (asked again next time).
+  function askSite(url, read) {
+    if (!answers.has(url)) {
+      const p = new Promise((done) => askLine.push({ url, read, done }));
+      answers.set(url, p);
+      p.then((name) => name || answers.delete(url));
+      askNext();
+    }
+    return answers.get(url);
+  }
+
+  async function askNext() {
+    if (askNow >= ASK_AT_ONCE || !askLine.length) return;
+    const { url, read, done } = askLine.shift();
+    askNow++;
+    let name = "";
+    if (Date.now() >= askAfter) {
+      let refused = false;
+      try {
+        const r = await fetch(url, { signal: AbortSignal.timeout(ASK_MS) });
+        refused = [401, 403, 429].includes(r.status);
+        if (r.ok) name = read(await r.text());
+        // Gone is an answer.
+        else if (r.status !== 404 && r.status !== 410) throw new Error(String(r.status));
+        askFails = 0;
+      } catch {
+        if (++askFails >= ASK_FAILS || refused) {
+          askFails = 0;
+          askAfter = Date.now() + ASK_REST_MS;
+        }
+      }
+    }
+    done(name);
+    if (askLine.length && Date.now() >= askAfter) await new Promise((r) => setTimeout(r, ASK_GAP_MS));
+    askNow--;
+    askNext();
+  }
+
+  // `whoPosted`, the site asked when the page doesn't say.
+  async function whoIs(el) {
+    await taughtRead;
+    const who = whoPosted(el);
+    if (!who || who.author || !who.ask) return who;
+    return { ...who, author: (await askSite(who.ask.url, who.ask.read)) || who.ask.else || "" };
   }
 
   // ---- What to send ---------------------------------------------------
@@ -355,19 +495,21 @@
 
   // What background.js needs to send `m`. `peek`: only to look at it
   // (check it, look for it), so a video file kept in the page isn't read.
-  async function describe(m, peek = false) {
+  // `ask`: the site is asked who posted it if the page doesn't say.
+  async function describe(m, peek = false, ask = true) {
     if (m.desc && !peek) return m.desc;
     const el = m.el;
     const r = el.getBoundingClientRect();
-    const who = whoPosted(el) || {};
+    // Read off the page now; the rest too, while the site answers.
+    const poster = ask ? whoIs(el) : Promise.resolve(whoPosted(el));
     const d = {
       kind: m.kind,
       urls: [],
       page: location.href,
       title: document.title,
-      author: who.author || "",
-      site: who.site || "",
-      post: who.post || "",
+      author: "",
+      site: "",
+      post: "",
       name: "",
       rect: { x: r.left, y: r.top, w: r.width, h: r.height },
       vw: window.innerWidth,
@@ -385,7 +527,6 @@
     const look = getComputedStyle(el);
     const fills = m.kind === "background" ? /cover|contain/.test(look.backgroundSize) : !/^(none|scale-down)$/.test(look.objectFit);
     if (m.kind !== "video" && fills) d.box = boxOf(el);
-    d.name = S.nameFromUrl(d.urls[0] || "") || (d.author ? `${d.author}` : "");
     const first = d.urls[0] || "";
     try {
       if (m.kind === "canvas") {
@@ -412,6 +553,11 @@
     } catch {
       /* the background tries what it can */
     }
+    const who = (await poster) || {};
+    d.author = who.author || "";
+    d.site = who.site || "";
+    d.post = who.post || "";
+    d.name = S.nameFromUrl(d.urls[0] || "") || d.author;
     return d;
   }
 
@@ -1039,17 +1185,20 @@
   async function described(m, mode) {
     if (mode !== "frame" || m.kind !== "video") return (m.kept = m.kept || (await describe(m)));
     if (!m.frame) {
-      const d = await describe(m, true);
       const v = m.el;
       const t = Math.floor(v.currentTime || 0);
+      let shown = "";
+      try {
+        shown = frameDataUrl(v);
+      } catch {
+        /* a grab of the screen, then */
+      }
+      const d = await describe(m, true);
       d.kind = "image";
       d.urls = [];
       d.name = `${d.author || "video"}-frame-${Math.floor(t / 60)}m${String(t % 60).padStart(2, "0")}s`;
-      try {
-        d.dataUrl = frameDataUrl(v);
-      } catch {
-        d.frame = true;
-      }
+      if (shown) d.dataUrl = shown;
+      else d.frame = true;
       m.frame = d;
     }
     return m.frame;
@@ -1072,14 +1221,14 @@
   async function lookFor(m) {
     if (m.kind === "video" && !m.el.poster) {
       try {
-        const d = await describe(m, true);
-        d.dataUrl = frameDataUrl(m.el);
+        const dataUrl = frameDataUrl(m.el);
+        const d = { ...(await describe(m, true, false)), dataUrl };
         return api.runtime.sendMessage({ type: "osn-look", desc: d });
       } catch {
         return { ok: false, error: "Can't read a picture from this video — send a frame, then look from the app" };
       }
     }
-    return api.runtime.sendMessage({ type: "osn-look", desc: await describe(m, true) });
+    return api.runtime.sendMessage({ type: "osn-look", desc: await describe(m, true, false) });
   }
 
   // Look the picture up on Google Lens first; it is sent once the artist
@@ -1116,7 +1265,7 @@
       keepCheck(
         key,
         (async () => {
-          const r = await api.runtime.sendMessage({ type: "osn-check", desc: await describe(m, true) }).catch(() => null);
+          const r = await api.runtime.sendMessage({ type: "osn-check", desc: await describe(m, true, false) }).catch(() => null);
           if (!r || !r.ok) {
             checked.delete(key);
             return null;
@@ -1660,6 +1809,8 @@
     let job = null;
     const items = new Map(); // `list`'s → { it, m, w } (`w`: as handed over)
     if (JOB_MODES.has(mode)) {
+      // Who posted them, asked together rather than one after the other.
+      if (many) for (const it of list) if (!it.desc && !it.kept) whoIs(it.el).catch(() => {});
       for (const it of list) {
         // Its own for this send (`it` may be sent again another time),
         // known to the app by `sendId`, however often it is tried.
@@ -2139,8 +2290,9 @@
     note("Looking for it in your slides…", "", [], pics, id);
     let d;
     try {
+      const dataUrl = m.kind === "video" && !m.el.poster ? frameDataUrl(m.el) : "";
       d = await describe(m, true);
-      if (m.kind === "video" && !m.el.poster) d.dataUrl = frameDataUrl(m.el);
+      if (dataUrl) d.dataUrl = dataUrl;
     } catch {
       note("Can't read a picture from this video — send a frame, then look from the app", "error", [], pics, id);
       return;
@@ -2209,7 +2361,7 @@
   // the post under it, else whose page this is. `clicked`: a link
   // right-clicked on purpose names someone by its text too, when its
   // address doesn't ("Kaizin Art" on a blog). `{ author, site }` or null.
-  function artistAt(at, clicked = false) {
+  async function artistAt(at, clicked = false) {
     const sel = S.selectionText(document).slice(0, 200);
     if (sel) {
       const h = S.handleFromText(sel);
@@ -2227,7 +2379,7 @@
       const el = stackAt(at.x, at.y).find((e) => e !== document.documentElement && e !== document.body && !(e.tagName || "").startsWith("OSN-"));
       if (el) {
         try {
-          const w = whoPosted(el);
+          const w = await whoIs(el);
           if (w && w.author) return { ...w, fromPost: true };
         } catch {
           /* a page laid out unlike the one this was written for */
@@ -2243,7 +2395,7 @@
   // slides know by another tag, and sending their post tagged. Options'
   // "go to the app at once": find opens on their tag straight away.
   async function checkArtistAt(at, clicked = false) {
-    const who = artistAt(at, clicked);
+    const who = await artistAt(at, clicked);
     if (again("who", who && who.author ? who.author.toLowerCase() : "")) return;
     if (!who || !who.author) {
       note("No artist to look for there — point at a post, an artist's link or their page, or highlight their name", "error");
@@ -2275,6 +2427,42 @@
       }
     }
     note(r.message, "ok", actions, [], id);
+  }
+
+  // ---- "This is the artist here" ------------------------------------------
+
+  // Learn from the name right-clicked at `at` where this site says who
+  // posted a picture (taught.js), for every one sent from it after.
+  async function teachAt(at) {
+    const el = at && stackAt(at.x, at.y).find((e) => e !== document.documentElement && e !== document.body && !(e.tagName || "").startsWith("OSN-"));
+    if (!el) {
+      note("Right-click the artist's name once more", "error");
+      return;
+    }
+    const got = T.learn(el, location.href);
+    if (got.error) {
+      note(got.error, "error");
+      return;
+    }
+    await keepTaught(got.rules, 0, opId());
+  }
+
+  // Keep `rules[k]` for this site, and say so on card `id`; another of
+  // them (the name as shown, not the one in its link) can be had instead.
+  async function keepTaught(rules, k, id) {
+    const host = T.hostOf(location.hostname);
+    const rule = rules[k];
+    const all = (await api.storage.local.get({ taught: {} })).taught || {};
+    await api.storage.local.set({ taught: { ...all, [host]: T.added(all[host], rule) } });
+    const actions = rules.map((r, i) => ({ label: `Use ${r.eg} instead`, run: () => keepTaught(rules, i, opId()) })).filter((_, i) => i !== k);
+    actions.push({ label: "Forget it", run: () => forgetTaught(host, rule) });
+    note(`Learned where ${host} names the artist: @${rule.eg} here. What you send from it goes with that name from now on.`, "ok", actions, [], id);
+  }
+
+  async function forgetTaught(host, rule) {
+    const all = (await api.storage.local.get({ taught: {} })).taught || {};
+    await api.storage.local.set({ taught: T.without(all, host, rule) });
+    note(`Forgot what you taught it about ${host}`, "ok");
   }
 
   // ---- Highlighted text -----------------------------------------------
@@ -2693,6 +2881,11 @@
       // "Is this artist on my slides?": from the menu (where the click
       // was) or a browser shortcut (where the pointer is).
       checkArtistAt(msg.click ? lastClick : pointer, !!msg.click);
+      sendResponse({ ok: true });
+      return;
+    }
+    if (msg.type === "osn-teach") {
+      teachAt(lastClick).catch((e) => note(String(e?.message || e), "error"));
       sendResponse({ ok: true });
       return;
     }

@@ -133,11 +133,26 @@ browsers (Manifest V3).
   anything is fetched or recorded, with *Retry* for once you unlocked it.
 - **Tags for what you send…** (right-click menu): type some tags once; everything
   you send gets them until you clear them.
-- **Who posted it**: on X, Instagram, Bluesky, DeviantArt, Tumblr and
-  ArtStation (artist subdomains) the poster's handle goes with the picture; on a
-  Pinterest pin, the artist of the page the pin links to. The app only *offers*
+- **Who posted it**: on X, Instagram, Bluesky, DeviantArt, Tumblr,
+  ArtStation and Cara the poster's handle goes with the picture; on a
+  Pinterest pin, the artist of the page the pin links to. Where a page doesn't
+  show the handle (ArtStation's and Cara's grids), the extension asks that same
+  site whose post it is, waiting at most 4 seconds and only a few at a time;
+  with no answer the picture goes untagged, and a site that refuses isn't asked
+  again for 5 minutes. *All media on this page* doesn't ask for its labels, only for what
+  you send. The app only *offers*
   it as a tag (`+#handle` beside the tag button); nothing is tagged by itself.
   Right-click the offer if the poster is not the artist.
+- **Teach it a site**: on any other site, right-click the artist's name and
+  choose **This is the artist here (remember for this site)**. The note says
+  what it learned (*Use … instead* when the link and the name shown differ, and
+  *Forget it*). From then on pictures from that site go with the name that
+  stands in the same place: beside each card of a feed, or on a picture's own
+  page — teach it once on each, as they are laid out differently. Where it
+  finds several names, or none, the picture goes untagged rather than with a
+  wrong name. The options list what you taught it; what you teach goes before
+  the sites it knows by itself. A site that changes its layout may need
+  teaching again.
 - **Find the artist, then send…** (right-click a picture): it opens on Google Lens
   in a new tab; pick the artist on the bar there and the picture is sent tagged
   with them (or *Send without an artist*, or *Cancel*).
@@ -302,5 +317,5 @@ Extension Shortcuts* in Firefox, `chrome://extensions/shortcuts` in Chrome).
 ## Tests
 
 ```powershell
-node --test browser-extension/tests/sites.test.js
+node --test browser-extension/tests/sites.test.js browser-extension/tests/taught.test.js
 ```

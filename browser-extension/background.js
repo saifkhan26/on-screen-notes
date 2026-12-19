@@ -43,6 +43,7 @@ function setupMenus() {
     .then(() => {
       for (const [id, title] of ACTIONS) api.contextMenus.create({ id, title, contexts: ["all"] });
       api.contextMenus.create({ id: "osn-who", title: "Is this artist on my slides?", contexts: ["all"] });
+      api.contextMenus.create({ id: "osn-teach", title: "This is the artist here (remember for this site)", contexts: ["page", "link", "selection"] });
       api.contextMenus.create({ id: "osn-pick", title: "Pick media to send…", contexts: ["all"] });
       api.contextMenus.create({ id: "osn-grid", title: "All media on this page…", contexts: ["all"] });
       api.contextMenus.create({ id: "osn-shot", title: "Screenshot an area…", contexts: ["all"] });
@@ -76,6 +77,7 @@ api.contextMenus.onClicked.addListener((info, tab) => {
   else if (id === "osn-pick") togglePicker(tab);
   else if (id === "osn-grid") toggleGrid(tab);
   else if (id === "osn-who") whoAt(tab, info.frameId ?? 0, true);
+  else if (id === "osn-teach") teachAt(tab, info.frameId ?? 0);
   else if (id === "osn-shot") toggleShot(tab);
   else if (id === "osn-text") sendSelected(tab, info);
   else if (id === "osn-clipboard") sendClipboard(tab);
@@ -538,7 +540,7 @@ async function ensureContent(tab, frameId = 0) {
     return true;
   } catch {
     try {
-      await api.scripting.executeScript({ target: { tabId: tab.id, frameIds: [frameId] }, files: ["sites.js", "content.js", "lens.js", "grid.js"] });
+      await api.scripting.executeScript({ target: { tabId: tab.id, frameIds: [frameId] }, files: ["sites.js", "taught.js", "content.js", "lens.js", "grid.js"] });
       return true;
     } catch {
       return false;
@@ -588,6 +590,12 @@ async function shoot(desc, tab) {
 async function whoAt(tab, frameId, click) {
   if (!(await ensureContent(tab, frameId))) return;
   await api.tabs.sendMessage(tab.id, { type: "osn-who", click }, { frameId }).catch(() => {});
+}
+
+// "This is the artist here" on the name right-clicked in `frameId`.
+async function teachAt(tab, frameId) {
+  if (!(await ensureContent(tab, frameId))) return;
+  await api.tabs.sendMessage(tab.id, { type: "osn-teach" }, { frameId }).catch(() => {});
 }
 
 // A key: act on what is under the pointer (`mode` as content.js's
