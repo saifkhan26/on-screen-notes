@@ -249,8 +249,66 @@
     return href;
   }
 
-  const NOT_ARTSTATION_USERS = new Set(["artwork", "search", "learning", "marketplace", "prints", "jobs", "blogs", "challenges", "contests", "channels", "about", "community", "schools", "studios", "users", "magazine", "a", "p"]);
+  const NOT_ARTSTATION_USERS = new Set([
+    "artwork", "projects", "search", "learning", "marketplace", "prints", "jobs", "blogs", "challenges", "contests", "channels", "about",
+    "community", "schools", "studios", "users", "magazine", "a", "p", "ap", "api", "embed", "registration", "subscribe", "settings",
+    "notifications", "messages", "following", "guides", "podcast", "cart", "orders", "library", "trending", "latest", "featured",
+    "explore", "home", "feed", "pro", "pricing", "contact", "artists", "shop", "store",
+  ]);
+  const NOT_CARA_USERS = new Set([
+    "post", "posts", "explore", "search", "home", "blog", "jobs", "job", "coffee", "login", "logout", "signup", "register", "ai-policy",
+    "settings", "notifications", "messages", "bookmarks", "about", "terms", "privacy", "faq", "contact", "support", "api", "icons",
+    "production", "reset-password", "verify", "onboarding",
+  ]);
   const NOT_DEVIANT_USERS = new Set(["tag", "search", "watch", "notifications", "settings", "daily-deviations", "topic", "popular", "users", "core-membership", "shop", "about"]);
+
+  // An ArtStation artwork's id, from its address, or "".
+  function artstationWork(href) {
+    const m = /^https?:\/\/(?:www\.)?artstation\.com\/(?:artwork|projects)\/([A-Za-z0-9]{3,20})(?:[/?#]|$)/.exec(href || "");
+    return m ? m[1] : "";
+  }
+
+  // Who made an ArtStation artwork, from what the site answers about it
+  // (/projects/<id>.json): the handle, which its pages mostly don't show.
+  function artstationUser(json) {
+    try {
+      const name = JSON.parse(json).user.username;
+      return /^[A-Za-z0-9_-]{1,64}$/.test(name) ? name : "";
+    } catch {
+      return "";
+    }
+  }
+
+  // A Cara post's id, from its address or one of its pictures', or "".
+  function caraPost(href) {
+    const m = /^https?:\/\/(?:www\.|images\.)?cara\.app\/(?:production\/posts|post)\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:[/?#]|$)/i.exec(href || "");
+    return m ? m[1].toLowerCase() : "";
+  }
+
+  // Who posted a Cara picture, when its file is named for them, as most
+  // covers are ("<handle>-<21 letters>-post-cover-image.jpeg"), or "".
+  function caraFileUser(href) {
+    const m = caraPost(href) && /\/([A-Za-z0-9._-]{1,64})-[A-Za-z0-9_-]{21}-post-cover-image\.\w+(?:[?#]|$)/.exec(href);
+    return m ? m[1] : "";
+  }
+
+  // Who posted a Cara post, from its page's title: "Name (@handle) | Cara
+  // - …". The last "(@…)", as a name may hold one too.
+  function caraUser(html) {
+    const m = /<title[^>]*>[^<]*\(@([A-Za-z0-9._-]{1,64})\)\s*\|\s*Cara\b/i.exec(html || "");
+    return m ? m[1] : "";
+  }
+
+  // Whose own pictures the page at `href` shows (an ArtStation or Cara
+  // profile): `{ author, site, post }`, or null — also for the tabs of a
+  // profile that show others' (likes, collections).
+  function ownerOfPage(href) {
+    const who = authorFromLink(href, "");
+    if (!who || !["ArtStation", "Cara"].includes(who.site)) return null;
+    const tab = (new URL(href).pathname.split("/").filter(Boolean)[1] || "").toLowerCase();
+    const own = who.site === "Cara" ? ["", "portfolio"] : ["", "albums", "profile"];
+    return own.includes(tab) ? who : null;
+  }
 
   // Who a result link (on Google Lens, or any page) points at: a post's
   // author, or a profile's owner. `text` is the link's own text, for
@@ -295,6 +353,10 @@
     }
     if (host === "artstation.com") {
       if (parts.length >= 1 && /^[A-Za-z0-9_-]{1,40}$/.test(parts[0]) && !NOT_ARTSTATION_USERS.has(parts[0].toLowerCase())) return profile(parts[0], "ArtStation");
+      return null;
+    }
+    if (host === "cara.app") {
+      if (parts.length >= 1 && /^[A-Za-z0-9._-]{1,64}$/.test(parts[0]) && !NOT_CARA_USERS.has(parts[0].toLowerCase())) return profile(parts[0], "Cara");
       return null;
     }
     if (host === "behance.net") {
@@ -554,7 +616,7 @@
 
   const api = {
     biggerUrls, splitSrcset, largestFromSrcset, authorFromUrl, xPostFromHref, isIgUser, isXUser, bskyHandle, nameFromUrl,
-    isFeedUrl, netscapeCookies, unwrapGoogle, authorFromLink, handleFromText, selectionText, creditIn,
+    isFeedUrl, netscapeCookies, unwrapGoogle, authorFromLink, artstationWork, artstationUser, caraPost, caraFileUser, caraUser, ownerOfPage, handleFromText, selectionText, creditIn,
     KEY_ACTIONS, defaultKeys, mergeKeys, keyName, keyCombo, keyCheck, slideTitle, matchSlides, fold, tagWords, otherTags, keepTrying, lazyUrls, stretched,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;

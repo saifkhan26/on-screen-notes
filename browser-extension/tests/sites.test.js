@@ -281,3 +281,46 @@ test("a picture shown at twice its size or more looks like a stand-in", () => {
   assert.equal(S.stretched(0, 0, { w: 640, h: 480 }), false); // not loaded: can't say
   assert.equal(S.stretched(32, 24, null), false);
 });
+
+test("ArtStation and Cara links name their artists, and their other pages no one", () => {
+  assert.equal(S.authorFromLink("https://www.artstation.com/projects/1Lwrd2", ""), null);
+  assert.equal(S.authorFromLink("https://www.artstation.com/subscribe", ""), null);
+  assert.deepEqual(S.authorFromLink("https://cara.app/spices", ""), { author: "spices", site: "Cara", post: "" });
+  assert.equal(S.authorFromLink("https://cara.app/spices/portfolio/all", "").author, "spices");
+  for (const p of ["", "explore", "post/c1d9b75f-e35f-42d9-9cf8-d90a01c1c0ba", "search?q=oc&type=posts", "login"]) assert.equal(S.authorFromLink(`https://cara.app/${p}`, ""), null, p);
+});
+
+test("whose pictures a profile page shows", () => {
+  assert.equal(S.ownerOfPage("https://www.artstation.com/ulysses-graphics").author, "ulysses-graphics");
+  assert.equal(S.ownerOfPage("https://www.artstation.com/ulysses-graphics/albums/12").author, "ulysses-graphics");
+  assert.equal(S.ownerOfPage("https://cara.app/spices").author, "spices");
+  // What they like or collect is others'.
+  for (const u of ["https://www.artstation.com/ulysses-graphics/likes", "https://www.artstation.com/ulysses-graphics/collections/3", "https://cara.app/spices/likes", "https://cara.app/spices/all"]) assert.equal(S.ownerOfPage(u), null, u);
+  assert.equal(S.ownerOfPage("https://www.artstation.com/?sort_by=trending"), null);
+  assert.equal(S.ownerOfPage("https://www.artstation.com/trending"), null);
+  assert.equal(S.ownerOfPage("https://x.com/someone"), null);
+});
+
+test("what to ask ArtStation and Cara, and who their answers name", () => {
+  assert.equal(S.artstationWork("https://www.artstation.com/artwork/1Lwrd2?album=1"), "1Lwrd2");
+  assert.equal(S.artstationWork("https://www.artstation.com/projects/1Lwrd2"), "1Lwrd2");
+  assert.equal(S.artstationWork("https://www.artstation.com/ulysses-graphics"), "");
+  assert.equal(S.artstationWork("https://example.com/artwork/1Lwrd2"), "");
+  assert.equal(S.artstationUser('{"id":1,"user":{"username":"ulysses-graphics","full_name":"ULYSSES GRAPHICS"}}'), "ulysses-graphics");
+  for (const s of ["", "<html>Just a moment</html>", "{}", '{"user":{"username":"a b"}}']) assert.equal(S.artstationUser(s), "", s);
+  const id = "c1d9b75f-e35f-42d9-9cf8-d90a01c1c0ba";
+  assert.equal(S.caraPost(`https://cara.app/post/${id}`), id);
+  assert.equal(S.caraPost(`https://images.cara.app/production/posts/${id}/1797413198385-rw6gpskpcfi.jpg?verify=1&width=384`), id);
+  assert.equal(S.caraPost(`https://images.cara.app/production/profiles/${id}/me.jpg`), "");
+  assert.equal(S.caraPost(""), "");
+  // Most covers are named for who posted them; the rest by time.
+  const cover = (name) => S.caraFileUser(`https://images.cara.app/production/posts/${id}/${name}?verify=1&width=384`);
+  assert.equal(cover("inkvisage-cA4_qe25haqu7m8PvKuWD-post-cover-image.jpeg"), "inkvisage");
+  assert.equal(cover("pinkertonart---3zzlJWB2RhRjizcp6Cu-post-cover-image.jpeg"), "pinkertonart");
+  assert.equal(cover("two-words-jakBsHQ4inG5SxilqAc37-post-cover-image.jpeg"), "two-words");
+  assert.equal(cover("1797612928844-4551ds3fm08.jpg"), "");
+  assert.equal(S.caraFileUser("https://example.com/a-cA4_qe25haqu7m8PvKuWD-post-cover-image.jpeg"), "");
+  assert.equal(S.caraUser("<head><title>Alex Cheng (@spices)  | Cara - Artist Social &amp; Portfolio Platform</title>"), "spices");
+  assert.equal(S.caraUser("<title>Al (@old) (@new.one) | Cara - Artist</title>"), "new.one");
+  assert.equal(S.caraUser("<title>Cara | Artist Social &amp; Portfolio Platform</title><p>(@x) | Cara"), "");
+});

@@ -214,7 +214,8 @@
     (async () => {
       const authors = [];
       for (const it of items) {
-        const d = await C.describe(it.m, true).catch(() => null);
+        // Only what the page says: not a question to the site for each.
+        const d = await C.describe(it.m, true, false).catch(() => null);
         it.author = (d && d.author) || "";
         if (it.author) authors.push(it.author);
       }

@@ -31,8 +31,8 @@
     select { font: inherit; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: inherit; }
     .check { display: flex; gap: 8px; align-items: flex-start; font-weight: 400; margin: 10px 0 0; }
     .check input { width: auto; margin-top: 4px; }
-    #never { list-style: none; padding: 0; margin: 6px 0 10px; }
-    #never li { display: flex; justify-content: space-between; align-items: center; padding: 4px 0; border-top: 1px solid var(--line); }
+    #never, #taught { list-style: none; padding: 0; margin: 6px 0 10px; }
+    #never li, #taught li { display: flex; justify-content: space-between; align-items: center; padding: 4px 0; border-top: 1px solid var(--line); }
     #never-add { width: 200px; }
   </style>
 </head>
@@ -109,6 +109,13 @@
   </section>
 
   <section>
+    <label>Sites you taught it</label>
+    <p class="muted">When what you send from a site goes untagged: right-click the artist's name there and choose <b>This is the artist here</b>. It then looks for the name in that place on the site's other pages.</p>
+    <ul id="taught"></ul>
+    <p class="muted" id="taught-note"></p>
+  </section>
+
+  <section>
     <label for="port">Port</label>
     <div class="row">
       <input id="port" type="number" min="1024" max="65535">
@@ -118,6 +125,7 @@
   </section>
 </main>
 <script src="sites.js"></script>
+<script src="taught.js"></script>
 <script src="options.js"></script>
 </body>
 </html>

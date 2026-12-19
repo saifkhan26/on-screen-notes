@@ -226,6 +226,38 @@ $("never-add-btn").addEventListener("click", async () => {
   drawNever();
 });
 
+// ---- Sites you taught it ---------------------------------------------------
+
+const T = globalThis.OSNTaught;
+
+async function drawTaught() {
+  const all = (await api.storage.local.get({ taught: {} })).taught || {};
+  const list = $("taught");
+  list.textContent = "";
+  const hosts = Object.keys(all).sort();
+  $("taught-note").textContent = hosts.length ? "" : "None yet.";
+  for (const host of hosts) {
+    for (const rule of all[host]) {
+      const li = document.createElement("li");
+      const name = document.createElement("span");
+      name.textContent = `${host} · taught on @${rule.eg}`;
+      name.title = `Pages like ${rule.shape}`;
+      const b = document.createElement("button");
+      b.textContent = "Forget";
+      b.addEventListener("click", async () => {
+        const now = (await api.storage.local.get({ taught: {} })).taught || {};
+        await api.storage.local.set({ taught: T.without(now, host, rule) });
+      });
+      li.append(name, b);
+      list.appendChild(li);
+    }
+  }
+}
+
+api.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && changes.taught) drawTaught();
+});
+
 (async () => {
   const s = await api.storage.local.get({ port: DEFAULT_PORT, dupMode: "ask", postChip: false, answerIn: "browser" });
   $("port").value = s.port;
@@ -237,4 +269,5 @@ $("never-add-btn").addEventListener("click", async () => {
   loadSlides();
   refresh();
   drawNever();
+  drawTaught();
 })();
