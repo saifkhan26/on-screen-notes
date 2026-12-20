@@ -97,6 +97,11 @@ pub(crate) fn set_view_flip(flip: Option<([bool; 2], [f32; 2])>) {
     *VIEW_FLIP.lock().unwrap_or_else(|e| e.into_inner()) = flip;
 }
 
+/// The flip set now (`set_view_flip`), for what else mirrors itself.
+pub(crate) fn view_flip() -> Option<([bool; 2], [f32; 2])> {
+    *VIEW_FLIP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 // SAFETY: plain `repr(C)` structs of 4-byte fields with no padding
 // bytes, so every bit pattern is valid and they may be viewed as bytes.
 unsafe impl bytemuck::Zeroable for Node {}
@@ -453,7 +458,7 @@ impl Run {
             ranges: std::mem::take(&mut self.ranges),
             xf: self.xf,
             feathering_px,
-            flip: *VIEW_FLIP.lock().unwrap_or_else(|e| e.into_inner()),
+            flip: view_flip(),
             locals: Mutex::new(None),
         };
         painter.add(egui::Shape::Callback(egui_wgpu::Callback::new_paint_callback(painter.clip_rect(), cb)));
@@ -829,7 +834,7 @@ fn build(rs: &egui_wgpu::RenderState) -> Gpu {
 
 /// Wait for a future that native wgpu completes straight away (an error
 /// scope's result).
-fn block_on<F: std::future::Future>(f: F) -> F::Output {
+pub(crate) fn block_on<F: std::future::Future>(f: F) -> F::Output {
     use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
     fn noop(_: *const ()) {}
     fn clone(p: *const ()) -> RawWaker {

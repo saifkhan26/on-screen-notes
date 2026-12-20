@@ -16,6 +16,7 @@ pub mod board_link;
 #[allow(clippy::module_inception)]
 pub mod canvas;
 pub mod cover;
+pub mod fade_gpu;
 pub mod grain;
 pub mod hit;
 pub mod ink_gpu;
