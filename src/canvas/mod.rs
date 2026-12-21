@@ -801,6 +801,24 @@ impl CanvasManager {
         }
     }
 
+    /// How many locks are the slides': all but the pins board's slot,
+    /// which is last while the pins window's frame runs.
+    fn slide_locks(&self) -> usize {
+        self.locks.len() - usize::from(self.on_board())
+    }
+
+    /// Every slide is locked.
+    pub fn all_locked(&self) -> bool {
+        self.locks[..self.slide_locks()].iter().all(|&l| l)
+    }
+
+    /// Lock every slide, or unlock them all. Like `set_locked`, no edit of
+    /// any slide: only `locks.ron` is written.
+    pub fn set_all_locked(&mut self, locked: bool) {
+        let n = self.slide_locks();
+        self.locks[..n].fill(locked);
+    }
+
     /// The active slide takes edits: it is read and not locked.
     pub fn active_editable(&self) -> bool {
         self.canvases[self.active].is_some() && !self.is_locked(self.active) && !self.view_locked()
@@ -856,22 +874,20 @@ impl CanvasManager {
         }
     }
 
-    /// Move to the next canvas. If we're already on the *last* canvas, a
-    /// fresh blank canvas is appended and we move into it. This gives the
-    /// "infinite canvases on right-arrow" feel — the user can keep pressing
-    /// → to start a new sheet whenever they run out of space.
-    pub fn next(&mut self) {
+    /// Move to the next slide. On the last one it stays: new slides come
+    /// only from the new-slide key (`push_canvas`, then `move_slide` to
+    /// after the active one). False only on the last slide, which has no
+    /// next one.
+    pub fn next(&mut self) -> bool {
         if self.on_board() {
-            return;
+            return true;
         }
         if self.active + 1 >= self.canvases.len() {
-            // At the end → grow a new blank canvas.
-            self.canvases.push(Some(Canvas::default()));
-            self.names.push(String::new());
-            self.locks.push(false);
+            return false;
         }
         self.active += 1;
         self.open(self.active);
+        true
     }
 
     /// Move to the next canvas, wrapping from the last to the first —
@@ -979,17 +995,8 @@ impl CanvasManager {
         if from >= n || to >= n || from == to {
             return Ok(());
         }
-        if self.loading.is_some() {
-            return Err("The slides are still opening — move it in a moment");
-        }
-        if !self.protected.is_empty() {
-            return Err("A slide that could not be read is kept in place, so slides can't be moved");
-        }
-        if self.prune_orphans {
-            return Err("Still saving after the deleted slide — move it in a moment");
-        }
-        if self.move_stuck {
-            return Err("The last move is still being written — try again in a moment");
+        if let Some(why) = self.moves_blocked() {
+            return Err(why);
         }
         let map = |i: usize| moved_index(from, to, i);
         // Where each slide now is came from: `order[j]` is the old place
@@ -1025,6 +1032,23 @@ impl CanvasManager {
         };
         self.pending_move = disk.iter().enumerate().any(|(j, &i)| i != j).then_some(disk);
         Ok(())
+    }
+
+    /// Why no slide can change places just now, if none can: moving one,
+    /// or putting a new one in between others, renames the files after it
+    /// at the next save, which waits for these.
+    pub fn moves_blocked(&self) -> Option<&'static str> {
+        if self.loading.is_some() {
+            Some("The slides are still opening — try again in a moment")
+        } else if !self.protected.is_empty() {
+            Some("A slide that could not be read is kept in place, so slides can't change places")
+        } else if self.prune_orphans {
+            Some("Still saving after the deleted slide — try again in a moment")
+        } else if self.move_stuck {
+            Some("The last move is still being written — try again in a moment")
+        } else {
+            None
+        }
     }
 
     /// Run the renames a reorder is waiting on (`move_slide`), with the
@@ -2639,10 +2663,13 @@ mod view_tests {
         assert_eq!(m.active_index(), 2);
         m.cycle_next();
         assert_eq!((m.active_index(), m.count()), (0, 3));
-        // `next` off the end still starts a new slide.
+        // `next` stops at the last slide: only the new-slide key adds one.
         m.go_to(2);
-        m.next();
-        assert_eq!((m.active_index(), m.count()), (3, 4));
+        assert!(!m.next());
+        assert_eq!((m.active_index(), m.count()), (2, 3));
+        m.go_to(0);
+        assert!(m.next());
+        assert_eq!(m.active_index(), 1);
     }
 
     #[test]
@@ -2706,8 +2733,7 @@ mod view_tests {
         m.go_to(0);
         m.delete_active();
         assert_eq!((m.is_locked(0), m.is_locked(1), m.is_locked(2)), (true, false, false));
-        m.go_to(2);
-        m.next();
+        m.push_canvas(clean());
         assert_eq!((m.count(), m.is_locked(3)), (4, false));
     }
 
@@ -2746,8 +2772,7 @@ mod view_tests {
         m.go_to(1);
         m.delete_active();
         assert_eq!((m.name(0), m.name(1), m.name(2)), ("", "Outro", ""));
-        m.go_to(2);
-        m.next();
+        m.push_canvas(clean());
         assert_eq!((m.count(), m.name(3)), (4, ""));
 
         // Deleting the only slide clears it, name included.
@@ -2820,6 +2845,54 @@ mod view_tests {
         assert!(m.move_slide(0, 1).is_err(), "the delete is not on disk yet");
         assert_eq!(tags(&m), [0, 2]);
     }
+
+    /// The new-slide key: a blank slide added last, then moved to just
+    /// after the active one (`app::slides::new_slide`).
+    #[test]
+    fn a_new_slide_goes_in_after_the_active_one_by_a_move() {
+        let mut m = tagged(4);
+        m.set_locked(2, true);
+        m.go_to(1);
+        assert!(m.moves_blocked().is_none());
+        let mut blank = clean();
+        blank.pan = [9.0, 0.0];
+        let last = m.push_canvas(blank);
+        assert_eq!((last, m.active_index()), (4, 4));
+        m.move_slide(last, 2).unwrap();
+        assert_eq!(tags(&m), [0, 1, 9, 2, 3]);
+        assert_eq!(m.active_index(), 2, "the new slide is shown");
+        assert_eq!((m.name(2), m.name(3), m.is_locked(2), m.is_locked(3)), ("", "s2", false, true));
+        // The files after it are renamed up one; the new one has none yet.
+        assert_eq!(m.pending_move, Some(vec![0, 1, 4, 2, 3]));
+        assert!(m.canvases.iter().flatten().all(|c| !c.dirty), "no slide rewritten");
+
+        // While slides can't move, it can't go in between either.
+        m.go_to(0);
+        m.delete_active();
+        assert!(m.moves_blocked().is_some());
+    }
+
+    #[test]
+    fn every_slide_locks_and_unlocks_at_once_but_not_the_pins_board() {
+        let mut m = tagged(3);
+        m.set_locked(1, true);
+        assert!(!m.all_locked());
+        m.set_all_locked(true);
+        assert!(m.all_locked() && (0..3).all(|i| m.is_locked(i)));
+        assert!(m.canvases.iter().flatten().all(|c| !c.dirty), "locking is not an edit");
+        m.set_all_locked(false);
+        assert!((0..3).all(|i| !m.is_locked(i)));
+
+        // In the pins window's frame the board is the last slot: left out.
+        m.enter_board([0.0, 0.0], 1.0, false).unwrap();
+        assert_eq!(m.count(), 4);
+        m.set_all_locked(true);
+        assert!(m.all_locked());
+        assert!(!m.is_locked(3), "the board takes no lock");
+        m.leave_view();
+        assert_eq!(m.count(), 3);
+        assert!((0..3).all(|i| m.is_locked(i)));
+    }
 }
 
 #[cfg(test)]
@@ -2878,6 +2951,7 @@ mod loader_tests {
 
         slides_still_loading_are_never_written(&dir);
         moved_slides_are_renamed_not_rewritten(&dir);
+        a_new_slide_in_between_renames_the_ones_after(&dir);
         deleted_last_slides_stay_deleted(&dir);
 
         std::env::remove_var("OSN_DATA_DIR");
@@ -2926,6 +3000,43 @@ mod loader_tests {
         let m = CanvasManager::load_or_default(&AppConfig::default());
         assert_eq!((m.name(0), m.name(2)), ("", "First"));
         assert_eq!(m.slide(2).unwrap().pan, [0.0, 0.0]);
+    }
+
+    /// A new slide put in after the first (the new-slide key): the slides
+    /// after it are renamed up one, not rewritten, and the new one is
+    /// written in its place. Runs inside the test above, which owns
+    /// `OSN_DATA_DIR`.
+    fn a_new_slide_in_between_renames_the_ones_after(dir: &std::path::Path) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            std::fs::remove_file(e.unwrap().path()).unwrap();
+        }
+        for i in 0..3 {
+            let c = Canvas { pan: [i as f32, 0.0], ..Canvas::default() };
+            std::fs::write(dir.join(format!("canvas_{i}.ron")), crate::persistence::serialize_canvas(&c).unwrap()).unwrap();
+        }
+        let modified = |i: usize| std::fs::metadata(dir.join(format!("canvas_{i}.ron"))).unwrap().modified().unwrap();
+        let before: Vec<_> = (0..3).map(modified).collect();
+
+        let mut m = CanvasManager::load_or_default(&AppConfig::default());
+        m.rename(1, "Second");
+        m.set_locked(2, true);
+        m.go_to(0);
+        assert!(m.moves_blocked().is_none());
+        let last = m.push_canvas(Canvas { pan: [7.0, 0.0], ..Canvas::default() });
+        m.move_slide(last, 1).unwrap();
+        m.save_all(Some(&HashSet::new()));
+        while m.saving.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let pan = |i: usize| crate::persistence::parse_canvas(&std::fs::read_to_string(dir.join(format!("canvas_{i}.ron"))).unwrap(), 3).unwrap().pan[0];
+        assert_eq!((pan(0), pan(1), pan(2), pan(3)), (0.0, 7.0, 1.0, 2.0));
+        assert_eq!([modified(0), modified(2), modified(3)], [before[0], before[1], before[2]], "renamed, not rewritten");
+        assert!(!dir.join("moving.ron").exists());
+
+        let m = CanvasManager::load_or_default(&AppConfig::default());
+        assert_eq!(m.count(), 4);
+        assert_eq!((m.name(1), m.name(2)), ("", "Second"));
+        assert!(!m.is_locked(1) && !m.is_locked(2) && m.is_locked(3), "locks move with their slides");
     }
 
     /// Empty slides deleted off the end, several before one save, are

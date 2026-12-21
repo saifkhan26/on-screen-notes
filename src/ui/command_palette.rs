@@ -239,9 +239,10 @@ pub fn entries(cx: &Context) -> Vec<Entry> {
     add("Black background", v, tb.reset_background, C::Key(K::ResetBackground));
 
     let sl = "Slide";
-    add("New slide", sl, c.new_slide, C::Key(K::NewSlide));
+    add("New slide after this one", sl, c.new_slide, C::Key(K::NewSlide));
     add("Name the slide", sl, c.rename_slide, C::RenameSlide);
     add("Lock / unlock the slide", sl, c.lock_slide, C::LockSlide);
+    add("Lock / unlock every slide", sl, c.lock_all_slides, C::Key(K::LockAllSlides));
     add("Resync from PureRef", sl, c.resync_pureref, C::Key(K::ResyncPureRef));
     add("Delete the slide", sl, c.delete_canvas, C::DeleteSlide);
     if cx.deleted_slides > 0 {

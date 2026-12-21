@@ -141,28 +141,30 @@ pub fn react_lasso_keys(
 /// React to canvas-navigation key events. Bindings come from
 /// `HotkeysConfig::canvas.{prev_canvas, next_canvas, cycle_*_slide,
 /// first_slide, last_slide}`; `order` says what the cycle keys step
-/// through.
+/// through. True when the next-slide key was pressed on the last slide,
+/// where it stays (only the new-slide key adds one).
 pub fn react_canvas_nav(
     key: egui::Key,
     mods: egui::Modifiers,
     manager: &mut CanvasManager,
     keys: &ParsedHotkeys,
     order: SlideTabOrder,
-) {
+) -> bool {
     let c = &keys.canvas;
     let recent = order == SlideTabOrder::RecentlyUsed;
-    if let Some(b) = c.prev_canvas      { if b.matches(key, mods) { manager.prev(); return; }}
-    if let Some(b) = c.next_canvas      { if b.matches(key, mods) { manager.next(); return; }}
+    if let Some(b) = c.prev_canvas      { if b.matches(key, mods) { manager.prev(); return false; }}
+    if let Some(b) = c.next_canvas      { if b.matches(key, mods) { return !manager.next(); }}
     if let Some(b) = c.cycle_prev_slide { if b.matches(key, mods) {
         if recent { manager.walk_recent(false) } else { manager.prev() }
-        return;
+        return false;
     }}
     if let Some(b) = c.cycle_next_slide { if b.matches(key, mods) {
         if recent { manager.walk_recent(true) } else { manager.cycle_next() }
-        return;
+        return false;
     }}
-    if let Some(b) = c.first_slide      { if b.matches(key, mods) { manager.go_to(0); return; }}
+    if let Some(b) = c.first_slide      { if b.matches(key, mods) { manager.go_to(0); return false; }}
     if let Some(b) = c.last_slide       { if b.matches(key, mods) { manager.go_to(manager.count() - 1); }}
+    false
 }
 
 /// A recently-used walk lasts while the modifier its keys share stays

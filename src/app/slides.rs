@@ -194,28 +194,76 @@ impl OnScreenNotesApp {
     pub(super) fn toggle_lock(&mut self) {
         let i = self.canvases.active_index();
         let locked = !self.canvases.is_locked(i);
-        // A label being typed goes in first: typing on is an edit.
-        if locked && self.ws.tool.in_progress_text.is_some() && self.canvases.active_editable() {
-            let tool = &mut self.ws.tool;
-            self.canvases.edit_active(|c| tool.commit_text(c));
+        if locked {
+            self.settle_before_lock();
         }
         self.canvases.set_locked(i, locked);
-        if locked {
-            // Nothing half-done carries on into the lock: a stroke or
-            // shape being drawn, a move, a layer drag.
-            self.ws.tool.cancel();
-            self.ws.eraser_override.cancel();
-            self.ws.mouse_gesture = false;
-            self.ws.pen_using_eraser = false;
-            self.ws.pin_tool.clear();
-            self.ws.layer_xform = None;
-            self.ws.pan_drag_anchor = None;
-        }
         let msg = if locked {
             format!("Slide {} locked — nothing on it changes; select, zoom and copy still work · {} unlocks", i + 1, self.lock_key())
         } else {
             format!("Slide {} unlocked", i + 1)
         };
+        self.toast = Some((msg, Instant::now()));
+    }
+
+    /// Lock every slide, or, when every one is locked already, unlock
+    /// them all.
+    pub(super) fn toggle_lock_all(&mut self) {
+        let locked = !self.canvases.all_locked();
+        if locked && !self.canvases.is_locked(self.canvases.active_index()) {
+            self.settle_before_lock();
+        }
+        self.canvases.set_all_locked(locked);
+        let key = self.hotkeys_cfg.canvas.lock_all_slides.map(|b| format!(" · {} unlocks them all", b.label())).unwrap_or_default();
+        let msg = if locked { format!("Every slide locked{key}") } else { "Every slide unlocked".to_string() };
+        self.toast = Some((msg, Instant::now()));
+    }
+
+    /// The active slide is about to lock: a label being typed goes in
+    /// first (typing on is an edit), and nothing half-done carries on
+    /// into the lock — a stroke or shape being drawn, a move, a layer drag.
+    fn settle_before_lock(&mut self) {
+        if self.ws.tool.in_progress_text.is_some() && self.canvases.active_editable() {
+            let tool = &mut self.ws.tool;
+            self.canvases.edit_active(|c| tool.commit_text(c));
+        }
+        self.ws.tool.cancel();
+        self.ws.eraser_override.cancel();
+        self.ws.mouse_gesture = false;
+        self.ws.pen_using_eraser = false;
+        self.ws.pin_tool.clear();
+        self.ws.layer_xform = None;
+        self.ws.pan_drag_anchor = None;
+    }
+
+    /// A new blank slide right after the active one, and go to it; the
+    /// slides after it move up one, their files renamed at the next save
+    /// (`move_slide`), none rewritten. On the pins board it goes after
+    /// the last slide, and the window stays on the board.
+    pub(super) fn new_slide(&mut self) {
+        use crate::canvas::canvas::Canvas;
+        if self.canvases.on_board() {
+            let i = self.canvases.push_canvas(Canvas::default());
+            self.toast = Some((format!("Slide {} added at the end", i + 1), Instant::now()));
+            return;
+        }
+        let at = self.canvases.active_index() + 1;
+        // Off the end nothing moves; in between, the slides after it do.
+        if at < self.canvases.count() {
+            if let Some(why) = self.canvases.moves_blocked() {
+                self.toast = Some((why.to_string(), Instant::now()));
+                return;
+            }
+        }
+        // The selection is the slide left behind's.
+        self.ws.tool.select.sel.clear();
+        self.ws.tool.select.gesture = None;
+        let last = self.canvases.push_canvas(Canvas::default());
+        if last != at {
+            self.move_slide(last, at);
+        }
+        let n = self.canvases.active_index() + 1;
+        let msg = if n > 1 { format!("Slide {n} added after slide {}", n - 1) } else { format!("Slide {n} added") };
         self.toast = Some((msg, Instant::now()));
     }
 
