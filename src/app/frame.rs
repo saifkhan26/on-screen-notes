@@ -23,6 +23,7 @@ impl OnScreenNotesApp {
         // Every pin shows wholly on the canvas area, whatever its size now.
         let area = self.overlay_cache.canvas_rect(ctx).size();
         self.canvases.set_pin_area([area.x, area.y]);
+        self.poll_compress();
         let errs = self.canvases.take_load_errors();
         if !errs.is_empty() {
             let msg = match errs.len() {

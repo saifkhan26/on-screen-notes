@@ -276,6 +276,12 @@ pub struct AppConfig {
     /// already there are renamed the next time the app starts.
     #[serde(default)]
     pub hide_media_files: bool,
+
+    /// Pictures added since the last start are compressed to lossless
+    /// WebP at each start (`persistence::compress`). Turned on the first
+    /// time the user compresses the media folder.
+    #[serde(default)]
+    pub compress_pictures: bool,
 }
 
 fn default_accent() -> [u8; 3] { crate::ui::theme::MONO }
@@ -436,6 +442,7 @@ impl Default for AppConfig {
             pad_grain_on: false,
             pad_brush_grain: crate::canvas::pad::BrushGrain::default(),
             hide_media_files: false,
+            compress_pictures: false,
         }
     }
 }

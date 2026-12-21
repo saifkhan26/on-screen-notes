@@ -54,6 +54,13 @@ pub enum Command {
     /// Find who made the selected pictures, in the browser
     /// (`app::browser::find_artists`).
     FindArtist,
+    /// Compress the media folder's pictures, once asked
+    /// (`app::compression`).
+    CompressPictures,
+    /// Delete the PNGs kept from compressing, once asked.
+    DeleteOriginals,
+    /// Make the compressed pictures PNG again.
+    PutBackOriginals,
 }
 
 /// One row: what it says, where it belongs, its keys, what it does.
@@ -85,6 +92,8 @@ pub struct Context<'a> {
     pub active_slide: usize,
     /// Deleted slides that can still come back this run.
     pub deleted_slides: usize,
+    /// PNGs kept from compressing pictures are there.
+    pub originals: bool,
     /// A drawing pad is open: its brushes (pencil, marker, airbrush) are
     /// listed.
     pub pad: bool,
@@ -259,6 +268,11 @@ pub fn entries(cx: &Context) -> Vec<Entry> {
     add("Fold / unfold the slide panel", sl, c.toggle_slide_panel, C::Key(K::ToggleSlidePanel));
     add("Every tag (find, rename, remove)", sl, c.tag_list, C::Key(K::TagList));
     add("Ctrl+Tab: slides in order / recently used", sl, c.toggle_slide_order, C::Key(K::ToggleSlideOrder));
+    add("Compress the pictures (lossless)…", sl, None, C::CompressPictures);
+    if cx.originals {
+        add("Delete the original pictures kept from compressing…", sl, None, C::DeleteOriginals);
+        add("Put the original pictures back (PNG again)", sl, None, C::PutBackOriginals);
+    }
 
     let l = "Layer";
     add("New layer", l, c.new_layer, C::Key(K::NewLayer));
@@ -496,7 +510,7 @@ mod tests {
     }
 
     fn context<'a>(keys: &'a ParsedHotkeys, selected: usize, palette: &'a [[u8; 4]]) -> Context<'a> {
-        Context { keys, selected, picture: false, grouped: false, inside_group: false, pin: false, palette, slides: vec!["".into(), "Intro".into()], active_slide: 0, deleted_slides: 0, pad: true }
+        Context { keys, selected, picture: false, grouped: false, inside_group: false, pin: false, palette, slides: vec!["".into(), "Intro".into()], active_slide: 0, deleted_slides: 0, originals: false, pad: true }
     }
 
     #[test]

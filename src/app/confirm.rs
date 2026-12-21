@@ -26,6 +26,10 @@ pub(super) enum PendingEdit {
     /// Close the app to move the data folder, or open another
     /// (`data_folder`).
     MoveData(crate::persistence::location::Plan),
+    /// Compress the media folder's pictures (`compression`).
+    Compress,
+    /// Delete the PNGs kept from compressing: how many, and their bytes.
+    DeleteOriginals { files: usize, bytes: u64 },
 }
 
 /// How many objects a layer holds, and how many of them are pictures. Its
@@ -183,7 +187,7 @@ impl OnScreenNotesApp {
         let Some(pending) = self.ws.confirm_edit.clone() else { return };
         let slide = match &pending {
             PendingEdit::DeleteLayer { slide, .. } | PendingEdit::ClearLayer { slide, .. } | PendingEdit::DeleteObjects { slide, .. } => Some(*slide),
-            PendingEdit::Quit { .. } | PendingEdit::MoveData(_) => None,
+            PendingEdit::Quit { .. } | PendingEdit::MoveData(_) | PendingEdit::Compress | PendingEdit::DeleteOriginals { .. } => None,
         };
         // Another slide is shown now (a click on the slide panel): drop it.
         if slide.is_some_and(|s| s != self.canvases.active_index()) {
@@ -258,6 +262,8 @@ impl OnScreenNotesApp {
                 )
             }
             PendingEdit::MoveData(plan) => self.ask_move_data(ctx, plan),
+            PendingEdit::Compress => self.ask_compress(ctx),
+            PendingEdit::DeleteOriginals { files, bytes } => self.ask_delete_originals(ctx, *files, *bytes),
         };
         match asked {
             Some(true) if matches!(pending, PendingEdit::Quit { .. }) => {
@@ -268,6 +274,8 @@ impl OnScreenNotesApp {
                 self.ws.confirm_edit = None;
                 match pending {
                     PendingEdit::MoveData(plan) => self.move_data(plan, ctx),
+                    PendingEdit::Compress => self.start_compress(true),
+                    PendingEdit::DeleteOriginals { .. } => self.delete_originals(),
                     edit => self.do_pending_edit(edit),
                 }
             }
@@ -311,7 +319,7 @@ impl OnScreenNotesApp {
                 self.toast = Some((msg, Instant::now()));
             }
             // Done where it is answered: it needs no editable slide.
-            PendingEdit::Quit { .. } | PendingEdit::MoveData(_) => {}
+            PendingEdit::Quit { .. } | PendingEdit::MoveData(_) | PendingEdit::Compress | PendingEdit::DeleteOriginals { .. } => {}
         }
     }
 }

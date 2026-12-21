@@ -58,8 +58,9 @@ pub fn show(
     services: (&mut bool, &str, &mut bool, &str, &mut bool),
     // Where the data folder is, in the settings popup, and "Move…" (set
     // when clicked); `None` hides the row. Then "Hide media files"
-    // (`AppConfig::hide_media_files`); `None` hides that row.
-    data_folder: (Option<(&str, &mut bool)>, Option<&mut bool>),
+    // (`AppConfig::hide_media_files`); `None` hides that row. Then the
+    // rows for compressing pictures; `None` hides them.
+    data_folder: (Option<(&str, &mut bool)>, Option<&mut bool>, Option<Compression>),
     // Set when the "Insert video / GIF" button is clicked.
     insert_media: &mut bool,
     // Set when the close button (the bar's last) is clicked.
@@ -189,6 +190,7 @@ pub fn show(
                         forget_browsers: services.4,
                         data_folder: data_folder.0,
                         hide_media: data_folder.1,
+                        compression: data_folder.2,
                         keys,
                     };
                     interacted |= settings_btn(ui, settings);
@@ -1030,7 +1032,33 @@ struct Settings<'a> {
     forget_browsers: &'a mut bool,
     data_folder: Option<(&'a str, &'a mut bool)>,
     hide_media: Option<&'a mut bool>,
+    compression: Option<Compression<'a>>,
     keys: &'a ParsedHotkeys,
+}
+
+/// The settings' rows for compressing the media folder's pictures
+/// (`app::compression`).
+pub struct Compression<'a> {
+    /// What the row says under "Compress pictures".
+    pub status: &'a str,
+    /// A run, or work on the originals, is going.
+    pub running: bool,
+    /// The originals kept, as the row says them ("16778 PNGs · 53.5 GB");
+    /// `None` hides the row.
+    pub originals: Option<&'a str>,
+    /// Compress the pictures added since at each start.
+    pub new_too: &'a mut bool,
+    /// Set to the button clicked.
+    pub action: &'a mut Option<CompressAction>,
+}
+
+/// A button of the compression rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompressAction {
+    Start,
+    Stop,
+    DeleteOriginals,
+    PutBack,
 }
 
 /// The settings popup's pages.
@@ -1127,6 +1155,48 @@ fn general_page(ui: &mut egui::Ui, s: Settings) {
             Some("Their files lose their file types, so Explorer shows no previews and opens none of them, and the media folder is hidden. The app shows them as before. Files already there are renamed the next time the app starts"),
             |ui| theme::switch(ui, hide),
         );
+    }
+    if let Some(c) = s.compression {
+        theme::setting_row_more(
+            ui,
+            "Compress pictures",
+            Some(c.status),
+            Some("Each PNG picture is saved again as lossless WebP, about 40 % smaller, and checked pixel by pixel before it takes the PNG's place. The PNGs are kept until you delete them below"),
+            |ui| {
+                if c.running {
+                    if ui.button("Stop").clicked() {
+                        *c.action = Some(CompressAction::Stop);
+                    }
+                } else if ui.button("Compress…").clicked() {
+                    *c.action = Some(CompressAction::Start);
+                }
+            },
+        );
+        theme::setting_row_more(
+            ui,
+            "Compress new pictures",
+            Some("At each start, the ones added since"),
+            Some("Their PNGs are kept with the other originals"),
+            |ui| theme::switch(ui, c.new_too),
+        );
+        if let Some(kept) = c.originals {
+            theme::setting_row_more(
+                ui,
+                "Originals",
+                Some(kept),
+                Some("The PNGs as they were before compressing, kept in media-originals. Delete frees their space; Put back makes the pictures PNG again"),
+                |ui| {
+                    ui.add_enabled_ui(!c.running, |ui| {
+                        if ui.button("Delete…").clicked() {
+                            *c.action = Some(CompressAction::DeleteOriginals);
+                        }
+                        if ui.button("Put back").clicked() {
+                            *c.action = Some(CompressAction::PutBack);
+                        }
+                    });
+                },
+            );
+        }
     }
 
     theme::section(ui, "Background");
@@ -1424,6 +1494,14 @@ mod tests {
         let mut filter = MediaFilter::default();
         let counts = media_filter::Counts::default();
         let pad_open = tool.pad_open;
+        let (mut new_too, mut action) = (true, None);
+        let compression = Compression {
+            status: "3120 of 16778 · 10.1 GB → 5.9 GB",
+            running: true,
+            originals: Some("3120 PNGs · 10.1 GB"),
+            new_too: &mut new_too,
+            action: &mut action,
+        };
         show(
             ctx,
             tool,
@@ -1439,7 +1517,7 @@ mod tests {
             (&mut cfg.shape_snap, &mut cfg.smart_guides, &mut cfg.keep_proportions),
             (&mut cfg.beside_fit, &mut cfg.beside_side, &mut cfg.beside_wrap),
             (&mut cfg.picture_search, "Reading pictures: 12 of 340", &mut cfg.browser_link, "Listening on 127.0.0.1:47823 · connected: Firefox", &mut false),
-            (Some((r"C:\Users\Someone\AppData\Roaming\OnScreenNotes\on-screen-notes\data", &mut false)), Some(&mut cfg.hide_media_files)),
+            (Some((r"C:\Users\Someone\AppData\Roaming\OnScreenNotes\on-screen-notes\data", &mut false)), Some(&mut cfg.hide_media_files), Some(compression)),
             &mut insert,
             &mut quit,
             &mut filter,

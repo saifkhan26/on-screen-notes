@@ -10,6 +10,7 @@
 
 mod blobs;
 pub mod artist_tags;
+pub mod compress;
 pub mod copy_ignores;
 pub mod location;
 pub mod media_files;
