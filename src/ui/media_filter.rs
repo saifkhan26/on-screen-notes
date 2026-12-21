@@ -12,7 +12,7 @@
 
 use crate::canvas::affine::Affine;
 use crate::canvas::canvas::{Canvas, Layer};
-use crate::canvas::cover;
+use crate::canvas::{cover, fade_gpu};
 use crate::canvas::hit::Selection;
 use crate::canvas::shape::MediaType;
 use crate::canvas::units::{self, same_tag, Unit};
@@ -447,11 +447,17 @@ fn marks(rect: Rect, canvas: &Canvas, filter: &MediaFilter, moving: InFlight) ->
     Marks { found, holes }
 }
 
-/// Fade everything on `rect` (the canvas area on screen) but `holes`.
+/// Fade everything painted on `rect` (the canvas area on screen) but
+/// `holes`. Where the canvas is see-through the desktop behind it stays
+/// as it is (`fade_gpu`); without that, black is laid over it all.
 pub fn fade(painter: &egui::Painter, rect: Rect, holes: &[Rect]) {
+    let rects = cover::uncovered(rect, holes);
+    if fade_gpu::enabled() {
+        return fade_gpu::paint(painter, rects);
+    }
     let mut mesh = egui::Mesh::default();
-    for r in cover::uncovered(rect, holes) {
-        mesh.add_colored_rect(r, Color32::from_black_alpha(150));
+    for r in rects {
+        mesh.add_colored_rect(r, Color32::from_black_alpha(fade_gpu::FADE));
     }
     painter.add(egui::Shape::mesh(mesh));
 }

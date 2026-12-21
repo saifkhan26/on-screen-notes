@@ -89,7 +89,7 @@ layers.
 - **Multiple canvases**, persistent on disk via RON
 - **Slide panel** — every slide listed in the bottom-left corner by number
   and name: click one to go there, double-click (or `F2`) to name it,
-  `+` to add a slide, the arrow-to-line button (or `End`) for the last
+  `+` (or `Ctrl+N`) to add a slide after the one shown, the arrow-to-line button (or `End`) for the last
   one. **Drag a row** to move the slide (a line shows where it lands), or
   right-click it for Move to the top / up / down / to the bottom (keys
   for the slide shown: `move_slide_up` / `move_slide_down` in
@@ -106,7 +106,8 @@ layers.
   accident: a drag pans, the wheel zooms, the laser and spotlight still
   work, and edit keys (undo, delete, paste…) are refused. A badge under
   the toolbar shows the lock (click it, or `Ctrl+R` again, to unlock);
-  locked slides carry a lock in the slide panel. Kept in
+  locked slides carry a lock in the slide panel. `Ctrl+Shift+R` locks
+  every slide at once, or, when all are locked, unlocks them all. Kept in
   `canvases/locks.ron`, so locking never rewrites a slide
 - **Big slides open without freezing the app** — a slide still being
   read shows a progress bar while it opens, and its pictures load in
@@ -520,11 +521,13 @@ All hotkeys (globals + in-overlay shortcuts) are configurable via
 | Undo / redo | `Ctrl+Z` / `Ctrl+Shift+Z` |
 | Clear active layer (asks first; `Ctrl+Z` brings it back) | `Ctrl+Delete` |
 | Delete active canvas (asks first unless it is empty; `Enter` deletes, `Esc` keeps it). `Ctrl+Z` right after, or *Bring back the deleted slide* in the command palette, puts it back until the app closes | `Ctrl+Shift+Backspace` |
-| Previous / next canvas | `←` / `→` |
+| Previous / next canvas (`→` stops at the last one) | `←` / `→` |
+| New slide right after the active one (the slides after it move up one, their files renamed, not rewritten) | `Ctrl+N` |
 | Previous / next slide, wrapping round (never adds a slide) — or, with the slide panel's clock button on, back / forward through recently used slides | `Ctrl+Shift+Tab` / `Ctrl+Tab` |
 | First / last slide | `Home` / `End` |
 | Name the active slide (in the slide panel) | `F2` |
 | Lock / unlock the active slide (pan and zoom only) | `Ctrl+R` |
+| Lock every slide, or unlock them all when every one is locked | `Ctrl+Shift+R` |
 | Move the active slide one place up / down (or drag it in the slide panel) | unbound; set `move_slide_up` / `move_slide_down` |
 | Previous / next layer | `↓` / `↑` |
 | Hide / show the active layer | `H` |
@@ -706,9 +709,9 @@ still, and draw with the mouse.
 
 ## Canvases & layers
 
-- Canvases are independent sheets. `→` opens a new blank canvas past the
-  last one (infinite on demand). `←` walks backward; wraps from the
-  first.
+- Canvases are independent sheets. `→` walks forward and stops at the
+  last one; `Ctrl+N` puts a new blank canvas right after the one shown.
+  `←` walks backward; wraps from the first.
 - Each canvas holds a stack of **layers** (strokes + shapes + optional
   raster background). `↑` / `↓` walk the active layer, `H` hides or
   shows it. Per-layer visibility + opacity edit also lives in the

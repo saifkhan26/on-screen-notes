@@ -495,6 +495,8 @@ impl OnScreenNotesApp {
         // it; see `canvas::ink_gpu`.
         if let Some(rs) = cc.wgpu_render_state.as_ref() {
             crate::canvas::ink_gpu::init(rs);
+            // So is the fade behind a selection: `canvas::fade_gpu`.
+            crate::canvas::fade_gpu::init(rs);
             // Drawing pads paint on the same device.
             crate::canvas::pad_gpu::init(rs);
         }

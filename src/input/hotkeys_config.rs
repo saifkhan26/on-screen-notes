@@ -380,8 +380,8 @@ pub struct CanvasSection {
     #[serde(default = "d_freeze_frame")]  pub freeze_frame: String,
     #[serde(default = "d_prev_canvas")]   pub prev_canvas: String,
     #[serde(default = "d_next_canvas")]   pub next_canvas: String,
-    /// Next / previous slide, wrapping at both ends. Unlike
-    /// `next_canvas` this never starts a new slide past the last one.
+    /// Next / previous slide, wrapping at both ends (`next_canvas`
+    /// stops at the last one).
     #[serde(default = "d_cycle_next_slide")] pub cycle_next_slide: String,
     #[serde(default = "d_cycle_prev_slide")] pub cycle_prev_slide: String,
     #[serde(default = "d_first_slide")]   pub first_slide: String,
@@ -391,6 +391,8 @@ pub struct CanvasSection {
     /// Lock the active slide against edits (it still pans and zooms), or
     /// unlock it.
     #[serde(default = "d_lock_slide")]    pub lock_slide: String,
+    /// Lock every slide, or unlock them all when every one is locked.
+    #[serde(default = "d_lock_all_slides")] pub lock_all_slides: String,
     /// Move the active slide one place toward the first / the last, as
     /// the slide panel's menu does. Unbound until set.
     #[serde(default)] pub move_slide_up: String,
@@ -497,8 +499,9 @@ pub struct CanvasSection {
 
     // The slide panel's, layer panel's, slide window's and pin bar's
     // buttons. Unbound until set.
-    /// A new slide after the last one.
-    #[serde(default)] pub new_slide: String,
+    /// A new slide after the active one: the only way to start one
+    /// (the next-slide key stops at the last slide).
+    #[serde(default = "d_new_slide")] pub new_slide: String,
     /// Fold the slide panel, or unfold it.
     #[serde(default)] pub toggle_slide_panel: String,
     /// Ctrl+Tab steps through slides in order, or recently used first.
@@ -630,6 +633,7 @@ impl Default for CanvasSection {
             first_slide: d_first_slide(), last_slide: d_last_slide(),
             rename_slide: d_rename_slide(),
             lock_slide: d_lock_slide(),
+            lock_all_slides: d_lock_all_slides(),
             move_slide_up: String::new(), move_slide_down: String::new(),
             tag_list: String::new(),
             find_duplicates: String::new(),
@@ -678,7 +682,7 @@ impl Default for CanvasSection {
             media_next_drawing: d_media_next_drawing(),
             media_loop: String::new(),
             media_onion: String::new(),
-            new_slide: String::new(),
+            new_slide: d_new_slide(),
             toggle_slide_panel: String::new(),
             toggle_slide_order: String::new(),
             slide_window: String::new(),
@@ -722,6 +726,8 @@ fn d_first_slide()   -> String { "home".into() }
 fn d_last_slide()    -> String { "end".into() }
 fn d_rename_slide()  -> String { "f2".into() }
 fn d_lock_slide()    -> String { "ctrl+r".into() }
+fn d_lock_all_slides() -> String { "ctrl+shift+r".into() }
+fn d_new_slide()     -> String { "ctrl+n".into() }
 
 fn d_prev_layer()    -> String { "arrowdown".into() }
 fn d_next_layer()    -> String { "arrowup".into() }
@@ -782,8 +788,9 @@ fn d_media_next_drawing() -> String { "shift+period".into() }
 /// what is not selected; 15 cropping a picture; 16 the slide window on a
 /// box or the selection; 17 filled shapes, and the Fill tool's key gone
 /// with the tool; 18 flipping the view; 21 going from drawing to drawing
-/// in a video or GIF.
-const FORMAT: u32 = 21;
+/// in a video or GIF; 22 locking every slide at once, and a new slide's
+/// key bound (`upgrade_22_line`) now that the next-slide key adds none.
+const FORMAT: u32 = 22;
 
 /// Top-level hotkeys file shape.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -911,6 +918,7 @@ pub struct CanvasBindings {
     pub last_slide: Option<Binding>,
     pub rename_slide: Option<Binding>,
     pub lock_slide: Option<Binding>,
+    pub lock_all_slides: Option<Binding>,
     pub move_slide_up: Option<Binding>,
     pub move_slide_down: Option<Binding>,
     pub tag_list: Option<Binding>,
@@ -1114,6 +1122,7 @@ impl HotkeysConfig {
                 last_slide:    p("canvas.last_slide",    &self.canvas.last_slide),
                 rename_slide:  p("canvas.rename_slide",  &self.canvas.rename_slide),
                 lock_slide:    p("canvas.lock_slide",    &self.canvas.lock_slide),
+                lock_all_slides: p("canvas.lock_all_slides", &cv.lock_all_slides),
                 move_slide_up:   p("canvas.move_slide_up",   &cv.move_slide_up),
                 move_slide_down: p("canvas.move_slide_down", &cv.move_slide_down),
                 tag_list:        p("canvas.tag_list",        &cv.tag_list),
@@ -1391,6 +1400,13 @@ fn upgrade_text(text: &str, from: u32) -> String {
                 continue;
             }
         }
+        if section == "canvas" && from < 22 {
+            if let Some(new) = key.and_then(|k| upgrade_22_line(body, k)) {
+                out.push_str(&new);
+                out.push_str(ending);
+                continue;
+            }
+        }
         out.push_str(line);
     }
     if !version_written {
@@ -1422,6 +1438,40 @@ fn upgrade_global_line(line: &str) -> Option<String> {
     let before = &rest[..open];
     let after = &rest[open + 1 + len + 1..];
     Some(format!("{key}={before}{quote}{}{quote}{after}", new()))
+}
+
+/// Format 22: the next-slide key no longer adds a slide past the last,
+/// so the new-slide key, unbound until now, gets its default (a key the
+/// user set stays), and the notes the file has on the two say what they
+/// do now. `line` is a `[canvas]` line binding `key`, without its line
+/// ending; `None` when it stays as it is.
+fn upgrade_22_line(line: &str, key: &str) -> Option<String> {
+    const OLD_NOTES: [(&str, &str); 2] = [
+        ("next_canvas", "Next slide (past the last: a new one)"),
+        ("new_slide", "New slide after the last one"),
+    ];
+    let mut out = line.to_owned();
+    if key == "new_slide" {
+        if let Some((k, rest)) = out.split_once('=') {
+            let value = rest.trim_start();
+            if let Some(tail) = value.strip_prefix("\"\"").or_else(|| value.strip_prefix("''")) {
+                // The longer value takes the room of the spaces before a
+                // note, two kept, so the notes stay lined up.
+                let to = d_new_slide();
+                let pad = tail.len() - tail.trim_start().len();
+                let tail = if tail.trim_start().starts_with('#') { &tail[to.len().min(pad.saturating_sub(2))..] } else { tail };
+                out = format!("{k}={}\"{to}\"{tail}", &rest[..rest.len() - value.len()]);
+            }
+        }
+    }
+    if let Some((_, old)) = OLD_NOTES.iter().find(|(k, _)| *k == key) {
+        if let (Some(head), Some(new)) = (out.strip_suffix(old), note("canvas", key)) {
+            if head.trim_end().ends_with('#') {
+                out = format!("{head}{new}");
+            }
+        }
+    }
+    (out != line).then_some(out)
 }
 
 /// What the binding `key` in `[section]` does, as the file says it next
@@ -1514,13 +1564,14 @@ fn note(section: &str, key: &str) -> Option<String> {
         ("canvas", "reset_layer_zoom")     => "Undo the active layer's zooms",
         ("canvas", "freeze_frame")         => "Freeze the screen into a new layer",
         ("canvas", "prev_canvas")          => "Previous slide",
-        ("canvas", "next_canvas")          => "Next slide (past the last: a new one)",
+        ("canvas", "next_canvas")          => "Next slide (stops at the last; the new-slide key adds one)",
         ("canvas", "cycle_next_slide")     => "Next slide, wrapping round (or recently used)",
         ("canvas", "cycle_prev_slide")     => "Previous slide, wrapping round",
         ("canvas", "first_slide")          => "First slide",
         ("canvas", "last_slide")           => "Last slide",
         ("canvas", "rename_slide")         => "Name the slide",
         ("canvas", "lock_slide")           => "Lock / unlock the slide against edits",
+        ("canvas", "lock_all_slides")      => "Lock every slide, or unlock them all",
         ("canvas", "move_slide_up")        => "Move the slide one place toward the first",
         ("canvas", "move_slide_down")      => "Move the slide one place toward the last",
         ("canvas", "tag_list")             => "Every tag in the app, in find: find by, rename, remove",
@@ -1566,7 +1617,7 @@ fn note(section: &str, key: &str) -> Option<String> {
         ("canvas", "media_next_drawing")   => "Video or GIF: next drawing, past the frames that hold one",
         ("canvas", "media_loop")           => "Loop the video or GIF, or stop looping",
         ("canvas", "media_onion")          => "Onion skin on / off: a paused GIF or video shows the frames either side",
-        ("canvas", "new_slide")            => "New slide after the last one",
+        ("canvas", "new_slide")            => "New slide after the active one",
         ("canvas", "toggle_slide_panel")   => "Fold / unfold the slide panel",
         ("canvas", "toggle_slide_order")   => "Ctrl+Tab: slides in order, or recently used first",
         ("canvas", "slide_window")         => "Show the slide in the slide window, or close it",
@@ -1827,7 +1878,7 @@ mod tests {
         // user's choice by now.
         let up = upgrade_text(FORMAT_2, 2);
         assert!(up.contains("toggle_overlay = \"ctrl+shift+n\""));
-        assert!(up.contains("version = 21"));
+        assert!(up.contains("version = 22"));
 
         let new = add_missing_keys(&up);
         let cfg: HotkeysConfig = toml::from_str(&new).unwrap();
@@ -1836,7 +1887,7 @@ mod tests {
         assert_eq!(cfg.tool.pen, "q");
         // What was there stays as written, the new lines go at the end of
         // their section and new sections at the end of the file.
-        assert!(new.starts_with("# On-Screen Notes — hotkeys.toml\n\nversion = 21\n\n[global]\ntoggle_overlay = \"ctrl+shift+n\"\n"));
+        assert!(new.starts_with("# On-Screen Notes — hotkeys.toml\n\nversion = 22\n\n[global]\ntoggle_overlay = \"ctrl+shift+n\"\n"));
         assert!(new.contains("pencil = \"b\"\n# Added by an update; \"\" leaves an action unbound.\nmarker = \"m\" "));
         assert!(new.contains("pen = \"q\"  # mine\n"));
         assert!(new.contains("  # Filled / outlined rectangles and ellipses (the selected ones too)\n\n[canvas]\nundo = \"ctrl+z\"\n# Added"));
@@ -1873,7 +1924,7 @@ mod tests {
     fn format_3_files_gain_the_nudge_keys() {
         let old = "version = 3\n\n[canvas]\nprev_canvas = \"alt+a\"\nsend_back = \"\"\n\n[arrange]\nalign_left = \"ctrl+arrowleft\"\n";
         let new = add_missing_keys(&upgrade_text(old, 3));
-        assert!(new.starts_with("version = 21\n\n[canvas]\nprev_canvas = \"alt+a\"\nsend_back = \"\"\n# Added by an update"));
+        assert!(new.starts_with("version = 22\n\n[canvas]\nprev_canvas = \"alt+a\"\nsend_back = \"\"\n# Added by an update"));
         let cfg: HotkeysConfig = toml::from_str(&new).unwrap();
         assert_eq!(cfg.version, FORMAT);
         assert_eq!((cfg.canvas.prev_canvas.as_str(), cfg.canvas.send_back.as_str()), ("alt+a", ""));
@@ -2010,7 +2061,7 @@ mod tests {
         assert_eq!(
             new,
             "# On-Screen Notes — hotkeys.toml\n\n\
-             version = 21\n\n\
+             version = 22\n\n\
              [global]\n\
              toggle_overlay = \"ctrl+alt+shift+n\"\n\
              screenshot = \"F9\"\n\
@@ -2031,13 +2082,13 @@ mod tests {
     #[test]
     fn upgrade_without_a_global_section_records_the_format() {
         let new = upgrade_text("[canvas]\r\nundo = \"ctrl+z\"\r\n", 0);
-        assert_eq!(new, "version = 21\r\n\r\n[canvas]\r\nundo = \"ctrl+z\"\r\n");
+        assert_eq!(new, "version = 22\r\n\r\n[canvas]\r\nundo = \"ctrl+z\"\r\n");
         let cfg: HotkeysConfig = toml::from_str(&new).unwrap();
         assert_eq!(cfg.global.toggle_overlay, "ctrl+alt+shift+n");
 
         let new = upgrade_text("version = 1", 1);
-        assert_eq!(new, "version = 21");
-        assert_eq!(upgrade_text("", 0), "version = 21\n");
+        assert_eq!(new, "version = 22");
+        assert_eq!(upgrade_text("", 0), "version = 22\n");
     }
 
     /// The Fill tool is gone: a file from before 17 loses its key, so the
@@ -2046,13 +2097,40 @@ mod tests {
     fn format_16_files_lose_the_fill_key() {
         let old = "version = 16\n\n[tool]\npen = \"p\"\nfill = \"f\"  # Fill\nlaser = \"l\"\n";
         let up = upgrade_text(old, 16);
-        assert_eq!(up, "version = 21\n\n[tool]\npen = \"p\"\nlaser = \"l\"\n");
+        assert_eq!(up, "version = 22\n\n[tool]\npen = \"p\"\nlaser = \"l\"\n");
         let new = add_missing_keys(&up);
         assert!(new.contains("filled_shape = \"\""), "{new}");
         let cfg: HotkeysConfig = toml::from_str(&new).unwrap();
         assert_eq!(cfg.tool.laser, "l");
         // A file already at 17 keeps what it says.
-        assert_eq!(upgrade_text("version = 17\n[tool]\nfill = \"f\"\n", 17), "version = 21\n[tool]\nfill = \"f\"\n");
+        assert_eq!(upgrade_text("version = 17\n[tool]\nfill = \"f\"\n", 17), "version = 22\n[tool]\nfill = \"f\"\n");
+    }
+
+    /// Format 22: the new-slide key, unbound until then, gets its default
+    /// unless the user bound it, the notes on it and on the next-slide key
+    /// say what they do now, and the lock-all key comes in at its default.
+    #[test]
+    fn format_21_files_get_a_new_slide_key_and_lock_all() {
+        let pad = |n: usize| " ".repeat(n);
+        let old = format!(
+            "version = 21\n\n[canvas]\nnext_canvas = \"arrowright\"{}# Next slide (past the last: a new one)\n\
+             new_slide = \"\"{}# New slide after the last one\n",
+            pad(10),
+            pad(23),
+        );
+        let up = add_missing_keys(&upgrade_text(&old, 21));
+        assert!(up.contains(&format!("next_canvas = \"arrowright\"{}# Next slide (stops at the last; the new-slide key adds one)\n", pad(10))), "{up}");
+        assert!(up.contains(&format!("new_slide = \"ctrl+n\"{}# New slide after the active one\n", pad(17))), "{up}");
+        assert!(up.contains("lock_all_slides = \"ctrl+shift+r\""), "{up}");
+        let cfg: HotkeysConfig = toml::from_str(&up).unwrap();
+        assert_eq!(cfg.version, FORMAT);
+        assert_eq!((cfg.canvas.new_slide.as_str(), cfg.canvas.lock_all_slides.as_str()), ("ctrl+n", "ctrl+shift+r"));
+        // No note: the value alone changes.
+        assert_eq!(upgrade_text("version = 21\n[canvas]\nnew_slide = ''\n", 21), "version = 22\n[canvas]\nnew_slide = \"ctrl+n\"\n");
+        // A key the user chose stays.
+        assert_eq!(upgrade_text("version = 21\n[canvas]\nnew_slide = \"insert\"  # mine\n", 21), "version = 22\n[canvas]\nnew_slide = \"insert\"  # mine\n");
+        // Unbound again after the upgrade, it stays unbound.
+        assert_eq!(upgrade_text("version = 22\n[canvas]\nnew_slide = \"\"\n", 22), "version = 22\n[canvas]\nnew_slide = \"\"\n");
     }
 
     #[test]

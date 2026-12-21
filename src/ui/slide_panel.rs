@@ -124,7 +124,7 @@ pub fn show(ctx: &egui::Context, state: &mut SlidePanel, cfg: &mut AppConfig, to
                             *open = false;
                         }
                         let add = egui::Image::new(egui::include_image!("../../assets/icons/plus.svg"));
-                        if icon_btn(ui, add, "New slide after the last one", true, false) {
+                        if icon_btn(ui, add, "New slide after the one shown", true, false) {
                             action = Some(SlideAction::Add);
                         }
                         let last = egui::Image::new(egui::include_image!("../../assets/icons/arrow-down-to-line.svg"));

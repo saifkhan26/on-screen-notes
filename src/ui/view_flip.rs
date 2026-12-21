@@ -8,7 +8,7 @@
 //! mirroring twice: the pen and the mouse are mirrored on their way in
 //! (`ViewFlip::point`), so tools see the slide as it is, and what the
 //! canvas painted is mirrored on its way out (`mirror_layer`), egui's
-//! shapes here and the GPU ink in its own shader (`ink_gpu::set_view_flip`).
+//! shapes here, the GPU ink and the fade by themselves (`ink_gpu::set_view_flip`).
 //! What follows the real pointer (the size ring, the spotlight, the
 //! loupe) is drawn on its own layer and left alone.
 
@@ -62,7 +62,7 @@ impl ViewFlip {
 
 /// The shapes painted on `layer` from shape `from` on, mirrored as `flip`
 /// says about the middle of `rect`. Text becomes a mirrored mesh, as on
-/// a flipped canvas. Paint callbacks (the GPU ink) keep their place: they
+/// a flipped canvas. Paint callbacks (GPU ink, the fade) keep their place: they
 /// mirror themselves.
 pub fn mirror_layer(ctx: &egui::Context, layer: LayerId, from: usize, flip: ViewFlip, rect: Rect) {
     if !flip.any() {

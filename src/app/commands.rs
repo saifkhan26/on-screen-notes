@@ -109,10 +109,8 @@ impl OnScreenNotesApp {
                 self.config.ui_scale = to;
                 say(self, format!("UI size {:.0} %", to * 100.0));
             }
-            K::NewSlide => {
-                self.canvases.push_canvas(crate::canvas::canvas::Canvas::default());
-                say(self, format!("Slide {} added at the end", self.canvases.count()));
-            }
+            K::NewSlide => self.new_slide(),
+            K::LockAllSlides => self.toggle_lock_all(),
             K::ToggleSlidePanel => {
                 self.config.slide_panel_open = !self.config.slide_panel_open;
                 if self.config.slide_panel_open {

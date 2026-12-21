@@ -39,7 +39,10 @@ pub enum KeyAction {
     /// Background opacity 10 % up (+1) or down (−1).
     Background(i8),
     ResetBackground,
+    /// A new slide after the active one.
     NewSlide,
+    /// Lock every slide, or unlock them all.
+    LockAllSlides,
     ToggleSlidePanel,
     ToggleSlideOrder,
     SlideWindow,
@@ -183,6 +186,7 @@ pub fn collect(key: egui::Key, mods: egui::Modifiers, keys: &ParsedHotkeys, out:
         (c.resync_pureref, KeyAction::ResyncPureRef),
         (c.move_slide_down, KeyAction::MoveSlide(1)),
         (c.new_slide, KeyAction::NewSlide),
+        (c.lock_all_slides, KeyAction::LockAllSlides),
         (c.toggle_slide_panel, KeyAction::ToggleSlidePanel),
         (c.toggle_slide_order, KeyAction::ToggleSlideOrder),
         (c.slide_window, KeyAction::SlideWindow),

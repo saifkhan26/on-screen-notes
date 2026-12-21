@@ -763,7 +763,6 @@ fn help_sections(keys: &ParsedHotkeys) -> Vec<HelpSection> {
             ("Selection in slide window", a.open_in_window),
         ])),
         ("Panels & pins", bound(vec![
-            ("New slide",                c.new_slide),
             ("Move the slide up",        c.move_slide_up),
             ("Move the slide down",      c.move_slide_down),
             ("Fold / unfold slide panel", c.toggle_slide_panel),
@@ -867,12 +866,14 @@ fn fixed_help_sections(keys: &ParsedHotkeys) -> Vec<HelpSection> {
             ("Highlight by type",           s("funnel button")),
         ]),
         ("Slides", vec![
-            ("Previous / next (adds one at the end)", k2(c.prev_canvas, c.next_canvas)),
+            ("Previous / next",             k2(c.prev_canvas, c.next_canvas)),
+            ("New slide after this one",    k(c.new_slide)),
             ("Previous / next, wrapping",   k2(c.cycle_prev_slide, c.cycle_next_slide)),
             ("Next / previous window",      k2(c.next_window, c.prev_window)),
             ("First / last",                k2(c.first_slide, c.last_slide)),
             ("Name the slide",              k(c.rename_slide)),
             ("Lock / unlock",               k(c.lock_slide)),
+            ("Lock / unlock every slide",   k(c.lock_all_slides)),
             ("Resync from its PureRef board", c.resync_pureref.map_or_else(|| s("slide right-click"), |b| b.label())),
             ("Undo / redo",                 k2(c.undo, c.redo)),
             ("Delete the slide (asks first)", k(c.delete_canvas)),

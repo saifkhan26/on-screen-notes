@@ -273,7 +273,10 @@ impl OnScreenNotesApp {
                     // Canvas + layer navigation. On a locked slide the active
                     // layer moves too, for selecting, but is not saved.
                     if !nudged {
-                        interaction::react_canvas_nav(*key, mods, &mut self.canvases, keys, self.config.slide_tab_order);
+                        if interaction::react_canvas_nav(*key, mods, &mut self.canvases, keys, self.config.slide_tab_order) {
+                            let how = keys.canvas.new_slide.map_or_else(|| "the new-slide command".to_string(), |b| b.label());
+                            self.toast = Some((format!("Last slide — {how} adds a new one after it"), Instant::now()));
+                        }
                         interaction::react_layer_nav(*key, mods, &mut self.canvases, keys);
                     }
                     // Toggle floating UI chrome.
@@ -538,9 +541,7 @@ impl OnScreenNotesApp {
         match slides.action {
             Some(ui::slide_panel::SlideAction::GoTo(i)) => self.canvases.go_to(i),
             Some(ui::slide_panel::SlideAction::Rename(i, name)) => self.canvases.rename(i, &name),
-            Some(ui::slide_panel::SlideAction::Add) => {
-                self.canvases.push_canvas(crate::canvas::canvas::Canvas::default());
-            }
+            Some(ui::slide_panel::SlideAction::Add) => self.new_slide(),
             Some(ui::slide_panel::SlideAction::Move(from, to)) => self.move_slide(from, to),
             Some(ui::slide_panel::SlideAction::Resync(i)) => self.start_resync(i),
             // In the slide window's own panel: it shows that slide.
