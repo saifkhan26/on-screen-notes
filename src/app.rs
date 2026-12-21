@@ -35,6 +35,7 @@ mod view;
 mod slides;
 mod confirm;
 mod data_folder;
+mod compression;
 mod dup_check;
 #[cfg(test)]
 pub(crate) use dup_check::snapshot_bar as snapshot_dup_bar;
@@ -259,6 +260,15 @@ pub struct OnScreenNotesApp {
     /// Since when the slide-loading bar has had something to show, so a
     /// quick load does not flash it.
     progress_since: Option<Instant>,
+
+    /// When the app opened.
+    started_at: Instant,
+    /// The media folder's pictures being compressed (`compression`).
+    compressing: Option<compression::Compressing>,
+    /// The PNGs kept from compressing, as last counted.
+    originals: compression::Originals,
+    /// The run for pictures added since the last start has started.
+    compress_auto_done: bool,
 
 }
 
@@ -645,6 +655,10 @@ impl OnScreenNotesApp {
             clip_image: Default::default(),
             clip_text: None,
             progress_since: None,
+            started_at: Instant::now(),
+            compressing: None,
+            originals: Default::default(),
+            compress_auto_done: false,
         }
     }
 
@@ -786,6 +800,9 @@ impl eframe::App for OnScreenNotesApp {
         self.browser.stop();
         // A pad still open goes into its slide first.
         self.close_pad(false);
+        // A compression run stops after the files under way; any cut off
+        // are whole either way (`persistence::compress`).
+        self.stop_compress();
         // Shutdown path: block until every dirty canvas is on disk.
         // The background variant would race with process exit.
         self.canvases.save_all_blocking();

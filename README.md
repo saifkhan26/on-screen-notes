@@ -752,6 +752,33 @@ models stay in the system's cache folder; they can be downloaded again.
 `OSN_HOME` names a scratch folder to stand in for both the default data
 folder and that one, to try a move without your own slides.
 
+### Compressing pictures
+
+Settings → General → **Compress pictures** → **Compress…** (or *Compress
+the pictures* in the command palette) saves every PNG picture in the
+media folder again as **lossless WebP**, about 40 % smaller. Not one
+pixel changes: each picture is decoded again and compared with the PNG,
+pixel by pixel, before it takes the PNG's place, and anything that does
+not match stays PNG. It runs in the background (a bar under the toolbar
+shows how far it has got) and can be stopped and started again.
+
+- Nothing is written over in place. The WebP is written beside the PNG,
+  read back, and only then swapped in under the PNG's name in one step,
+  so a crash or a power cut leaves either picture whole. The file names
+  stay, so no slide file changes.
+- The **PNGs are kept** in `media-originals` beside the media folder (as
+  hard links, so keeping them costs no extra space at first). The space
+  comes free when you click **Originals → Delete…**; only a click on
+  *Delete originals* does it. **Put back** makes the pictures PNG again.
+- JPGs, GIFs, videos, 16-bit pictures and PNGs WebP would not shrink stay
+  as they are.
+- **Compress new pictures** (on after the first run) compresses the
+  pictures added since, at each start. Their PNGs go to the originals
+  too.
+- The app reads a picture by its contents, not its file type, so a
+  compressed file still named `.png` shows as before. Outside the app,
+  such a file is a WebP picture with a `.png` name.
+
 ---
 
 ## Videos & GIFs

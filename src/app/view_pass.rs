@@ -98,6 +98,14 @@ impl OnScreenNotesApp {
             let data_folder = if in_settings { self.data_folder_label() } else { None };
             let mut move_data = false;
             let hid_media = self.config.hide_media_files;
+            // The compression rows, and the originals counted (on a
+            // thread) only while they show.
+            let compress_rows = in_settings.then(|| {
+                let (status, running) = self.compress_status();
+                let kept = self.originals_count().map(|(n, b)| format!("{n} PNGs · {}", size_label(b)));
+                (status, running, kept)
+            });
+            let mut compress_action = None;
             // The slide window has no toolbar, only its bar's colours (see
             // `ui::slide_window::chrome`); every tool and action is the
             // keys', the palette's, the arrange bar's, as here.
@@ -121,7 +129,17 @@ impl OnScreenNotesApp {
                     (&mut self.config.shape_snap, &mut self.config.smart_guides, &mut self.config.keep_proportions),
                     (&mut self.config.beside_fit, &mut self.config.beside_side, &mut self.config.beside_wrap),
                     (&mut self.config.picture_search, picture_status.as_str(), &mut self.config.browser_link, browser_status.as_str(), &mut forget_browsers),
-                    (data_folder.as_deref().map(|d| (d, &mut move_data)), Some(&mut self.config.hide_media_files)),
+                    (
+                        data_folder.as_deref().map(|d| (d, &mut move_data)),
+                        Some(&mut self.config.hide_media_files),
+                        compress_rows.as_ref().map(|(status, running, kept)| ui::toolbar::Compression {
+                            status,
+                            running: *running,
+                            originals: kept.as_deref(),
+                            new_too: &mut self.config.compress_pictures,
+                            action: &mut compress_action,
+                        }),
+                    ),
                     &mut insert_media,
                     &mut quit,
                     &mut self.media_filter,
@@ -143,6 +161,13 @@ impl OnScreenNotesApp {
             }
             if move_data {
                 self.pick_data_folder();
+            }
+            match compress_action {
+                Some(ui::toolbar::CompressAction::Start) => self.request_compress(),
+                Some(ui::toolbar::CompressAction::Stop) => self.stop_compress(),
+                Some(ui::toolbar::CompressAction::DeleteOriginals) => self.request_delete_originals(),
+                Some(ui::toolbar::CompressAction::PutBack) => self.restore_originals(),
+                None => {}
             }
             if self.config.hide_media_files != hid_media {
                 // New files take the name it says from now on; the ones
@@ -407,6 +432,8 @@ impl OnScreenNotesApp {
             self.show_delete_confirm(ctx);
             self.show_edit_confirm(ctx);
             if self.ws.commands.is_open() {
+                // Counted on a thread now and then while the palette is up.
+                let originals = self.originals_count().is_some();
                 let picked = {
                     let cx = ui::command_palette::Context {
                         keys: &self.hotkeys_cfg,
@@ -426,6 +453,7 @@ impl OnScreenNotesApp {
                         slides: (0..self.canvases.count()).map(|i| self.canvases.name(i).to_string()).collect(),
                         active_slide: self.canvases.active_index(),
                         deleted_slides: self.canvases.deleted_count(),
+                        originals,
                         pad: self.ws.pad.is_open(),
                     };
                     let all = ui::command_palette::entries(&cx);

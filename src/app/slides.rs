@@ -279,6 +279,7 @@ impl OnScreenNotesApp {
                 (ready < all).then(|| (format!("Loading pictures · {ready} of {all}"), ready as f32 / all as f32))
             }
         };
+        let work = work.or_else(|| self.compress_work());
         match work {
             Some(_) => {
                 self.progress_since.get_or_insert_with(Instant::now);

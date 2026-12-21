@@ -288,6 +288,9 @@ impl OnScreenNotesApp {
             // Right after a slide was deleted, undo brings it back.
             C::Undo if self.canvases.undo_restores_slide() => self.restore_deleted_slide(),
             C::RestoreSlide => self.restore_deleted_slide(),
+            C::CompressPictures => self.request_compress(),
+            C::DeleteOriginals => self.request_delete_originals(),
+            C::PutBackOriginals => self.restore_originals(),
             C::Undo | C::Redo => {
                 if self.may_edit() {
                     if cmd == C::Undo { self.canvases.undo_active() } else { self.canvases.redo_active() }
