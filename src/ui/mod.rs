@@ -14,6 +14,7 @@ pub mod media_filter;
 pub mod overlay;
 pub mod picture_cache;
 pub mod slide_panel;
+pub mod slide_pick;
 pub mod slide_edit;
 pub mod slide_window;
 #[cfg(test)]

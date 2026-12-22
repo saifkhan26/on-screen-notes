@@ -403,7 +403,7 @@ pub(super) fn draw_shape(
                 pixmap.stroke_path(&path, &paint, &sk, t, None);
             }
         }
-        Shape::Ellipse { a, b, color, stroke_width, border, rotation, filled, .. } => {
+        Shape::Ellipse { a, b, color, stroke_width, border, rotation, filled, portal, .. } => {
             let cx = (a[0] + b[0]) * 0.5;
             let cy = (a[1] + b[1]) * 0.5;
             let rx = ((b[0] - a[0]) * 0.5).abs().max(1.0);
@@ -415,7 +415,12 @@ pub(super) fn draw_shape(
                 pb.push_oval(rect);
                 if let Some(path) = pb.finish() {
                     let paint = rgba_paint(*color);
-                    if *filled {
+                    // One that leads to another slide has a disc, as on
+                    // screen, but no words: there is no font here.
+                    if portal.is_some() {
+                        let disc = rgba_paint(crate::canvas::shape::PORTAL_DISC);
+                        pixmap.fill_path(&path, &disc, tiny_skia::FillRule::Winding, t, None);
+                    } else if *filled {
                         pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, t, None);
                     }
                     let mut sk = TsStroke { width: *stroke_width, ..TsStroke::default() };
@@ -449,44 +454,31 @@ pub(super) fn draw_shape(
                 }
             }
         }
-        Shape::Arrow { a, b, color, stroke_width, border, .. } => {
+        Shape::Arrow { b, color, stroke_width, border, .. } => {
             // 1) The shaft (dashed or solid).
-            match border {
-                BorderStyle::Solid => {
-                    draw_line(pixmap, *a, *b, *color, *stroke_width, t);
-                }
-                BorderStyle::DashedAnimated => {
-                    let mut pb = PathBuilder::new();
-                    pb.move_to(a[0], a[1]);
-                    pb.line_to(b[0], b[1]);
-                    if let Some(path) = pb.finish() {
-                        let paint = rgba_paint(*color);
-                        let mut sk = TsStroke { width: *stroke_width, line_cap: tiny_skia::LineCap::Round, ..TsStroke::default() };
-                        if let Some(d) = StrokeDash::new(vec![DASH_ON, DASH_OFF], dash_phase()) {
-                            sk.dash = Some(d);
-                        }
-                        pixmap.stroke_path(&path, &paint, &sk, t, None);
-                    }
-                }
+            let line = shape.arrow_line().unwrap_or_default();
+            let mut pb = PathBuilder::new();
+            for (i, p) in line.iter().enumerate() {
+                if i == 0 { pb.move_to(p[0], p[1]) } else { pb.line_to(p[0], p[1]) }
             }
-            // 2) Two arrowhead lines, each rotated ±25° from the shaft direction.
-            let dx = b[0] - a[0];
-            let dy = b[1] - a[1];
-            let len = (dx * dx + dy * dy).sqrt().max(1e-6);
-            let ux = dx / len;
-            let uy = dy / len;
-            let head_len = (stroke_width * 4.0).max(8.0);
-            // Rotate (ux,uy) by ±150° (i.e. 180° back, then ±30° splay).
-            let theta: f32 = 25.0_f32.to_radians();
-            let (s1, c1) = (theta.sin(), theta.cos());
-            // head1: rotate by +(180-25)°
-            let h1x = -(ux * c1 - uy * s1) * head_len;
-            let h1y = -(ux * s1 + uy * c1) * head_len;
-            // head2: rotate by -(180-25)°
-            let h2x = -(ux * c1 + uy * s1) * head_len;
-            let h2y = -(-ux * s1 + uy * c1) * head_len;
-            draw_line(pixmap, *b, [b[0] + h1x, b[1] + h1y], *color, *stroke_width, t);
-            draw_line(pixmap, *b, [b[0] + h2x, b[1] + h2y], *color, *stroke_width, t);
+            if let Some(path) = pb.finish() {
+                let dash = match border {
+                    BorderStyle::Solid => None,
+                    BorderStyle::DashedAnimated => StrokeDash::new(vec![DASH_ON, DASH_OFF], dash_phase()),
+                };
+                let sk = TsStroke {
+                    width: *stroke_width,
+                    line_cap: tiny_skia::LineCap::Round,
+                    line_join: tiny_skia::LineJoin::Round,
+                    dash,
+                    ..TsStroke::default()
+                };
+                pixmap.stroke_path(&path, &rgba_paint(*color), &sk, t, None);
+            }
+            // 2) The two arrowhead lines.
+            for h in crate::canvas::arrow::head_ends(&line, (stroke_width * 4.0).max(8.0)) {
+                draw_line(pixmap, *b, h, *color, *stroke_width, t);
+            }
         }
         Shape::Raster { pos, size, png, rotation, kind, media, picture, flip, paper, grain, .. } => {
             let t = turned(t, *rotation, pos[0] + size[0] * 0.5, pos[1] + size[1] * 0.5);

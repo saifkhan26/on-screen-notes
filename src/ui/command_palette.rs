@@ -45,6 +45,11 @@ pub enum Command {
     ToBack,
     DeleteSelection,
     ShapeSnap,
+    /// How arrows run: the next ones, and the selected ones.
+    ArrowRoute(crate::canvas::arrow::RouteKind),
+    /// Arrow ends attach to objects, or not.
+    ArrowSnap,
+    FollowArrows,
     KeepProportions,
     GoTo(usize),
     /// A new drawing pad (white paper) in the middle of the view.
@@ -83,6 +88,8 @@ pub struct Context<'a> {
     pub grouped: bool,
     /// The selection is inside a group: some of its members.
     pub inside_group: bool,
+    /// The selection is a circle that leads to another slide.
+    pub portal: bool,
     /// A pin is selected.
     pub pin: bool,
     /// The palette's colours.
@@ -145,6 +152,9 @@ pub fn entries(cx: &Context) -> Vec<Entry> {
         add("Delete the selection", s, c.delete_selection, C::DeleteSelection);
         add("Copy to a new slide", s, c.copy_to_new_slide, C::CopyToNewSlide);
         add("Move to slide…", s, a.move_to_slide, C::Key(K::MoveToSlide));
+        if cx.portal {
+            add("Go to the slide this circle leads to", s, a.go_to_linked, C::Key(K::GoToLinked));
+        }
         add("Pin to every slide / unpin", s, c.pin_selection, C::TogglePin);
         add("Bring to front", s, c.bring_front, C::ToFront);
         add("Send to back", s, c.send_back, C::ToBack);
@@ -157,7 +167,7 @@ pub fn entries(cx: &Context) -> Vec<Entry> {
         add("Dim the rest on / off (fade what is not selected)", s, a.dim_unselected, C::Key(K::DimUnselected));
         add("Tag the selection (find knows it by its tags)", s, a.tag, C::Key(K::Tag));
         for (dir, key) in crate::tools::hop::Dir::ALL.into_iter().zip(c.hop) {
-            add(&format!("Select the nearest object {}", dir.name()), s, key, C::Key(K::Hop(dir)));
+            add(&format!("Select the next object {}", dir.name()), s, key, C::Key(K::Hop(dir)));
         }
         if cx.inside_group {
             add("Step out to the whole group", s, c.step_out, C::Key(K::StepOut));
@@ -210,6 +220,11 @@ pub fn entries(cx: &Context) -> Vec<Entry> {
     add("Clear the active layer", e, c.clear_layer, C::ClearLayer);
     add("Text in a box on / off", e, tb.text_box, C::Key(K::TextBox));
     add("Shape snap on / off", e, None, C::ShapeSnap);
+    for kind in crate::canvas::arrow::RouteKind::ALL {
+        add(&format!("Arrows: {}", kind.name().to_lowercase()), e, None, C::ArrowRoute(kind));
+    }
+    add("Arrows attach to objects on / off", e, None, C::ArrowSnap);
+    add("Arrow keys follow arrows on / off", e, None, C::FollowArrows);
     add("Keep proportions on / off (resizing)", e, None, C::KeepProportions);
     add("Insert a picture, video, GIF or PureRef board", e, tb.insert_media, C::Key(K::InsertMedia));
     add("New drawing pad (paper to draw on with the pen, pencil, marker and airbrush)", e, None, C::NewPad);
@@ -510,7 +525,7 @@ mod tests {
     }
 
     fn context<'a>(keys: &'a ParsedHotkeys, selected: usize, palette: &'a [[u8; 4]]) -> Context<'a> {
-        Context { keys, selected, picture: false, grouped: false, inside_group: false, pin: false, palette, slides: vec!["".into(), "Intro".into()], active_slide: 0, deleted_slides: 0, originals: false, pad: true }
+        Context { keys, selected, picture: false, grouped: false, inside_group: false, portal: false, pin: false, palette, slides: vec!["".into(), "Intro".into()], active_slide: 0, deleted_slides: 0, originals: false, pad: true }
     }
 
     #[test]

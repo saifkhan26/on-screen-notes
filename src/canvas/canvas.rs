@@ -16,12 +16,14 @@ use crate::canvas::shape::{RasterKind, Shape};
 use crate::canvas::stroke::Stroke;
 use serde::{Deserialize, Serialize};
 
+mod arrows;
 mod erase;
 mod history;
 mod layer;
 mod layers;
 mod objects;
 
+pub use arrows::*;
 pub(crate) use erase::*;
 use history::*;
 pub use layer::*;
@@ -89,7 +91,20 @@ pub struct Canvas {
     /// deleted. Not saved.
     #[serde(skip)]
     pub landing: crate::tools::beside::Landing,
+
+    /// The slide's `edit_stamp` when its arrows were last brought in
+    /// line with what they hold on to (`settle_arrows`). Not saved.
+    #[serde(skip)]
+    pub(crate) settled: Option<EditStamp>,
+
+    /// The circles on the slide that join it to others, as of `settled`.
+    /// Not saved.
+    #[serde(skip)]
+    pub(crate) portals: Vec<super::portal::PortalSpot>,
 }
+
+/// See `Canvas::edit_stamp`.
+pub type EditStamp = (usize, usize, usize, Vec<(usize, usize, u64)>);
 
 /// One reversible action. The `usize` is always the layer index the
 /// action targeted, so undo/redo replays into the right layer even if
@@ -180,6 +195,11 @@ pub enum UndoEntry {
     /// canvas's own `undo` undoes just the edit. Not saved, like the rest
     /// of the history: pin places live in `pins.ron`.
     Pins(Option<Box<UndoEntry>>, Box<crate::canvas::pins::PinChange>),
+    /// Several edits undone and redone as one, in the order they were
+    /// made: attaching an arrow gives the object an id, deleting an
+    /// object takes arrows on other layers with it. Never holds a
+    /// `PlatePromoted`, which would carry on into the steps before.
+    Steps(Vec<UndoEntry>),
 }
 
 impl Default for Canvas {
@@ -197,6 +217,8 @@ impl Default for Canvas {
             // A freshly created canvas has no file behind it yet.
             dirty: true,
             landing: Default::default(),
+            settled: None,
+            portals: Vec::new(),
         }
     }
 }
@@ -299,7 +321,7 @@ impl Canvas {
     /// Changes whenever the slide's saved content does: the undo and
     /// redo history, the active layer, and each layer's object counts
     /// and edit `rev`. See `CanvasManager::edit_active`.
-    pub fn edit_stamp(&self) -> (usize, usize, usize, Vec<(usize, usize, u64)>) {
+    pub fn edit_stamp(&self) -> EditStamp {
         (
             self.undo_log.len(),
             self.redo_log.len(),
@@ -331,6 +353,7 @@ impl Canvas {
             // still needs them.
             match entry {
                 UndoEntry::Pins(inner, _) => entries.extend(inner.as_deref()),
+                UndoEntry::Steps(steps) => entries.extend(steps),
                 UndoEntry::ShapeErased(_, _, s) => add(s),
                 UndoEntry::Cleared(_, _, shapes) => shapes.iter().for_each(&mut add),
                 UndoEntry::ShapeReplaced(_, _, old, new) => {
@@ -415,8 +438,8 @@ mod layer_xform_tests {
     #[test]
     fn boxing_labels_is_one_undo_step_and_skips_other_shapes() {
         let mut c = Canvas::default();
-        c.add_shape(Shape::Text { pos: [0.0, 0.0], content: "a".into(), font_size: 20.0, color: [255; 4], rotation: 0.0, pin: 0, background: None, group: 0, tags: Vec::new(), turn: 0.0, link: 0, page: String::new() });
-        c.add_shape(Shape::Rect { a: [0.0, 0.0], b: [5.0, 5.0], color: [0; 4], stroke_width: 1.0, border: crate::canvas::shape::BorderStyle::Solid, filled: false, rotation: 0.0, pin: 0, group: 0, tags: Vec::new(), turn: 0.0 });
+        c.add_shape(Shape::Text { pos: [0.0, 0.0], content: "a".into(), font_size: 20.0, color: [255; 4], rotation: 0.0, pin: 0, background: None, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0, link: 0, page: String::new() });
+        c.add_shape(Shape::Rect { a: [0.0, 0.0], b: [5.0, 5.0], color: [0; 4], stroke_width: 1.0, border: crate::canvas::shape::BorderStyle::Solid, filled: false, rotation: 0.0, pin: 0, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0 });
         let steps = c.undo_log.len();
         assert!(c.set_text_box(0, &[0, 1], true));
         assert_eq!(c.undo_log.len(), steps + 1);
@@ -432,9 +455,9 @@ mod layer_xform_tests {
     fn filling_shapes_makes_their_border_solid() {
         use crate::canvas::shape::BorderStyle;
         let mut c = Canvas::default();
-        let rect = |border| Shape::Rect { a: [0.0, 0.0], b: [5.0, 5.0], color: [0; 4], stroke_width: 1.0, border, filled: false, rotation: 0.0, pin: 0, group: 0, tags: Vec::new(), turn: 0.0 };
+        let rect = |border| Shape::Rect { a: [0.0, 0.0], b: [5.0, 5.0], color: [0; 4], stroke_width: 1.0, border, filled: false, rotation: 0.0, pin: 0, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0 };
         c.add_shape(rect(BorderStyle::DashedAnimated));
-        c.add_shape(Shape::Line { a: [0.0, 0.0], b: [5.0, 5.0], color: [0; 4], stroke_width: 1.0, border: BorderStyle::DashedAnimated, pin: 0, group: 0, tags: Vec::new(), turn: 0.0 });
+        c.add_shape(Shape::Line { a: [0.0, 0.0], b: [5.0, 5.0], color: [0; 4], stroke_width: 1.0, border: BorderStyle::DashedAnimated, pin: 0, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0 });
         let steps = c.undo_log.len();
         assert!(c.set_filled(0, &[0, 1], true));
         assert_eq!(c.undo_log.len(), steps + 1);
@@ -536,6 +559,7 @@ mod object_edit_tests {
             group: 0,
             tags: Vec::new(),
             turn: 0.0,
+            anchor: 0,
             link: 0,
             paper: None,
             grain: None,
@@ -689,6 +713,7 @@ mod object_edit_tests {
             group: 0,
             tags: Vec::new(),
             turn: 0.0,
+            anchor: 0,
         });
         c.transform_objects(0, &[], &[0], &Affine::rotate_about([20.0, 10.0], 0.5));
         c.restyle_objects(0, &[], &[0], Some([9, 9, 9, 255]), None, false);
@@ -764,6 +789,7 @@ mod object_edit_tests {
             group: 0,
             tags: Vec::new(),
             turn: 0.0,
+            anchor: 0,
         };
         c.add_shape(line(1.0));
         c.add_shape(line(2.0));

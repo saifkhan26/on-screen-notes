@@ -221,6 +221,7 @@ impl OnScreenNotesApp {
             group: 0,
             tags: Vec::new(),
             turn: 0.0,
+            anchor: 0,
             link: 0,
             paper: Some(self.config.pad_paper),
             grain: self.config.pad_grain_on.then_some(self.config.pad_grain),

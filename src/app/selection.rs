@@ -35,7 +35,9 @@ impl OnScreenNotesApp {
     ) {
         if strokes.is_empty() && shapes.is_empty() { return; }
         // Copies of grouped objects make groups of their own.
+        let portals: Vec<Option<u64>> = shapes.iter().map(|s| s.portal().map(|p| p.id)).collect();
         crate::canvas::canvas::regroup_copies(&mut strokes, &mut shapes);
+        self.canvases.relink_pasted(&mut shapes, &portals);
         // Copies are in no pin: a pin shows its own objects only.
         for s in &mut strokes {
             s.translate(offset);
@@ -123,13 +125,20 @@ impl OnScreenNotesApp {
         li
     }
 
-    /// Select the nearest group or object `dir` of the selection; inside
-    /// a group, its nearest member (`tools::hop`). Brought on screen.
+    /// Select what an arrow joins the selection to that way
+    /// (`config.follow_arrows`), else the nearest group or object `dir` of
+    /// it; inside a group, its nearest member (`tools::hop`). Brought on
+    /// screen.
     pub(super) fn hop_selection(&mut self, dir: crate::tools::hop::Dir, ctx: &egui::Context) {
+        let follows = self.config.follow_arrows;
+        if follows && self.follow_arrow(dir, ctx) {
+            return;
+        }
         let c = self.canvases.active();
         let Some(layer) = c.layers.get(c.active_layer) else { return };
         let sel = &self.ws.tool.select.sel;
-        match crate::tools::hop::hop(layer, sel, dir) {
+        let next = if follows { crate::tools::hop::hop_past_arrows(layer, sel, dir) } else { crate::tools::hop::hop(layer, sel, dir) };
+        match next {
             Some(next) => self.take_hopped(next, ctx),
             None => {
                 let within = if crate::tools::hop::inside_group(layer, sel).is_some() { " in this group" } else { "" };
@@ -172,13 +181,17 @@ impl OnScreenNotesApp {
         }
     }
 
-    /// `sel` (on the active layer) is the Select tool's selection now,
-    /// glided on screen if it is not.
-    fn take_hopped(&mut self, sel: crate::canvas::hit::Selection, ctx: &egui::Context) {
+    /// `sel` (on the active layer) is the Select tool's selection now.
+    pub(super) fn select_only(&mut self, sel: crate::canvas::hit::Selection) {
         self.ws.tool.kind = crate::tools::ToolKind::Select;
         self.ws.tool.select.gesture = None;
         self.ws.tool.select.sel = sel;
         self.ws.tool.select.rebind(self.canvases.active_index(), self.canvases.active());
+    }
+
+    /// `select_only`, glided on screen if it is not.
+    pub(super) fn take_hopped(&mut self, sel: crate::canvas::hit::Selection, ctx: &egui::Context) {
+        self.select_only(sel);
         if let Some(b) = self.selection_bounds() {
             self.bring_into_view(b, ctx);
         }
@@ -460,7 +473,33 @@ impl OnScreenNotesApp {
         }
         let c = self.canvases.active();
         let Some(layer) = c.layers.get(c.active_layer) else { return Vec::new() };
-        self.ws.tool.select.sel.shapes.iter().copied().filter(|&i| matches!(layer.shapes.get(i), Some(Shape::Rect { .. } | Shape::Ellipse { .. }))).collect()
+        self.ws.tool.select.sel.shapes.iter().copied().filter(|&i| matches!(layer.shapes.get(i), Some(Shape::Rect { .. } | Shape::Ellipse { portal: None, .. }))).collect()
+    }
+
+    /// The selected arrows, with the Select tool.
+    fn selected_arrows(&self) -> Vec<usize> {
+        if self.ws.tool.kind != crate::tools::ToolKind::Select {
+            return Vec::new();
+        }
+        let c = self.canvases.active();
+        let Some(layer) = c.layers.get(c.active_layer) else { return Vec::new() };
+        self.ws.tool.select.sel.shapes.iter().copied().filter(|&i| matches!(layer.shapes.get(i), Some(Shape::Arrow { .. }))).collect()
+    }
+
+    /// The selected arrows as the toolbar's buttons for them want them.
+    pub(super) fn arrow_row(&self) -> crate::ui::toolbar::ArrowRow {
+        let arrows = self.selected_arrows();
+        let c = self.canvases.active();
+        let mut kinds = arrows.iter().map(|&i| c.layers[c.active_layer].shapes[i].route().map_or(Default::default(), |r| r.kind));
+        let shared = kinds.next().filter(|first| kinds.all(|k| k == *first));
+        crate::ui::toolbar::ArrowRow { selected: !arrows.is_empty(), shared, picked: None }
+    }
+
+    /// Make the selected arrows run as `kind` says.
+    pub(super) fn apply_route_to_selection(&mut self, kind: crate::canvas::arrow::RouteKind) {
+        let arrows = self.selected_arrows();
+        if arrows.is_empty() || !self.may_edit() { return; }
+        self.canvases.edit_active(|c| c.set_route_kind(c.active_layer, &arrows, kind));
     }
 
     /// The filled-shape switch was flipped: the selected rectangles and

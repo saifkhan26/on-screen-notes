@@ -52,8 +52,14 @@ impl Canvas {
     /// `move_layer_by`): every other subsystem assumes one canvas-local
     /// space.
     pub fn transform_objects(&mut self, li: usize, strokes: &[usize], shapes: &[usize], m: &Affine) {
-        if m.is_identity() { return; }
-        self.edit_objects(li, strokes, shapes, |_, s| s.apply_affine(m), |_, s| s.apply_affine(m));
+        if m.is_identity() || (strokes.is_empty() && self.all_held(li, shapes)) { return; }
+        let spot = self.mirrored_spots(li, strokes, shapes, m);
+        self.edit_objects(li, strokes, shapes, |_, s| s.apply_affine(m), |_, s| {
+            s.apply_affine(m);
+            if let Some(r) = s.route_mut() {
+                (r.from, r.to) = (r.from.map(&spot), r.to.map(&spot));
+            }
+        });
     }
 
     /// Shift each chosen object by its own offset, all in one undo step
@@ -186,6 +192,7 @@ impl Canvas {
             .filter(|&i| {
                 matches!(layer.shapes.get(i), Some(Shape::Rect { filled, border, .. } | Shape::Ellipse { filled, border, .. })
                     if *filled != on || on && *border != BorderStyle::Solid)
+                    && layer.shapes[i].portal().is_none()
             })
             .collect();
         let fill = |_: usize, s: &mut Shape| {
@@ -240,7 +247,7 @@ impl Canvas {
     /// held key goes back in one Ctrl+Z. Returns false when nothing
     /// moved.
     pub fn nudge_objects(&mut self, li: usize, strokes: &[usize], shapes: &[usize], d: [f32; 2], merge_into_last: bool) -> bool {
-        if d == [0.0, 0.0] {
+        if d == [0.0, 0.0] || (strokes.is_empty() && self.all_held(li, shapes)) {
             return false;
         }
         if merge_into_last && self.edit_into_last(li, strokes, shapes, |s| s.translate(d), |s| s.translate(d)) {
@@ -289,8 +296,29 @@ impl Canvas {
         true
     }
 
-    /// Remove the chosen objects in one undo step.
+    /// Remove the chosen objects, and the arrows attached to them on any
+    /// layer, in one undo step.
     pub fn delete_objects(&mut self, li: usize, strokes: &[usize], shapes: &[usize]) {
+        let arrows = self.arrows_on(li, strokes, shapes);
+        if arrows.is_empty() {
+            return self.remove_objects(li, strokes, shapes);
+        }
+        self.one_step(|c| {
+            let mut own = shapes.to_vec();
+            for (l, on) in arrows {
+                if l == li {
+                    own.extend(on);
+                } else {
+                    c.remove_objects(l, &[], &on);
+                }
+            }
+            own.sort_unstable();
+            own.dedup();
+            c.remove_objects(li, strokes, &own);
+        });
+    }
+
+    fn remove_objects(&mut self, li: usize, strokes: &[usize], shapes: &[usize]) {
         let Some(layer) = self.layers.get_mut(li) else { return };
         let removed_strokes = remove_at(&mut layer.strokes, strokes);
         let removed_shapes = remove_at(&mut layer.shapes, shapes);

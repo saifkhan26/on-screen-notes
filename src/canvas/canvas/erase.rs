@@ -173,6 +173,10 @@ pub(super) fn split_stroke_outside_polygon(stroke: &Stroke, polygon: &[[f32; 2]]
         }
     }
     flush(&mut out, &mut current, stroke);
+    // Arrows stay on the biggest piece left.
+    if let Some(s) = out.iter_mut().max_by_key(|s| s.samples.len()) {
+        s.anchor = stroke.anchor;
+    }
     out
 }
 
@@ -300,6 +304,8 @@ pub(super) fn raster_partial_erase(shape: &Shape, polygon: &[[f32; 2]]) -> Raste
         group: 0,
         tags: Vec::new(),
         turn: 0.0,
+        // Arrows stay on it too.
+        anchor: shape.anchor(),
         link: 0,
         paper: None,
         grain: None,

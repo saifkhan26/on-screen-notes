@@ -13,6 +13,14 @@ pub(super) struct FindFlash {
     since: Instant,
 }
 
+impl FindFlash {
+    /// On shape `shape` of a slide's layer, from now.
+    pub(super) fn on_shape(slide: usize, layer: usize, shape: usize) -> Self {
+        let found = Found::Tagged { strokes: Vec::new(), shapes: vec![shape], what: String::new() };
+        FindFlash { slide, layer, found, since: Instant::now() }
+    }
+}
+
 /// The tags linked to the one `query` is (`#tag`, alone) as the same
 /// artist, folded; none for any other query.
 fn linked_tags(query: &str, groups: &[Vec<String>]) -> Vec<String> {

@@ -25,6 +25,8 @@ pub enum KeyAction {
     DimUnselected,
     /// Open "Move to slide…".
     MoveToSlide,
+    /// Go to the slide the selected circle leads to.
+    GoToLinked,
     /// Pick the palette's colour at this index.
     Colour(usize),
     /// Pen size (or the spotlight's) one wheel notch up (+1) or down (−1).
@@ -102,7 +104,7 @@ pub enum KeyAction {
     Find,
     /// Select everything on the active layer.
     SelectAll,
-    /// Select the nearest object that way of the selection.
+    /// Select the next object that way of the selection.
     Hop(crate::tools::hop::Dir),
     /// Select what is mid-view, or step inside the selected group.
     StepIn,
@@ -137,6 +139,7 @@ pub fn collect(key: egui::Key, mods: egui::Modifiers, keys: &ParsedHotkeys, out:
         (a.match_shortest_height, KeyAction::Match(Match::ShortestHeight)),
         (a.match_tallest_height, KeyAction::Match(Match::TallestHeight)),
         (a.move_to_slide, KeyAction::MoveToSlide),
+        (a.go_to_linked, KeyAction::GoToLinked),
         (a.flip_horizontal, KeyAction::Flip(false)),
         (a.flip_vertical, KeyAction::Flip(true)),
         (a.rotate_left, KeyAction::Rotate(false)),

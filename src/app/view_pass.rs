@@ -81,6 +81,9 @@ impl OnScreenNotesApp {
             let text_selected = !self.selected_text().is_empty();
             let prev_fill = (self.ws.tool.fill_shapes, self.ws.tool.border_style);
             let shapes_selected = !self.selected_fillable().is_empty();
+            let mut arrow_row = self.arrow_row();
+            self.ws.tool.route_kind = self.config.arrow_route;
+            self.ws.tool.select.arrow_snap = self.config.arrow_snap;
             let mut insert_media = false;
             let mut quit = false;
             let mut select_filtered = false;
@@ -126,7 +129,7 @@ impl OnScreenNotesApp {
                     &mut self.config.ui_scale,
                     &mut self.config.accent,
                     &mut self.config.fit_on_slide_change,
-                    (&mut self.config.shape_snap, &mut self.config.smart_guides, &mut self.config.keep_proportions),
+                    (&mut self.config.shape_snap, &mut self.config.smart_guides, &mut self.config.keep_proportions, &mut self.config.follow_arrows),
                     (&mut self.config.beside_fit, &mut self.config.beside_side, &mut self.config.beside_wrap),
                     (&mut self.config.picture_search, picture_status.as_str(), &mut self.config.browser_link, browser_status.as_str(), &mut forget_browsers),
                     (
@@ -148,6 +151,7 @@ impl OnScreenNotesApp {
                     has_pins.then_some(&mut pins_hidden),
                     text_selected,
                     shapes_selected,
+                    &mut arrow_row,
                     &self.hotkeys_cfg,
                     pad_open.then_some(&mut self.config.pad_brush_grain),
                 )
@@ -187,6 +191,11 @@ impl OnScreenNotesApp {
             self.ws.tool.shape_snap = self.config.shape_snap;
             self.ws.tool.select.guides_on = self.config.smart_guides;
             self.ws.tool.select.keep_proportions = self.config.keep_proportions;
+            self.config.arrow_route = self.ws.tool.route_kind;
+            self.config.arrow_snap = self.ws.tool.select.arrow_snap;
+            if let Some(kind) = arrow_row.picked {
+                self.apply_route_to_selection(kind);
+            }
             if self.ws.tool.text_box != prev_text_box {
                 self.apply_text_box_to_selection();
             }
@@ -232,6 +241,7 @@ impl OnScreenNotesApp {
                 let pin_local = if pinned { self.selection_pin_local() } else { None };
                 let grouped = self.selection_grouped();
                 let open_move = std::mem::take(&mut self.ws.move_picker_pending);
+                let leads_to = self.selected_portal().and_then(|p| p.link.slide_label());
                 self.fill_likely_tags(ctx);
                 let from_post = self.post_tag_offers();
                 let pictures = self.selection_has_pictures();
@@ -269,6 +279,7 @@ impl OnScreenNotesApp {
                     &from_post,
                     pictures,
                     page.as_deref(),
+                    leads_to.as_deref(),
                     &mut self.ws.tag_edit,
                 ) {
                     Some(BarAction::OpenPage(page)) => self.open_page(&page),
@@ -277,6 +288,11 @@ impl OnScreenNotesApp {
                     Some(BarAction::Match(m)) => self.match_selection_size(m),
                     Some(BarAction::CopyToNewSlide) => self.copy_selection_to_new_slide(),
                     Some(BarAction::MoveToSlide(to)) => self.move_selection_to(to),
+                    Some(BarAction::GoToLinked) => {
+                        if let Some(id) = self.selected_portal().map(|p| p.id) {
+                            self.follow_portal(id, ctx);
+                        }
+                    }
                     Some(BarAction::TogglePin) => self.toggle_pin_selection(),
                     Some(BarAction::PinScope(local)) => self.set_selection_pin_local(local),
                     Some(BarAction::Flip(vertical)) => self.flip_selection(vertical),
@@ -367,6 +383,8 @@ impl OnScreenNotesApp {
             let flip_from = ctx.graphics(|g| g.get(egui::LayerId::background()).map_or(0, |l| l.next_idx().0));
             drop(t_pre);
             let t_overlay = crate::perf::part(if in_win { "w.overlay" } else { "m.overlay" });
+            self.canvases.settle_arrows();
+            self.lead_arrow(ctx);
             let canvas_rect = ui::overlay::show(
                 ctx,
                 &mut self.overlay_cache,
@@ -431,6 +449,7 @@ impl OnScreenNotesApp {
             self.apply_media_out(media_out);
             self.show_delete_confirm(ctx);
             self.show_edit_confirm(ctx);
+            self.show_slide_pick(ctx, canvas_rect);
             if self.ws.commands.is_open() {
                 // Counted on a thread now and then while the palette is up.
                 let originals = self.originals_count().is_some();
@@ -448,6 +467,7 @@ impl OnScreenNotesApp {
                             let c = self.canvases.active();
                             c.layers.get(c.active_layer).is_some_and(|l| crate::tools::hop::inside_group(l, &self.ws.tool.select.sel).is_some())
                         },
+                        portal: self.selected_portal().is_some(),
                         pin: !self.ws.pin_tool.selected.is_empty() && self.ws.tool.kind == crate::tools::ToolKind::Select,
                         palette: &self.config.palette,
                         slides: (0..self.canvases.count()).map(|i| self.canvases.name(i).to_string()).collect(),
@@ -545,6 +565,12 @@ impl OnScreenNotesApp {
             // shapes only.
             if self.ws.tool.fill_shapes != prev_fill.0 && self.ws.tool.border_style == prev_fill.1 {
                 self.apply_fill_to_selection();
+            }
+            // The Arrow tool's key pressed again. The slide window has no
+            // toolbar to see it on, so say it.
+            if self.ws.tool.route_kind != self.config.arrow_route {
+                self.config.arrow_route = self.ws.tool.route_kind;
+                self.toast = Some((format!("Arrows: {}", self.config.arrow_route.name().to_lowercase()), Instant::now()));
             }
             // A pad's brush picked by its key with no pad open.
             if let Some(style) = self.ws.tool.pad_only_brush.take() {

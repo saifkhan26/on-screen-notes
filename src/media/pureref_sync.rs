@@ -398,6 +398,7 @@ fn with_shown(item: &BoardItem, shown: Shown, link: &BoardLink, group: u64, id: 
         group,
         tags: item.tags().to_vec(),
         turn: 0.0,
+        anchor: 0,
         link: id,
         paper: None,
         grain: None,

@@ -5,7 +5,10 @@
 //! points. This makes shapes cheap to store and easy to manipulate.
 
 use crate::canvas::affine::Affine;
+use crate::canvas::arrow::ArrowRoute;
+use crate::canvas::portal::Portal;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// How the outline of a Rect or Ellipse is rendered.
@@ -45,6 +48,7 @@ fn is_false(v: &bool) -> bool { !*v }
 pub(crate) fn is_unpinned(v: &u64) -> bool { *v == 0 }
 pub(crate) fn is_ungrouped(v: &u64) -> bool { *v == 0 }
 pub(crate) fn is_unlinked(v: &u64) -> bool { *v == 0 }
+pub(crate) fn is_unanchored(v: &u64) -> bool { *v == 0 }
 
 #[cfg(test)]
 pub(crate) mod tests_support {
@@ -52,7 +56,7 @@ pub(crate) mod tests_support {
 
     /// A plain unrotated rectangle from `a` to `b`.
     pub(crate) fn rect(a: [f32; 2], b: [f32; 2]) -> Shape {
-        Shape::Rect { a, b, color: [0; 4], stroke_width: 2.0, border: BorderStyle::Solid, filled: false, rotation: 0.0, pin: 0, group: 0, tags: Vec::new(), turn: 0.0 }
+        Shape::Rect { a, b, color: [0; 4], stroke_width: 2.0, border: BorderStyle::Solid, filled: false, rotation: 0.0, pin: 0, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0 }
     }
 }
 
@@ -391,6 +395,9 @@ pub fn text_box_pad(font_size: f32) -> [f32; 2] {
     [font_size * 0.35, font_size * 0.18]
 }
 
+/// The disc of a circle that leads to another slide: the UI's dark glass.
+pub const PORTAL_DISC: [u8; 4] = [20, 20, 21, 245];
+
 /// Box colour that keeps text of colour `text` readable: a dark box
 /// behind light text, a light one behind dark text.
 pub fn auto_text_box(text: [u8; 4]) -> [u8; 4] {
@@ -443,6 +450,12 @@ pub enum Shape {
         /// Like `rotation`, a zero is not written.
         #[serde(default, skip_serializing_if = "is_zero")]
         turn: f32,
+        /// What arrows attached to this object know it by
+        /// (`arrow::Bind::obj`), or 0 while none is. Set the first
+        /// time one is attached (`Canvas::add_arrow`); a zero is not
+        /// written.
+        #[serde(default, skip_serializing_if = "is_unanchored")]
+        anchor: u64,
     },
     /// Ellipse defined by its bounding rectangle (corners `a` and `b`).
     Ellipse {
@@ -478,6 +491,13 @@ pub enum Shape {
         /// Like `rotation`, a zero is not written.
         #[serde(default, skip_serializing_if = "is_zero")]
         turn: f32,
+        /// Same as `Rect::anchor`.
+        #[serde(default, skip_serializing_if = "is_unanchored")]
+        anchor: u64,
+        /// One of a pair of circles that join two slides, or `None` for a
+        /// plain ellipse, which is saved as ellipses always were.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        portal: Option<Box<Portal>>,
     },
     /// Straight line from `a` to `b`.
     Line {
@@ -509,6 +529,9 @@ pub enum Shape {
         /// Like `rotation`, a zero is not written.
         #[serde(default, skip_serializing_if = "is_zero")]
         turn: f32,
+        /// Same as `Rect::anchor`.
+        #[serde(default, skip_serializing_if = "is_unanchored")]
+        anchor: u64,
     },
     /// Arrow from `a` to `b`. Arrowhead is drawn at `b`. Only the
     /// shaft honours `border`; the head stays solid so the
@@ -538,6 +561,16 @@ pub enum Shape {
         /// Like `rotation`, a zero is not written.
         #[serde(default, skip_serializing_if = "is_zero")]
         turn: f32,
+        /// Same as `Rect::anchor`.
+        #[serde(default, skip_serializing_if = "is_unanchored")]
+        anchor: u64,
+        /// What the arrow is attached to and how it runs there
+        /// (`canvas::arrow`). `None` for a plain straight arrow that
+        /// holds on to nothing, and not written then, so it keeps its
+        /// old on-disk form. A build from before this field shows the
+        /// arrow straight from `a` to `b`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route: Option<Box<ArrowRoute>>,
     },
     /// Free-floating text label anchored at `pos` (top-left of the
     /// first line's baseline box). Lines are split on `\n`. Rendered
@@ -574,6 +607,9 @@ pub enum Shape {
         /// Like `rotation`, a zero is not written.
         #[serde(default, skip_serializing_if = "is_zero")]
         turn: f32,
+        /// Same as `Rect::anchor`.
+        #[serde(default, skip_serializing_if = "is_unanchored")]
+        anchor: u64,
         /// Colour of the rounded box drawn behind the text, if it has
         /// one (`text_box_pad` around it). Not written when unset, so a
         /// plain label keeps its old on-disk form.
@@ -654,6 +690,9 @@ pub enum Shape {
         /// Like `rotation`, a zero is not written.
         #[serde(default, skip_serializing_if = "is_zero")]
         turn: f32,
+        /// Same as `Rect::anchor`.
+        #[serde(default, skip_serializing_if = "is_unanchored")]
+        anchor: u64,
         /// Same as `Text::link`.
         #[serde(default, skip_serializing_if = "is_unlinked")]
         link: u64,
@@ -794,6 +833,79 @@ impl Shape {
         }
     }
 
+    /// The id arrows attached to this shape know it by; 0 when none is.
+    pub fn anchor(&self) -> u64 {
+        match self {
+            Shape::Rect    { anchor, .. }
+            | Shape::Ellipse { anchor, .. }
+            | Shape::Line    { anchor, .. }
+            | Shape::Arrow   { anchor, .. }
+            | Shape::Text    { anchor, .. }
+            | Shape::Raster  { anchor, .. } => *anchor,
+        }
+    }
+
+    pub fn set_anchor(&mut self, id: u64) {
+        match self {
+            Shape::Rect    { anchor, .. }
+            | Shape::Ellipse { anchor, .. }
+            | Shape::Line    { anchor, .. }
+            | Shape::Arrow   { anchor, .. }
+            | Shape::Text    { anchor, .. }
+            | Shape::Raster  { anchor, .. } => *anchor = id,
+        }
+    }
+
+    /// What an arrow is attached to and how it runs; `None` for a plain
+    /// straight arrow and every other shape.
+    pub fn route(&self) -> Option<&ArrowRoute> {
+        match self {
+            Shape::Arrow { route, .. } => route.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn route_mut(&mut self) -> Option<&mut ArrowRoute> {
+        match self {
+            Shape::Arrow { route, .. } => route.as_deref_mut(),
+            _ => None,
+        }
+    }
+
+    /// What joins this circle to one on another slide; `None` for every
+    /// other shape.
+    pub fn portal(&self) -> Option<&Portal> {
+        match self {
+            Shape::Ellipse { portal, .. } => portal.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn portal_mut(&mut self) -> Option<&mut Portal> {
+        match self {
+            Shape::Ellipse { portal, .. } => portal.as_deref_mut(),
+            _ => None,
+        }
+    }
+
+    /// Does nothing to a shape that is no ellipse.
+    pub fn set_portal(&mut self, to: Option<Portal>) {
+        if let Shape::Ellipse { portal, .. } = self {
+            *portal = to.map(Box::new);
+        }
+    }
+
+    /// The line an arrow is drawn along, start to tip; `None` for other
+    /// shapes. Straight from `a` to `b` while its route has not been
+    /// worked out (`Canvas::settle_arrows`).
+    pub fn arrow_line(&self) -> Option<Cow<'_, [[f32; 2]]>> {
+        let Shape::Arrow { a, b, route, .. } = self else { return None };
+        Some(match route {
+            Some(r) if r.path.len() >= 2 => Cow::Borrowed(&r.path[..]),
+            _ => Cow::Owned(vec![*a, *b]),
+        })
+    }
+
     /// The media this shape plays, if it is a video or GIF picture.
     pub fn media(&self) -> Option<&MediaRef> {
         match self {
@@ -851,10 +963,16 @@ impl Shape {
         match self {
             Shape::Rect    { a, b, .. }
             | Shape::Ellipse { a, b, .. }
-            | Shape::Line    { a, b, .. }
-            | Shape::Arrow   { a, b, .. } => {
+            | Shape::Line    { a, b, .. } => {
                 shift(a);
                 shift(b);
+            }
+            Shape::Arrow { a, b, route, .. } => {
+                shift(a);
+                shift(b);
+                if let Some(r) = route {
+                    r.path.iter_mut().for_each(shift);
+                }
             }
             Shape::Text   { pos, .. } => shift(pos),
             Shape::Raster { pos, .. } => shift(pos),
@@ -878,8 +996,15 @@ impl Shape {
         match self {
             Shape::Rect    { a: p, b: q, stroke_width, .. }
             | Shape::Ellipse { a: p, b: q, stroke_width, .. }
-            | Shape::Line    { a: p, b: q, stroke_width, .. }
-            | Shape::Arrow   { a: p, b: q, stroke_width, .. } => {
+            | Shape::Line    { a: p, b: q, stroke_width, .. } => {
+                map(p);
+                map(q);
+                *stroke_width *= a;
+            }
+            Shape::Arrow { a: p, b: q, stroke_width, route, .. } => {
+                if let Some(r) = route {
+                    r.apply_affine(&Affine { a, b: 0.0, c: 0.0, d: a, tx: b[0], ty: b[1] }, *p, *q);
+                }
                 map(p);
                 map(q);
                 *stroke_width *= a;
@@ -928,9 +1053,22 @@ impl Shape {
 
     /// The shape's own oriented box, without stroke padding. Lines and
     /// arrows have no orientation of their own, so theirs is the
-    /// axis-aligned box around the two end points.
+    /// axis-aligned box around the two end points, or around the whole
+    /// line of an arrow that is not straight.
     pub fn obb(&self) -> Obb {
         match self {
+            Shape::Arrow { route: Some(r), .. } if r.path.len() > 2 => {
+                let (mut lo, mut hi) = (r.path[0], r.path[0]);
+                for p in &r.path {
+                    lo = [lo[0].min(p[0]), lo[1].min(p[1])];
+                    hi = [hi[0].max(p[0]), hi[1].max(p[1])];
+                }
+                Obb {
+                    center: [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5],
+                    half: [(hi[0] - lo[0]) * 0.5, (hi[1] - lo[1]) * 0.5],
+                    angle: 0.0,
+                }
+            }
             Shape::Rect { a, b, rotation, .. } | Shape::Ellipse { a, b, rotation, .. } => Obb {
                 center: [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5],
                 half: [(b[0] - a[0]).abs() * 0.5, (b[1] - a[1]).abs() * 0.5],
@@ -1000,7 +1138,15 @@ impl Shape {
             (m.apply(center), [half[0] * len(u), half[1] * len(v)], turn)
         };
         match self {
-            Shape::Line { a, b, stroke_width, .. } | Shape::Arrow { a, b, stroke_width, .. } => {
+            Shape::Arrow { a, b, stroke_width, route, .. } => {
+                if let Some(r) = route {
+                    r.apply_affine(m, *a, *b);
+                }
+                *a = m.apply(*a);
+                *b = m.apply(*b);
+                *stroke_width *= s;
+            }
+            Shape::Line { a, b, stroke_width, .. } => {
                 *a = m.apply(*a);
                 *b = m.apply(*b);
                 *stroke_width *= s;
@@ -1065,7 +1211,7 @@ mod tests {
     use super::*;
 
     fn rect(a: [f32; 2], b: [f32; 2]) -> Shape {
-        Shape::Rect { a, b, color: [0; 4], stroke_width: 2.0, border: BorderStyle::Solid, filled: false, rotation: 0.0, pin: 0, group: 0, tags: Vec::new(), turn: 0.0 }
+        Shape::Rect { a, b, color: [0; 4], stroke_width: 2.0, border: BorderStyle::Solid, filled: false, rotation: 0.0, pin: 0, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0 }
     }
 
     #[test]
@@ -1104,6 +1250,7 @@ mod tests {
             group: 0,
             tags: Vec::new(),
             turn: 0.0,
+            anchor: 0,
             link: 0,
             paper: None,
             grain: None,
@@ -1123,6 +1270,7 @@ mod tests {
             group: 0,
             tags: Vec::new(),
             turn: 0.0,
+            anchor: 0,
             link: 0,
             paper: None,
             grain: None,
@@ -1148,6 +1296,7 @@ mod tests {
             group: 0,
             tags: Vec::new(),
             turn: 0.0,
+            anchor: 0,
             link: 0,
             paper: None,
             grain: None,
@@ -1202,6 +1351,7 @@ mod tests {
             group: 0,
             tags: Vec::new(),
             turn: 0.0,
+            anchor: 0,
             link: 0,
             paper: None,
             grain: None,
@@ -1300,7 +1450,7 @@ mod tests {
 
     #[test]
     fn text_turns_about_its_anchor() {
-        let mut t = Shape::Text { pos: [10.0, 10.0], content: "ab".into(), font_size: 20.0, color: [0; 4], rotation: 0.0, pin: 0, background: None, group: 0, tags: Vec::new(), turn: 0.0, link: 0, page: String::new() };
+        let mut t = Shape::Text { pos: [10.0, 10.0], content: "ab".into(), font_size: 20.0, color: [0; 4], rotation: 0.0, pin: 0, background: None, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0, link: 0, page: String::new() };
         t.apply_affine(&Affine::rotate_about([10.0, 10.0], 0.3).then(Affine::scale_about([10.0, 10.0], 2.0, 2.0)));
         assert!(matches!(t, Shape::Text { pos, font_size, rotation, .. }
             if (pos[0] - 10.0).abs() < 1e-3 && (font_size - 40.0).abs() < 1e-2 && (rotation - 0.3).abs() < 1e-4));
@@ -1352,7 +1502,7 @@ mod tests {
         assert!((rotation + 0.2).abs() < 1e-4, "mirrored turn, not half a turn off: {rotation}");
         assert!(near(*a, [0.0, 0.0]) && near(*b, [40.0, 20.0]));
 
-        let mut t = Shape::Text { pos: [100.0, 50.0], content: "abc".into(), font_size: 20.0, color: [0; 4], rotation: 0.1, pin: 0, background: None, group: 0, tags: Vec::new(), turn: 0.0, link: 0, page: String::new() };
+        let mut t = Shape::Text { pos: [100.0, 50.0], content: "abc".into(), font_size: 20.0, color: [0; 4], rotation: 0.1, pin: 0, background: None, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0, link: 0, page: String::new() };
         let centre = t.obb().center;
         t.apply_affine(&Affine::scale_about([0.0, 0.0], 1.0, -1.0));
         let Shape::Text { rotation, font_size, .. } = &t else { panic!() };
@@ -1362,7 +1512,7 @@ mod tests {
 
     #[test]
     fn a_text_box_widens_the_frame_and_follows_a_recolour() {
-        let plain = Shape::Text { pos: [0.0, 0.0], content: "ab".into(), font_size: 20.0, color: [255; 4], rotation: 0.0, pin: 0, background: None, group: 0, tags: Vec::new(), turn: 0.0, link: 0, page: String::new() };
+        let plain = Shape::Text { pos: [0.0, 0.0], content: "ab".into(), font_size: 20.0, color: [255; 4], rotation: 0.0, pin: 0, background: None, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0, link: 0, page: String::new() };
         let mut boxed = plain.clone();
         if let Shape::Text { background, .. } = &mut boxed { *background = Some(auto_text_box([255; 4])); }
         let (a, b) = (plain.obb(), boxed.obb());

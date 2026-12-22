@@ -131,9 +131,13 @@ pub fn stroke_hit(stroke: &Stroke, p: [f32; 2], tol: f32) -> bool {
 /// shaft for a line or arrow; anywhere in the box for text and rasters.
 pub fn shape_hit(shape: &Shape, p: [f32; 2], tol: f32) -> bool {
     match shape {
-        Shape::Line { a, b, stroke_width, .. } | Shape::Arrow { a, b, stroke_width, .. } => {
+        Shape::Line { a, b, stroke_width, .. } => {
             let r = stroke_width * 0.5 + tol;
             dist_sq_to_segment(p, *a, *b) <= r * r
+        }
+        Shape::Arrow { stroke_width, .. } => {
+            let r = stroke_width * 0.5 + tol;
+            shape.arrow_line().is_some_and(|line| line.windows(2).any(|w| dist_sq_to_segment(p, w[0], w[1]) <= r * r))
         }
         Shape::Rect { stroke_width, filled, .. } => {
             let o = shape.obb();
@@ -151,7 +155,8 @@ pub fn shape_hit(shape: &Shape, p: [f32; 2], tol: f32) -> bool {
             };
             d <= stroke_width * 0.5 + tol
         }
-        Shape::Ellipse { stroke_width, filled, .. } => {
+        Shape::Ellipse { stroke_width, filled, portal, .. } => {
+            let filled = *filled || portal.is_some();
             let o = shape.obb();
             let q = o.to_local(p);
             let rx = o.half[0].max(1e-3);
@@ -160,7 +165,7 @@ pub fn shape_hit(shape: &Shape, p: [f32; 2], tol: f32) -> bool {
             // the direction of `q` turns it into an approximate distance —
             // exact for a circle, close enough for click slop otherwise.
             let k = ((q[0] / rx).powi(2) + (q[1] / ry).powi(2)).sqrt();
-            if *filled && k <= 1.0 {
+            if filled && k <= 1.0 {
                 return true;
             }
             let radius = if k > 1e-6 {
@@ -383,6 +388,7 @@ mod tests {
             group: 0,
             tags: Vec::new(),
             turn: 0.0,
+            anchor: 0,
         };
         assert!(shape_hit(&r, [50.0, 0.5], 2.0));
         assert!(shape_hit(&r, [100.0, 30.0], 2.0));
@@ -399,6 +405,7 @@ mod tests {
             group: 0,
             tags: Vec::new(),
             turn: 0.0,
+            anchor: 0,
         };
         // Quarter turn about the centre (50, 10): the long side now runs
         // vertically through x = 40 and x = 60.
@@ -418,6 +425,8 @@ mod tests {
             group: 0,
             tags: Vec::new(),
             turn: 0.0,
+            anchor: 0,
+            portal: None,
         };
         assert!(shape_hit(&e, [100.0, 25.0], 2.0));
         assert!(shape_hit(&e, [50.0, 0.0], 2.0));
@@ -444,6 +453,7 @@ mod tests {
             group: 0,
             tags: Vec::new(),
             turn: 0.0,
+            anchor: 0,
             link: 0,
             paper: None,
             grain: None,
@@ -460,6 +470,7 @@ mod tests {
             group: 0,
             tags: Vec::new(),
             turn: 0.0,
+            anchor: 0,
         });
         assert_eq!(pick(&c, [50.0, 50.0], 2.0, true), Some(CanvasHit::Object(0, ObjRef::Shape(0))));
         c.layers[0].strokes.push(diagonal());

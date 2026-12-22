@@ -185,6 +185,21 @@ pub struct AppConfig {
     /// turned off in the settings.
     #[serde(default = "default_shape_snap")]
     pub shape_snap: bool,
+
+    /// How the Arrow tool's arrows run: straight, curved or in right
+    /// angles (the toolbar's buttons beside the tool).
+    #[serde(default)]
+    pub arrow_route: crate::canvas::arrow::RouteKind,
+
+    /// Arrow ends attach to the objects they are put on, and follow them
+    /// (the toolbar's magnet).
+    #[serde(default = "default_shape_snap")]
+    pub arrow_snap: bool,
+    /// The keys that select the next object go along an arrow that leaves
+    /// the selection that way first, through the circles that join slides
+    /// too. On unless turned off in the settings.
+    #[serde(default = "default_shape_snap")]
+    pub follow_arrows: bool,
     /// Smart guides: a selection being moved lines up with the objects
     /// around it. On unless turned off in the settings.
     #[serde(default = "default_shape_snap")]
@@ -424,6 +439,9 @@ impl Default for AppConfig {
             slide_tab_order: SlideTabOrder::default(),
             arrange_apart: true,
             shape_snap: true,
+            arrow_route: Default::default(),
+            arrow_snap: true,
+            follow_arrows: true,
             smart_guides: true,
             keep_proportions: true,
             ui_scale: 1.0,

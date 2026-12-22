@@ -10,6 +10,7 @@
 //! which one is "active" (visible + accepting input).
 
 pub mod affine;
+pub mod arrow;
 // `canvas::canvas::Canvas`: one slide, in its own file beside the manager.
 // Renaming it would touch every import for nothing.
 pub mod board_link;
@@ -26,6 +27,7 @@ pub mod picture_index;
 pub mod picture_vectors;
 pub mod picture_store;
 pub mod pins;
+pub mod portal;
 pub mod render;
 pub mod shape;
 pub mod smoothing;
@@ -824,6 +826,17 @@ impl CanvasManager {
         self.canvases[self.active].is_some() && !self.is_locked(self.active) && !self.view_locked()
     }
 
+    /// Bring the arrows of every slide read in line with the objects they
+    /// are attached to (`Canvas::settle_arrows`), and the circles that join
+    /// slides with where they lead (`settle_portals`): once a frame, before
+    /// anything is drawn. Not an edit: no slide is flagged for the
+    /// autosave. Slides nothing changed on cost next to nothing.
+    pub fn settle_arrows(&mut self) {
+        self.canvases.iter_mut().flatten().for_each(Canvas::settle_arrows);
+        self.board.settle_arrows();
+        self.settle_portals();
+    }
+
     /// Run an input event on the active slide when it takes no edits
     /// (locked): the Select tool only picks there (`view_only`), which may
     /// change the active layer and nothing else, and the slide is never
@@ -1159,7 +1172,8 @@ impl CanvasManager {
     /// `to`'s active layer, each point taken through `m` (slide `from`'s
     /// units to slide `to`'s): what "Move to slide" and dragging between
     /// the canvas and the slide window do. One undo step on each slide;
-    /// moved objects leave their pin. Returns where they landed on `to`,
+    /// moved objects leave their pin. Arrows between two of them come along,
+    /// and other arrows on them go. Returns where they landed on `to`,
     /// ready to select; `None` (and nothing moved) when the slides are
     /// the same, either is locked or not read yet, or nothing was chosen.
     pub fn transfer_objects(&mut self, from: usize, to: usize, li: usize, strokes: &[usize], shapes: &[usize], m: &affine::Affine) -> Option<hit::Selection> {
@@ -1169,6 +1183,11 @@ impl CanvasManager {
         let src = self.canvases.get(from)?.as_ref()?;
         self.canvases.get(to)?.as_ref()?;
         let layer = src.layers.get(li)?;
+        let mut with_arrows = shapes.to_vec();
+        with_arrows.extend(src.arrows_between(li, strokes, shapes));
+        with_arrows.sort_unstable();
+        with_arrows.dedup();
+        let shapes = &with_arrows[..];
         let mut moved_strokes: Vec<stroke::Stroke> = strokes.iter().filter_map(|&i| layer.strokes.get(i).cloned()).collect();
         let mut moved_shapes: Vec<shape::Shape> = shapes.iter().filter_map(|&i| layer.shapes.get(i).cloned()).collect();
         if moved_strokes.is_empty() && moved_shapes.is_empty() {
@@ -1182,6 +1201,9 @@ impl CanvasManager {
             s.apply_affine(m);
             s.set_pin(0);
         }
+        // Ids of their own: undone here and moved again, `to` would have
+        // two objects with one.
+        canvas::reanchor_copies(&mut moved_strokes, &mut moved_shapes);
         self.canvases[from].as_mut()?.delete_objects(li, strokes, shapes);
         let dst = self.canvases[to].as_mut()?;
         let target = dst.active_layer;
@@ -2292,6 +2314,7 @@ mod media_cleanup_tests {
             group: 0,
             tags: Vec::new(),
             turn: 0.0,
+            anchor: 0,
             link: 0,
             paper: None,
             grain: None,
@@ -3148,7 +3171,7 @@ mod pin_tests {
     use crate::canvas::stroke::{PenSample, Stroke};
 
     fn line(x: f32) -> Shape {
-        Shape::Line { a: [x, 0.0], b: [x + 10.0, 0.0], color: [255; 4], stroke_width: 4.0, border: BorderStyle::Solid, pin: 0, group: 0, tags: Vec::new(), turn: 0.0 }
+        Shape::Line { a: [x, 0.0], b: [x + 10.0, 0.0], color: [255; 4], stroke_width: 4.0, border: BorderStyle::Solid, pin: 0, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0 }
     }
 
     fn stroke(x: f32) -> Stroke {
@@ -3229,6 +3252,57 @@ mod pin_tests {
         assert!(m.move_objects_to(0, 0, &[], &[0]).is_none());
         m.set_locked(1, true);
         assert!(m.move_objects_to(1, 0, &[], &[0]).is_none());
+    }
+
+    /// Two boxes on slide 1 joined by an arrow, and an empty slide 2.
+    fn joined_slides() -> CanvasManager {
+        let mut a = Canvas::default();
+        let rect = |x: f32| Shape::Rect { a: [x, 0.0], b: [x + 100.0, 100.0], color: [255; 4], stroke_width: 2.0, border: Default::default(), filled: true, rotation: 0.0, pin: 0, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0 };
+        a.add_shape(rect(0.0));
+        a.add_shape(rect(300.0));
+        let (from, to) = (a.arrow_target([50.0, 30.0], 1.0, false), a.arrow_target([350.0, 70.0], 1.0, false));
+        let line = Shape::Arrow { a: [50.0, 30.0], b: [350.0, 70.0], color: [255; 4], stroke_width: 4.0, border: Default::default(), pin: 0, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0, route: None };
+        a.add_arrow(line, arrow::RouteKind::Elbow, from, to);
+        CanvasManager::for_tests(vec![a, Canvas::default()])
+    }
+
+    #[test]
+    fn moving_joined_objects_to_another_slide_takes_their_arrow_along() {
+        let mut m = joined_slides();
+        let placed = m.move_objects_to(1, 0, &[], &[0, 1]).expect("moved");
+        assert_eq!(placed.shapes.len(), 3, "the arrow too");
+        assert!(m.slide(0).unwrap().layers[0].shapes.is_empty());
+        let b = m.slide(1).unwrap();
+        let shapes = &b.layers[0].shapes;
+        let r = shapes.iter().find_map(Shape::route).expect("an arrow");
+        assert!(r.is_held());
+        assert!(r.holds().all(|id| shapes.iter().any(|s| s.anchor() == id)), "it holds on to the moved ones");
+
+        // One of the two alone: the arrow has nowhere to go and goes with it.
+        let mut m = joined_slides();
+        m.move_objects_to(1, 0, &[], &[0]).expect("moved");
+        assert_eq!((m.slide(0).unwrap().layers[0].shapes.len(), m.slide(1).unwrap().layers[0].shapes.len()), (1, 1));
+        m.active_mut().undo();
+        assert_eq!(m.slide(0).unwrap().layers[0].shapes.len(), 3, "one undo brings both back");
+    }
+
+    #[test]
+    fn arrows_keeping_up_is_not_an_edit() {
+        let mut m = joined_slides();
+        m.settle_arrows();
+        // The arrow's line gone, as from a file.
+        for c in m.canvases.iter_mut().flatten() {
+            c.dirty = false;
+            c.settled = None;
+            if let Some(r) = c.layers[0].shapes.iter_mut().find_map(Shape::route_mut) {
+                r.path.clear();
+            }
+        }
+        m.settle_arrows();
+        let c = m.slide(0).unwrap();
+        assert!(c.layers[0].shapes.iter().find_map(Shape::route).unwrap().path.len() >= 2);
+        assert!(!c.dirty, "nothing to save");
+        assert_eq!(c.undo_log.len(), 3, "nor to undo");
     }
 
     #[test]
@@ -3569,6 +3643,7 @@ mod pin_tests {
             group: 0,
             tags: Vec::new(),
             turn: 0.0,
+            anchor: 0,
             link: 0,
             paper: None,
             grain: None,

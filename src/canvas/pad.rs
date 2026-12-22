@@ -750,6 +750,7 @@ mod tests {
             group: 0,
             tags: Vec::new(),
             turn: 0.0,
+            anchor: 0,
             link: 0,
             paper: None,
             grain: None,
@@ -781,7 +782,7 @@ mod tests {
         assert!(f.contains([60.0 + 20.0, 45.0 + 40.0]) && !f.contains([60.0 + 40.0, 45.0]));
         // Not a picture.
         let rect = Shape::Rect {
-            a: [0.0, 0.0], b: [1.0, 1.0], color: [0; 4], stroke_width: 1.0, border: Default::default(), filled: false, rotation: 0.0, pin: 0, group: 0, tags: Vec::new(), turn: 0.0,
+            a: [0.0, 0.0], b: [1.0, 1.0], color: [0; 4], stroke_width: 1.0, border: Default::default(), filled: false, rotation: 0.0, pin: 0, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0,
         };
         assert!(PadFrame::of(&rect, [10, 10]).is_none());
     }

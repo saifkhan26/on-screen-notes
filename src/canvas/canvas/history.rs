@@ -30,6 +30,11 @@ impl Canvas {
                 let back = inner.and_then(|e| self.undo_entry(*e));
                 self.redo_log.push(UndoEntry::Pins(back.map(Box::new), Box::default()));
             }
+            UndoEntry::Steps(steps) => {
+                let mut back: Vec<UndoEntry> = steps.into_iter().rev().filter_map(|e| self.undo_entry(e)).collect();
+                back.reverse();
+                self.redo_log.push(UndoEntry::Steps(back));
+            }
             UndoEntry::StrokeAdded(li) => {
                 if let Some(layer) = self.layers.get_mut(li) {
                     if let Some(s) = layer.strokes.pop() {
@@ -181,6 +186,10 @@ impl Canvas {
                 let back = inner.and_then(|e| self.redo_entry(*e));
                 self.undo_log.push(UndoEntry::Pins(back.map(Box::new), Box::default()));
             }
+            UndoEntry::Steps(steps) => {
+                let back = steps.into_iter().filter_map(|e| self.redo_entry(e)).collect();
+                self.undo_log.push(UndoEntry::Steps(back));
+            }
             UndoEntry::StrokeAdded(li) => self.undo_log.push(UndoEntry::StrokeAdded(li)),
             UndoEntry::ShapeAdded(li)  => self.undo_log.push(UndoEntry::ShapeAdded(li)),
             UndoEntry::StrokeErased(li, i, s) => {
@@ -331,6 +340,7 @@ pub(super) fn promote_plate_in(layers: &mut [Layer], li: usize) -> Option<f32> {
         group: 0,
         tags: Vec::new(),
         turn: 0.0,
+        anchor: 0,
         link: 0,
         paper: None,
         grain: None,

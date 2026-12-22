@@ -204,7 +204,7 @@ mod march_tests {
     use crate::canvas::shape::{BorderStyle, Shape};
 
     fn ellipse(a: [f32; 2], b: [f32; 2], border: BorderStyle) -> Shape {
-        Shape::Ellipse { a, b, color: [255; 4], stroke_width: 4.0, border, filled: false, rotation: 0.0, pin: 0, group: 0, tags: Vec::new(), turn: 0.0 }
+        Shape::Ellipse { a, b, color: [255; 4], stroke_width: 4.0, border, filled: false, rotation: 0.0, pin: 0, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0, portal: None }
     }
 
     /// Only a dashed shape that shows keeps frames coming: not a solid

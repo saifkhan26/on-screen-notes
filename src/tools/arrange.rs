@@ -157,6 +157,10 @@ fn gather(layer: &Layer, sel: &Selection, zoom: f32) -> (Vec<Unit>, Vec<(bool, u
     }
     for &i in &sel.shapes {
         let Some(s) = layer.shapes.get(i) else { continue };
+        // An attached arrow goes where its objects are put.
+        if s.route().is_some_and(crate::canvas::arrow::ArrowRoute::is_attached) {
+            continue;
+        }
         let group = s.media_type().map(|t| match t {
             MediaType::Picture => 0,
             MediaType::Gif => 1,

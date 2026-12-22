@@ -252,8 +252,11 @@ impl Layer {
 /// Give copies groups of their own: objects grouped together stay
 /// together under a new id, so a copy never joins its original's group.
 /// Copies are not linked to a PureRef board item either: only the
-/// original follows the board (`Shape::link`).
+/// original follows the board (`Shape::link`), nor to another slide: a
+/// circle that leads there has one partner. Arrows go from copy to copy
+/// (`reanchor_copies`).
 pub fn regroup_copies(strokes: &mut [Stroke], shapes: &mut [Shape]) {
+    super::reanchor_copies(strokes, shapes);
     let mut new: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
     let mut fresh = |g: u64| if g == 0 { 0 } else { *new.entry(g).or_insert_with(crate::canvas::shape::fresh_group_id) };
     for s in strokes {
@@ -263,6 +266,7 @@ pub fn regroup_copies(strokes: &mut [Stroke], shapes: &mut [Shape]) {
         let g = fresh(s.group());
         s.set_group(g);
         s.set_link(0);
+        s.set_portal(None);
     }
 }
 
@@ -293,8 +297,8 @@ pub fn unturn(p: [f32; 2], angle: f32) -> [f32; 2] {
 /// in those axes (see `unturn`), round what the shape covers.
 pub fn shape_bounds_turned(shape: &Shape, angle: f32) -> [f32; 4] {
     let points: Vec<[f32; 2]> = match shape {
-        Shape::Line { a, b, .. } | Shape::Arrow { a, b, .. } => vec![*a, *b],
-        s => s.obb().corners().to_vec(),
+        Shape::Line { a, b, .. } => vec![*a, *b],
+        s => s.arrow_line().map_or_else(|| s.obb().corners().to_vec(), std::borrow::Cow::into_owned),
     };
     let pad = match shape {
         Shape::Rect    { stroke_width, .. }

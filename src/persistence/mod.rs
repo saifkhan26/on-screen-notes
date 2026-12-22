@@ -263,6 +263,8 @@ fn parse_canvas_counting(s: &str, position_passes: usize, parsed: Option<&Atomic
             stroke.build_cache_with(position_passes);
         }
     }
+    // Nor do the lines of attached arrows.
+    c.settle_arrows();
     Ok(c)
 }
 
@@ -600,6 +602,124 @@ mod tests {
         }
         println!("strokes: {strokes_total}, missed by hit-test at own midpoint: {strokes_missed}");
         println!("objects on the active layer: {on_active}; on other layers: {off_active}; layer plate images: {plates}");
+    }
+
+    /// Over a real data folder: wherever the Select tool would pick a
+    /// picture, a label or a filled shape, the Arrow tool attaches, to the
+    /// same thing; and an arrow drawn from one to the next holds both.
+    ///
+    ///   OSN_TEST_SLIDES_DIR=<copy>/canvases cargo test real_slides_take_arrows -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_slides_take_arrows() {
+        use crate::canvas::hit::{pick, CanvasHit, ObjRef};
+        use crate::canvas::shape::{RasterKind, Shape};
+        use crate::canvas::stroke::PenSample;
+        let dir = std::path::PathBuf::from(std::env::var_os("OSN_TEST_SLIDES_DIR").expect("set OSN_TEST_SLIDES_DIR"));
+        let (mut spots, mut other, mut plates, mut drawn, mut loose) = (0, 0, 0, 0, 0);
+        for path in std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| is_slide_file(p)) {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let mut c = parse_canvas(&std::fs::read_to_string(&path).unwrap(), 0).unwrap();
+            // The middle of everything an arrow can be attached to that is
+            // topmost there.
+            let mut mids = Vec::new();
+            for l in c.layers.iter().filter(|l| l.visible && l.opacity > 0.0) {
+                mids.extend(l.shapes.iter().map(|s| s.obb().center));
+                mids.extend(l.image.as_ref().map(|i| [i.canvas_origin[0] + i.extent()[0] * 0.5, i.canvas_origin[1] + i.extent()[1] * 0.5]));
+            }
+            let mut ends = Vec::new();
+            for p in mids {
+                let want = match pick(&c, p, 1.0, false) {
+                    Some(CanvasHit::Plate(li)) => (li, None),
+                    Some(CanvasHit::Object(li, o @ ObjRef::Shape(i)))
+                        if matches!(c.layers[li].shapes[i], Shape::Text { .. } | Shape::Raster { kind: RasterKind::Image, .. } | Shape::Rect { filled: true, .. }) => (li, Some(o)),
+                    _ => continue,
+                };
+                spots += 1;
+                plates += usize::from(want.1.is_none());
+                match c.arrow_target(p, 1.0 / c.zoom.max(1e-3), false) {
+                    Some(h) if (h.layer, h.obj) == want => ends.push((p, want)),
+                    got => {
+                        other += 1;
+                        println!("{name}: {want:?} at {p:?} gives {:?}", got.map(|h| (h.layer, h.obj)));
+                    }
+                }
+            }
+            let mut tool = crate::tools::ActiveTool::from_config(&crate::config::AppConfig::default());
+            tool.kind = crate::tools::ToolKind::Arrow;
+            for w in ends.windows(2).filter(|w| w[0].1 != w[1].1).take(20) {
+                let mut c = c.clone();
+                tool.begin(PenSample::from_pos(w[0].0), &mut c);
+                tool.update(PenSample::from_pos(w[1].0), &mut c);
+                tool.end(PenSample::from_pos(w[1].0), &mut c);
+                drawn += 1;
+                let held = c.layers[c.active_layer].shapes.last().and_then(Shape::route).is_some_and(|r| r.is_held());
+                if !held {
+                    loose += 1;
+                    println!("{name}: loose from {:?} to {:?}", w[0], w[1]);
+                }
+            }
+            c.undo_log.clear();
+        }
+        println!("{spots} spots ({plates} on plates), {other} on something else; {drawn} arrows drawn, {loose} loose");
+    }
+
+    /// Over a real data folder: an arrow from an object of any slide goes on
+    /// to another one. The circle there is in view, and the two still know
+    /// each other once saved and read again.
+    ///
+    ///   OSN_TEST_SLIDES_DIR=<copy>/canvases cargo test real_slides_take_portals -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_slides_take_portals() {
+        use crate::canvas::portal::{arrival, shown, tests_support::loose, PortalLink};
+        use crate::canvas::shape::Shape;
+        use crate::canvas::CanvasManager;
+        let dir = std::path::PathBuf::from(std::env::var_os("OSN_TEST_SLIDES_DIR").expect("set OSN_TEST_SLIDES_DIR"));
+        let area = [32.0, 90.0, 1856.0, 900.0];
+        let fit = |b| crate::interaction::zoom_pan::fit_view(b, area, 1.0);
+        // The slide panel with a long list.
+        let panel = [10.0, 60.0, 190.0, 950.0];
+        let (mut joined, mut slowest) = (0, 0.0_f32);
+        let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok().map(|e| e.path())).filter(|p| is_slide_file(p)).collect();
+        files.sort();
+        for path in files {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let mut c = parse_canvas(&std::fs::read_to_string(&path).unwrap(), 0).unwrap();
+            let Some(i) = c.layers[c.active_layer].shapes.iter().position(|s| matches!(s, Shape::Text { .. } | Shape::Raster { .. })) else { continue };
+            // As the slide looks when the app goes to it: all of it.
+            let all = c.layers.iter().filter(|l| l.visible).filter_map(|l| l.content_bounds()).reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]);
+            (c.pan, c.zoom) = fit(all.unwrap());
+            let (li, view) = (c.active_layer, (c.pan, c.zoom));
+            let since = std::time::Instant::now();
+            // Its other half goes on the same slide, read a second time.
+            let (at, r, to_view) = arrival(&c, view, area, &[panel], fit);
+            let mut m = CanvasManager::for_tests(vec![c.clone(), c]);
+            // From one object to the right of everything.
+            let from = m.active().layers[li].shapes[i].obb().center;
+            let Some(from) = m.active().arrow_target(from, 1.0 / view.1, false).map(|h| h.spot()) else { continue };
+            let beside = [all.unwrap()[2] + 200.0 / view.1, from[1]];
+            let arrow = loose(m.active(), from, beside, [255; 4]);
+            let half = m.connect_here(arrow).unwrap();
+            assert!(m.connect_there(1, &half, at, r));
+            slowest = slowest.max(since.elapsed().as_secs_f32());
+            let v = shown(to_view, area);
+            assert!(at[0] - r > v[0] && at[0] + r < v[2] && at[1] - r > v[1] && at[1] + r < v[3], "{name}: the other circle is out of view");
+            let under = shown(to_view, panel);
+            assert!(at[0] - r > under[2], "{name}: the other circle is under the panel");
+            let circle = m.slide(0).unwrap().layers[li].shapes.iter().rev().find(|s| s.portal().is_some()).unwrap().obb();
+            assert!((circle.center[0] - beside[0]).hypot(circle.center[1] - beside[1]) < 1.0 / view.1, "{name}: the circle is where the arrow was let go");
+            // Saved and read again, both slides.
+            let back = [0, 1].map(|k| parse_canvas(&ron::to_string(m.slide(k).unwrap()).unwrap(), 0).unwrap());
+            let mut m = CanvasManager::for_tests(back.into());
+            m.settle_arrows();
+            for (k, other) in [(0, 1), (1, 0)] {
+                let links: Vec<&PortalLink> = m.slide(k).unwrap().layers.iter().flat_map(|l| &l.shapes).filter_map(|s| s.portal().map(|p| &p.link)).collect();
+                assert_eq!(links, [&PortalLink::To { slide: other, name: String::new() }], "{name}");
+            }
+            joined += 1;
+        }
+        println!("{joined} slides joined; slowest {:.0} ms", slowest * 1000.0);
     }
 
     /// Over a real data folder: everything on every visible layer can be

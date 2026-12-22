@@ -61,6 +61,11 @@ pub fn paint_canvas_egui(
     // A shape left out: `(layer, index)` of the label whose text is being
     // edited, which the caller paints with the new text instead.
     hidden: Option<(usize, usize)>,
+    // Arrows drawn differently while something they are attached to is
+    // being moved: `(layer, index, arrow as it is to be drawn)`, in order.
+    // They are where they end up already, so neither gesture above
+    // applies to them.
+    rerouted: &[(usize, usize, Shape)],
 ) {
     // Pre-compute the pan-zoom transform as a closure so we don't
     // recompute the same maths inside every loop.
@@ -98,6 +103,7 @@ pub fn paint_canvas_egui(
             Some((di, a, b)) if di == li => (a, b),
             _ => (1.0, [0.0, 0.0]),
         };
+        let still = to_screen;
         let to_screen = |p: [f32; 2]| {
             egui::pos2(
                 pan_x + (lscale * p[0] + off[0]) * zoom,
@@ -143,6 +149,10 @@ pub fn paint_canvas_egui(
         let shape_tex_for_layer = shape_textures.get(li);
         for (si, shape) in layer.shapes.iter().enumerate() {
             if hidden == Some((li, si)) {
+                continue;
+            }
+            if let Ok(k) = rerouted.binary_search_by_key(&(li, si), |(l, i, _)| (*l, *i)) {
+                paint_shape(painter, &still, &rerouted[k].2, view_zoom, op, None);
                 continue;
             }
             let tex = shape_tex_for_layer

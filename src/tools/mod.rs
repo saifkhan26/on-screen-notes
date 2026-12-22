@@ -26,7 +26,9 @@ pub mod tag_suggest;
 pub mod shape_tool;
 mod text_caret;
 
-use crate::canvas::canvas::Canvas;
+use crate::canvas::arrow::{self, ArrowRoute, End, RouteKind};
+use crate::canvas::canvas::{agree, Canvas, EditStamp, Hold};
+use crate::canvas::portal::LooseArrow;
 use crate::canvas::shape::{BorderStyle, Shape};
 use crate::canvas::smoothing::SmoothingOptions;
 use crate::canvas::stroke::{PenSample, Stroke, StrokeStyle};
@@ -182,6 +184,7 @@ impl TextEdit {
             group: 0,
             tags: Vec::new(),
             turn: 0.0,
+            anchor: 0,
             link: 0,
             page: String::new(),
         };
@@ -196,9 +199,14 @@ const DOUBLE_CLICK_PX: f32 = 8.0;
 
 /// The topmost label on layer `li` under `p` (canvas units).
 fn label_at(canvas: &Canvas, li: usize, p: [f32; 2]) -> Option<usize> {
+    shape_at(canvas, li, p, |s| matches!(s, Shape::Text { .. }))
+}
+
+/// The topmost shape at `p` on layer `li` that `wanted` takes.
+fn shape_at(canvas: &Canvas, li: usize, p: [f32; 2], wanted: impl Fn(&Shape) -> bool) -> Option<usize> {
     let layer = canvas.layers.get(li)?;
     let tol = 3.0 / canvas.zoom.max(1e-3);
-    layer.shapes.iter().rposition(|s| matches!(s, Shape::Text { .. }) && crate::canvas::hit::shape_hit(s, p, tol))
+    layer.shapes.iter().rposition(|s| wanted(s) && crate::canvas::hit::shape_hit(s, p, tol))
 }
 
 /// Holds the *current* tool plus any in-progress stroke/shape.
@@ -211,6 +219,23 @@ pub struct ActiveTool {
     pub style: StrokeStyle,
     /// In-progress freehand stroke (Pen / Eraser / FreehandArrow / Laser).
     pub in_progress_stroke: Option<Stroke>,
+    /// How the Arrow tool's next arrow runs: straight, curved or in right
+    /// angles (`config.arrow_route`; the toolbar's buttons beside it).
+    pub route_kind: RouteKind,
+    /// What the ends of the arrow being drawn are on, each by itself; see
+    /// `arrow_holds`.
+    arrow_on: [Option<Hold>; 2],
+    /// An arrow from an object, let go in the open. It shows on the slide
+    /// but is not on it yet: the app asks which slide it goes on to, or
+    /// leaves it as it is (`settle_loose`).
+    pub loose: Option<LooseArrow>,
+    /// The arrow being drawn starts at the circle the user has just come
+    /// through (`lead_from`): its tip follows the pointer with no button
+    /// held, until it is put on an object.
+    leading: bool,
+    /// The slide `loose` or the led arrow is on, and its state when what
+    /// they start on was last looked up (`sync_arrow`).
+    arrow_home: Option<(usize, EditStamp)>,
     /// In-progress two-corner shape (Rect / Ellipse / Arrow). Stored as
     /// `(start_position, current_position)` so the renderer can preview.
     pub in_progress_shape: Option<([f32; 2], [f32; 2])>,
@@ -297,7 +322,10 @@ pub struct ActiveTool {
     select_press: Option<[f32; 2]>,
     /// The last click with the Select tool that landed on a label: when,
     /// where, and which label. A second one on it soon after edits it.
-    label_click: Option<(std::time::Instant, [f32; 2], usize)>,
+    last_click: Option<(std::time::Instant, [f32; 2], usize)>,
+    /// The circle (`Portal::id`) a double-click asked to go through to
+    /// another slide; the app does.
+    pub pending_portal: Option<u64>,
     /// The Text tool's press in flight landed on the text being typed:
     /// it moves the caret (a drag selects), and its pen-up leaves the
     /// text open. `true` while dragging, `false` after a double-click
@@ -327,6 +355,9 @@ pub const SNAP_HOLD: std::time::Duration = std::time::Duration::from_millis(450)
 const SNAP_SLOP_PX: f32 = 3.0;
 /// Strokes shorter than this (screen px) never snap.
 const SNAP_MIN_PX: f32 = 24.0;
+/// An arrow from an object into the open is at least this long, in screen
+/// pixels.
+const LOOSE_MIN_PX: f32 = 8.0;
 /// How long the morph onto the shape takes.
 const SNAP_MORPH_SECS: f32 = 0.24;
 
@@ -341,6 +372,11 @@ impl ActiveTool {
             style: cfg.default_stroke_style,
             in_progress_stroke: None,
             in_progress_shape:  None,
+            route_kind: cfg.arrow_route,
+            arrow_on: [None, None],
+            loose: None,
+            leading: false,
+            arrow_home: None,
             position_passes: cfg.smoothing_level.position_passes(),
             laser_strokes:   Vec::new(),
             border_style:    BorderStyle::Solid,
@@ -351,7 +387,7 @@ impl ActiveTool {
             spotlight_size: 120.0,
             lasso: lasso_tool::LassoPath::default(),
             pending_lasso_capture: None,
-            select: select_tool::SelectState::default(),
+            select: select_tool::SelectState::attaching(cfg.arrow_snap),
             smoothing: cfg.smoothing,
             shape_snap: cfg.shape_snap,
             snap: SnapState::default(),
@@ -359,7 +395,8 @@ impl ActiveTool {
             pending_pad_erase: None,
             pad_only_brush: None,
             select_press: None,
-            label_click: None,
+            last_click: None,
+            pending_portal: None,
             caret_press: None,
             caret_click: None,
         }
@@ -419,6 +456,7 @@ impl ActiveTool {
                     group: 0,
                     tags: Vec::new(),
                     turn: 0.0,
+                    anchor: 0,
                     link: 0,
                     page: String::new(),
                 });
@@ -455,19 +493,21 @@ impl ActiveTool {
         }
     }
 
-    /// A click (no drag) with the Select tool at `p`: the label to edit
-    /// when it is the second click on the same label in a short while.
-    fn label_double_click(&mut self, p: [f32; 2], canvas: &Canvas) -> Option<usize> {
+    /// A click (no drag) with the Select tool at `p`: the label to edit,
+    /// or the circle to go through to another slide, when it is the second
+    /// click on the same one in a short while.
+    fn double_clicked(&mut self, p: [f32; 2], canvas: &Canvas) -> Option<usize> {
         let zoom = canvas.zoom.max(1e-3);
         let near = |a: [f32; 2], b: [f32; 2]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt() * zoom <= DOUBLE_CLICK_PX;
         let clicked = self.select_press.take().is_some_and(|down| near(down, p));
-        let label = clicked.then(|| label_at(canvas, canvas.active_layer, p)).flatten();
+        let opens = |s: &Shape| matches!(s, Shape::Text { .. }) || s.portal().is_some();
+        let on = clicked.then(|| shape_at(canvas, canvas.active_layer, p, opens)).flatten();
         let now = std::time::Instant::now();
-        let before = self.label_click.take();
-        match (label, before) {
+        let before = self.last_click.take();
+        match (on, before) {
             (Some(i), Some((t, at, j))) if i == j && now.duration_since(t) <= DOUBLE_CLICK && near(at, p) => Some(i),
             _ => {
-                self.label_click = label.map(|i| (now, p, i));
+                self.last_click = on.map(|i| (now, p, i));
                 None
             }
         }
@@ -604,6 +644,11 @@ impl ActiveTool {
     /// (and to switch the active layer when that is on another one); the
     /// pen and eraser read its zoom.
     pub fn begin(&mut self, sample: PenSample, canvas: &mut Canvas) {
+        self.settle_loose(canvas);
+        if self.leads() {
+            self.lead_to(sample.pos, canvas);
+            return;
+        }
         match self.kind {
             ToolKind::Select => {
                 self.select_press = Some(sample.pos);
@@ -686,8 +731,12 @@ impl ActiveTool {
                 // does with the polygon.
                 self.lasso.begin(sample.pos);
             }
-            ToolKind::Rect | ToolKind::Ellipse | ToolKind::Line | ToolKind::Arrow => {
+            ToolKind::Rect | ToolKind::Ellipse | ToolKind::Line => {
                 self.in_progress_shape = Some((sample.pos, sample.pos));
+            }
+            ToolKind::Arrow => {
+                self.in_progress_shape = Some((sample.pos, sample.pos));
+                self.arrow_on = [self.select.arrow_hold(sample.pos, canvas), None];
             }
         }
     }
@@ -747,6 +796,9 @@ impl ActiveTool {
             ToolKind::Rect | ToolKind::Ellipse | ToolKind::Line | ToolKind::Arrow => {
                 if let Some((_, end)) = self.in_progress_shape.as_mut() {
                     *end = sample.pos;
+                    if self.kind == ToolKind::Arrow {
+                        self.arrow_on[1] = self.tip_hold(sample.pos, canvas);
+                    }
                 }
             }
         }
@@ -754,6 +806,10 @@ impl ActiveTool {
 
     /// Pen-up. Commits the stroke or shape into `canvas`.
     pub fn end(&mut self, sample: PenSample, canvas: &mut Canvas) {
+        if self.leads() {
+            self.end_led(sample.pos, canvas);
+            return;
+        }
         // A click with a shape tool, no drag, adds nothing: the shape it
         // would make has no size to see, and a dashed one would keep the
         // view repainting for its marching dashes.
@@ -766,10 +822,16 @@ impl ActiveTool {
             ToolKind::Select => {
                 self.select.end(sample.pos, canvas);
                 // A double-click on a label edits its text; not on a slide
-                // that takes no edits.
-                if let Some(i) = self.label_double_click(sample.pos, canvas).filter(|_| !self.select.view_only) {
+                // that takes no edits. One on a circle that leads to another
+                // slide goes there, from any slide.
+                if let Some(i) = self.double_clicked(sample.pos, canvas) {
                     let li = canvas.active_layer;
-                    self.edit_label(canvas, li, i, Some(ToolKind::Select));
+                    let through = canvas.layers.get(li).and_then(|l| l.shapes.get(i)).and_then(Shape::portal).map(|p| p.id);
+                    if through.is_some() {
+                        self.pending_portal = through;
+                    } else if !self.select.view_only {
+                        self.edit_label(canvas, li, i, Some(ToolKind::Select));
+                    }
                 }
             }
             ToolKind::Pen => {
@@ -906,6 +968,7 @@ impl ActiveTool {
                         group: 0,
                         tags: Vec::new(),
                         turn: 0.0,
+                        anchor: 0,
                     });
                 }
             }
@@ -923,6 +986,8 @@ impl ActiveTool {
                         group: 0,
                         tags: Vec::new(),
                         turn: 0.0,
+                        anchor: 0,
+                        portal: None,
                     });
                 }
             }
@@ -938,22 +1003,26 @@ impl ActiveTool {
                         group: 0,
                         tags: Vec::new(),
                         turn: 0.0,
+                        anchor: 0,
                     });
                 }
             }
             ToolKind::Arrow => {
-                if let Some((a, _)) = self.in_progress_shape.take() {
-                    canvas.add_shape(Shape::Arrow {
-                        a,
-                        b: sample.pos,
-                        color: self.color,
-                        stroke_width: self.size,
-                        border: self.border_style,
-                        pin: 0,
-                        group: 0,
-                        tags: Vec::new(),
-                        turn: 0.0,
-                    });
+                if self.in_progress_shape.is_some() {
+                    self.update(sample, canvas);
+                    let (holds, arrow, kind) = (self.arrow_holds(), self.preview_shape(), self.route_kind);
+                    let start = self.in_progress_shape.take().map_or(sample.pos, |(a, _)| a);
+                    match (holds, arrow) {
+                        // From an object into the open: it may go on to
+                        // another slide. A click that slipped off the
+                        // object's edge is no arrow.
+                        ((Some(from), None), Some(arrow)) => {
+                            let far = (sample.pos[0] - start[0]).hypot(sample.pos[1] - start[1]) * canvas.zoom;
+                            self.loose = (far >= LOOSE_MIN_PX).then_some(LooseArrow { arrow, kind, from, at: sample.pos });
+                        }
+                        ((from, to), Some(arrow)) => canvas.add_arrow(arrow, kind, from, to),
+                        _ => {}
+                    }
                 }
             }
         }
@@ -985,25 +1054,164 @@ impl ActiveTool {
     }
 
     /// Cancel an in-progress drag (e.g. user pressed Escape). A lasso
-    /// polygon only loses the press in flight, not its earlier corners.
+    /// polygon only loses the press in flight, not its earlier corners, and
+    /// an arrow led from a circle goes on following the pointer.
     #[allow(dead_code)]
     pub fn cancel(&mut self) {
         self.in_progress_stroke = None;
         self.snap = SnapState::default();
-        self.in_progress_shape  = None;
+        if !self.leading {
+            self.in_progress_shape = None;
+        }
         self.lasso.cancel_press();
         self.select.gesture     = None;
+    }
+
+    /// What the ends of the arrow being drawn hold on to, let go now
+    /// (`canvas::agree`).
+    fn arrow_holds(&self) -> (Option<Hold>, Option<Hold>) {
+        let Some((a, b)) = self.in_progress_shape.filter(|_| self.kind == ToolKind::Arrow) else { return (None, None) };
+        agree(self.arrow_on[0], self.arrow_on[1], a, b)
+    }
+
+    /// What the tip of the arrow being drawn holds on to at `p`. An arrow
+    /// begun in the open is a plain one and holds on to nothing, unless Alt
+    /// is down; one led from a circle is there to be connected, so the
+    /// magnet being off does not matter.
+    fn tip_hold(&self, p: [f32; 2], canvas: &Canvas) -> Option<Hold> {
+        if self.leading {
+            return canvas.arrow_target(p, 1.0 / canvas.zoom.max(1e-3), self.select.alt);
+        }
+        (self.arrow_on[0].is_some() || self.select.alt).then(|| self.select.arrow_hold(p, canvas)).flatten()
+    }
+
+    /// Start an arrow at `from`, a circle just come through from another
+    /// slide, its tip at `to` and following the pointer from there on.
+    pub fn lead_from(&mut self, from: Hold, to: [f32; 2]) {
+        self.kind = ToolKind::Arrow;
+        self.arrow_on = [Some(from), None];
+        self.in_progress_shape = Some((from.spot(), to));
+        self.leading = true;
+        self.arrow_home = None;
+    }
+
+    /// Whether an arrow is being led from a circle.
+    pub fn leads(&self) -> bool {
+        self.leading && self.kind == ToolKind::Arrow && self.in_progress_shape.is_some()
+    }
+
+    /// The led arrow's tip goes to `p`.
+    pub fn lead_to(&mut self, p: [f32; 2], canvas: &Canvas) {
+        self.arrow_on[1] = self.tip_hold(p, canvas);
+        if let Some((_, tip)) = self.in_progress_shape.as_mut() {
+            *tip = p;
+        }
+    }
+
+    /// Let go of the led arrow: it was not wanted.
+    pub fn stop_leading(&mut self) {
+        if std::mem::take(&mut self.leading) {
+            self.in_progress_shape = None;
+        }
+    }
+
+    /// The button went up at `p` with an arrow being led. On an object the
+    /// arrow is done; anywhere else it goes on, so a miss costs nothing.
+    fn end_led(&mut self, p: [f32; 2], canvas: &mut Canvas) {
+        self.lead_to(p, canvas);
+        if let ((from, to @ Some(_)), Some(arrow)) = (self.arrow_holds(), self.preview_shape()) {
+            canvas.add_arrow(arrow, self.route_kind, from, to);
+            self.stop_leading();
+        }
+    }
+
+    /// Put the arrow that was let go in the open on the slide as it is.
+    pub fn settle_loose(&mut self, canvas: &mut Canvas) {
+        if let Some(l) = self.loose.take() {
+            canvas.add_arrow(l.arrow, l.kind, Some(l.from), None);
+        }
+    }
+
+    /// Keep the arrow that waits for a slide, and the one led from a
+    /// circle, true to the slide shown (`slide`): both go when the user is
+    /// on another one or it takes no edits, and what they start on is
+    /// looked up again when the slide was changed under them (an undo, a
+    /// picture sent by the browser).
+    pub fn sync_arrow(&mut self, slide: usize, canvas: &Canvas, editable: bool) {
+        if self.leading && self.kind != ToolKind::Arrow {
+            self.stop_leading();
+        }
+        if self.loose.is_none() && !self.leading {
+            self.arrow_home = None;
+            return;
+        }
+        let now = (slide, canvas.edit_stamp());
+        let before = self.arrow_home.replace(now.clone());
+        if !editable || before.as_ref().is_some_and(|b| b.0 != slide) {
+            self.loose = None;
+            self.stop_leading();
+            return;
+        }
+        if before.is_none_or(|b| b == now) {
+            return;
+        }
+        let again = |h: Hold| canvas.arrow_target(h.spot(), 1.0 / canvas.zoom.max(1e-3), false).map(|n| Hold { at: h.at, ..n });
+        self.loose = self.loose.take().and_then(|l| Some(LooseArrow { from: again(l.from)?, ..l }));
+        if self.leading {
+            self.arrow_on[0] = self.arrow_on[0].and_then(again);
+            if self.arrow_on[0].is_none() {
+                self.stop_leading();
+            }
+        }
+    }
+
+    /// What to mark on the slide for the Arrow tool: what the arrow being
+    /// drawn is attached to, or with the pointer at `p` and no arrow
+    /// begun, what one begun there would be.
+    pub fn arrow_marks(&self, p: Option<[f32; 2]>, canvas: &Canvas) -> Vec<Hold> {
+        if self.kind != ToolKind::Arrow || self.loose.is_some() {
+            return Vec::new();
+        }
+        if self.in_progress_shape.is_some() {
+            let (from, to) = self.arrow_holds();
+            return from.into_iter().chain(to).collect();
+        }
+        p.and_then(|p| self.select.arrow_hold(p, canvas)).into_iter().collect()
     }
 
     /// Build a synthetic preview `Shape` for the in-progress two-corner drag,
     /// so the renderer can show what the user is about to commit.
     pub fn preview_shape(&self) -> Option<Shape> {
+        if let Some(l) = &self.loose {
+            return Some(l.arrow.clone());
+        }
         let (a, b) = self.in_progress_shape?;
         Some(match self.kind {
-            ToolKind::Rect    => Shape::Rect    { a, b, color: self.color, stroke_width: self.size, border: self.border_style, filled: self.fill_shapes, rotation: 0.0, pin: 0, group: 0, tags: Vec::new(), turn: 0.0 },
-            ToolKind::Ellipse => Shape::Ellipse { a, b, color: self.color, stroke_width: self.size, border: self.border_style, filled: self.fill_shapes, rotation: 0.0, pin: 0, group: 0, tags: Vec::new(), turn: 0.0 },
-            ToolKind::Line    => Shape::Line    { a, b, color: self.color, stroke_width: self.size, border: self.border_style, pin: 0, group: 0, tags: Vec::new(), turn: 0.0 },
-            ToolKind::Arrow   => Shape::Arrow   { a, b, color: self.color, stroke_width: self.size, border: self.border_style, pin: 0, group: 0, tags: Vec::new(), turn: 0.0 },
+            ToolKind::Rect    => Shape::Rect    { a, b, color: self.color, stroke_width: self.size, border: self.border_style, filled: self.fill_shapes, rotation: 0.0, pin: 0, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0 },
+            ToolKind::Ellipse => Shape::Ellipse { a, b, color: self.color, stroke_width: self.size, border: self.border_style, filled: self.fill_shapes, rotation: 0.0, pin: 0, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0, portal: None },
+            ToolKind::Line    => Shape::Line    { a, b, color: self.color, stroke_width: self.size, border: self.border_style, pin: 0, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0 },
+            ToolKind::Arrow   => {
+                let (from, to) = self.arrow_holds();
+                // The pointer is still over the circle.
+                if self.leading && from.is_none() {
+                    return None;
+                }
+                let end = |h: Option<Hold>, p| h.map_or(End::Free(p), |h| End::On(h.body, h.at));
+                let path = arrow::route(self.route_kind, &end(from, a), &end(to, b), None, self.size).path;
+                Shape::Arrow {
+                    a: path[0],
+                    b: path[path.len() - 1],
+                    color: self.color,
+                    stroke_width: self.size,
+                    border: self.border_style,
+                    pin: 0,
+                    group: 0,
+                    tags: Vec::new(),
+                    turn: 0.0,
+                    anchor: 0,
+                    route: Some(Box::new(ArrowRoute { kind: self.route_kind, path, ..Default::default() })),
+                }
+            }
             _ => return None,
         })
     }
@@ -1036,6 +1244,7 @@ mod tests {
             group: 0,
             tags: Vec::new(),
             turn: 0.0,
+            anchor: 0,
             link: 0,
             page: String::new(),
         });
@@ -1112,6 +1321,30 @@ mod tests {
         assert_eq!(text_of(&canvas), Some("another label"));
     }
 
+    /// Anywhere on the disc, and on a slide that takes no edits too.
+    #[test]
+    fn a_double_click_on_a_linked_circle_goes_through_it() {
+        for locked in [false, true] {
+            let mut tool = ActiveTool::from_config(&crate::config::AppConfig::default());
+            tool.kind = ToolKind::Select;
+            tool.select.view_only = locked;
+            let circle = |portal| Shape::Ellipse { a: [100.0, 100.0], b: [160.0, 160.0], color: [255; 4], stroke_width: 3.0, border: BorderStyle::Solid, filled: false, rotation: 0.0, pin: 0, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0, portal };
+            let mut canvas = Canvas::default();
+            canvas.add_shape(circle(Some(Box::new(crate::canvas::portal::Portal { id: 42, ..Default::default() }))));
+            click(&mut tool, &mut canvas, [120.0, 125.0]);
+            assert_eq!(tool.pending_portal, None, "one click selects");
+            assert_eq!(tool.select.sel.shapes, [0]);
+            click(&mut tool, &mut canvas, [121.0, 125.0]);
+            assert_eq!(tool.pending_portal.take(), Some(42));
+            // A plain ellipse leads nowhere.
+            let mut canvas = Canvas::default();
+            canvas.add_shape(circle(None));
+            click(&mut tool, &mut canvas, [130.0, 100.0]);
+            click(&mut tool, &mut canvas, [130.0, 100.0]);
+            assert_eq!(tool.pending_portal, None);
+        }
+    }
+
     #[test]
     fn a_double_click_on_a_label_edits_it_and_enter_goes_back_to_select() {
         let (mut tool, mut canvas) = label_slide(ToolKind::Select);
@@ -1133,7 +1366,7 @@ mod tests {
         let (mut tool, mut canvas) = label_slide(ToolKind::Select);
         let p = on_label(&canvas);
         click(&mut tool, &mut canvas, p);
-        if let Some(c) = tool.label_click.as_mut() {
+        if let Some(c) = tool.last_click.as_mut() {
             c.0 -= DOUBLE_CLICK * 2;
         }
         click(&mut tool, &mut canvas, p);
@@ -1169,7 +1402,7 @@ mod tests {
         let (mut tool, mut canvas) = label_slide(ToolKind::Text);
         canvas.layers[0].shapes[0] = Shape::Text {
             pos: [100.0, 100.0], content: "hello world".into(), font_size: 20.0, color: [255; 4], rotation: 0.0, pin: 0,
-            background: None, group: 0, tags: Vec::new(), turn: 0.0, link: 0,
+            background: None, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0, link: 0,
             page: String::new(),
         };
         tool.edit_label(&canvas, 0, 0, None);
@@ -1465,5 +1698,264 @@ mod tests {
         tool.end(PenSample::from_pos([0.0, 0.0]), &mut canvas);
         let n = canvas.layers[0].strokes[0].samples.len();
         assert!(n > 100, "{n}");
+    }
+
+    /// The Arrow tool and a slide with a box left and a box right, both
+    /// `filled` so a press anywhere on them means them.
+    fn arrow_slide(kind: RouteKind) -> (ActiveTool, Canvas) {
+        let mut tool = ActiveTool::from_config(&crate::config::AppConfig { arrow_route: kind, ..Default::default() });
+        tool.kind = ToolKind::Arrow;
+        let mut canvas = Canvas::default();
+        for x in [0.0, 300.0] {
+            canvas.add_shape(Shape::Rect { a: [x, 0.0], b: [x + 100.0, 100.0], color: [255; 4], stroke_width: 2.0, border: BorderStyle::Solid, filled: true, rotation: 0.0, pin: 0, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0 });
+        }
+        (tool, canvas)
+    }
+
+    fn draw_arrow(tool: &mut ActiveTool, canvas: &mut Canvas, from: [f32; 2], to: [f32; 2]) {
+        let at = |pos| PenSample { pos, pressure: 1.0, tilt: [0.0; 2] };
+        tool.begin(at(from), canvas);
+        tool.update(at([(from[0] + to[0]) * 0.5, (from[1] + to[1]) * 0.5]), canvas);
+        tool.update(at(to), canvas);
+        tool.end(at(to), canvas);
+    }
+
+    fn last_route(canvas: &Canvas) -> &ArrowRoute {
+        canvas.layers[0].shapes.last().and_then(Shape::route).expect("an arrow with a route")
+    }
+
+    #[test]
+    fn an_arrow_drawn_from_box_to_box_holds_on_to_both() {
+        for kind in RouteKind::ALL {
+            let (mut tool, mut canvas) = arrow_slide(kind);
+            // Before the press the box under the pointer is marked.
+            assert_eq!(tool.arrow_marks(Some([50.0, 30.0]), &canvas).len(), 1);
+            assert!(tool.arrow_marks(Some([200.0, 300.0]), &canvas).is_empty());
+            let steps = canvas.undo_log.len();
+            draw_arrow(&mut tool, &mut canvas, [50.0, 30.0], [350.0, 70.0]);
+            assert_eq!(canvas.undo_log.len(), steps + 1, "{kind:?}");
+            let r = last_route(&canvas);
+            assert_eq!(r.kind, kind);
+            assert!(r.is_held() && r.from.unwrap().obj != r.to.unwrap().obj, "{r:?}");
+            assert!(tool.in_progress_shape.is_none());
+        }
+    }
+
+    /// Begun in the open, an arrow is a plain one wherever it ends.
+    #[test]
+    fn an_arrow_begun_in_the_open_is_a_plain_arrow() {
+        let (mut tool, mut canvas) = arrow_slide(RouteKind::Straight);
+        for to in [[350.0, 70.0], [200.0, 500.0]] {
+            draw_arrow(&mut tool, &mut canvas, [200.0, 300.0], to);
+            assert!(tool.loose.is_none(), "no slide is asked for");
+            let Some(Shape::Arrow { a, b, route, .. }) = canvas.layers[0].shapes.last() else { panic!("an arrow") };
+            assert_eq!((*a, *b), ([200.0, 300.0], to));
+            assert!(route.as_ref().is_none_or(|r| !r.is_attached()));
+        }
+        // While it is drawn, what it passes over is not marked.
+        tool.begin(PenSample::from_pos([200.0, 300.0]), &mut canvas);
+        tool.update(PenSample::from_pos([350.0, 70.0]), &mut canvas);
+        assert!(tool.arrow_marks(None, &canvas).is_empty());
+        tool.cancel();
+        // Alt attaches it all the same.
+        tool.select.alt = true;
+        draw_arrow(&mut tool, &mut canvas, [200.0, 300.0], [350.0, 70.0]);
+        let r = last_route(&canvas);
+        assert!(r.from.is_none() && r.to.is_some(), "{r:?}");
+    }
+
+    #[test]
+    fn an_arrow_from_an_object_into_the_open_waits_for_a_slide() {
+        let (mut tool, mut canvas) = arrow_slide(RouteKind::Curved);
+        let (steps, stamp) = (canvas.undo_log.len(), canvas.edit_stamp());
+        draw_arrow(&mut tool, &mut canvas, [50.0, 30.0], [150.0, 400.0]);
+        assert_eq!(canvas.edit_stamp(), stamp, "it is not on the slide yet");
+        assert_eq!(tool.loose.as_ref().map(|l| l.at), Some([150.0, 400.0]));
+        assert!(matches!(tool.preview_shape(), Some(Shape::Arrow { .. })), "but it shows");
+        assert!(tool.arrow_marks(Some([350.0, 70.0]), &canvas).is_empty());
+        // Left as it is: attached where it began, one undo step.
+        tool.settle_loose(&mut canvas);
+        assert!(tool.loose.is_none() && tool.preview_shape().is_none());
+        let r = last_route(&canvas);
+        assert!(r.from.is_some() && r.to.is_none(), "{r:?}");
+        assert_eq!(canvas.undo_log.len(), steps + 1);
+        // The next press leaves it as it is too, and starts its own arrow.
+        draw_arrow(&mut tool, &mut canvas, [50.0, 30.0], [150.0, 500.0]);
+        draw_arrow(&mut tool, &mut canvas, [50.0, 30.0], [350.0, 70.0]);
+        assert_eq!(canvas.layers[0].shapes.len(), 5);
+        assert!(tool.loose.is_none() && last_route(&canvas).is_held());
+        // A click beside the edge that slipped asks nothing and draws nothing.
+        draw_arrow(&mut tool, &mut canvas, [108.0, 30.0], [113.0, 31.0]);
+        assert!(tool.loose.is_none() && canvas.layers[0].shapes.len() == 5);
+    }
+
+    /// The box of the slide at `[50, 30]` stands in for the circle.
+    fn led() -> (ActiveTool, Canvas) {
+        let (mut tool, mut canvas) = arrow_slide(RouteKind::Curved);
+        canvas.settle_arrows();
+        tool.kind = ToolKind::Select;
+        let from = Hold { at: None, ..canvas.arrow_target([50.0, 30.0], 1.0, false).unwrap() };
+        tool.lead_from(from, [50.0, 50.0]);
+        tool.sync_arrow(1, &canvas, true);
+        (tool, canvas)
+    }
+
+    #[test]
+    fn an_arrow_led_from_a_circle_goes_on_until_it_is_on_an_object() {
+        let at = PenSample::from_pos;
+        // With the magnet off too: it is there to be connected.
+        for magnet in [true, false] {
+            let (mut tool, mut canvas) = led();
+            tool.select.arrow_snap = magnet;
+            assert!(tool.leads() && tool.kind == ToolKind::Arrow);
+            assert!(tool.preview_shape().is_none(), "the pointer is still on the circle");
+            tool.lead_to([200.0, 300.0], &canvas);
+            assert!(matches!(tool.preview_shape(), Some(Shape::Arrow { .. })), "it follows with no button held");
+            // Clicks on the circle and in the open miss.
+            for miss in [[50.0, 50.0], [200.0, 300.0]] {
+                tool.begin(at(miss), &mut canvas);
+                tool.end(at(miss), &mut canvas);
+                assert!(tool.leads() && canvas.layers[0].shapes.len() == 2);
+            }
+            // So does a press the pen takes over from the mouse.
+            tool.begin(at([350.0, 70.0]), &mut canvas);
+            tool.cancel();
+            assert!(tool.leads());
+            tool.begin(at([350.0, 70.0]), &mut canvas);
+            tool.end(at([350.0, 70.0]), &mut canvas);
+            assert!(!tool.leads() && tool.in_progress_shape.is_none());
+            assert!(last_route(&canvas).is_held());
+        }
+        // Dragged from the circle to the object, as any arrow.
+        let (mut tool, mut canvas) = led();
+        draw_arrow(&mut tool, &mut canvas, [50.0, 50.0], [350.0, 70.0]);
+        assert!(!tool.leads() && last_route(&canvas).is_held());
+    }
+
+    #[test]
+    fn a_waiting_arrow_goes_with_its_slide_its_tool_and_its_object() {
+        let drops = |change: &dyn Fn(&mut ActiveTool, &mut Canvas) -> (usize, bool)| {
+            let (mut tool, mut canvas) = led();
+            tool.lead_to([200.0, 300.0], &canvas);
+            let (slide, editable) = change(&mut tool, &mut canvas);
+            tool.sync_arrow(slide, &canvas, editable);
+            !tool.leads() && tool.in_progress_shape.is_none()
+        };
+        assert!(!drops(&|_, _| (1, true)), "nothing happened");
+        assert!(drops(&|_, _| (2, true)), "another slide");
+        assert!(drops(&|_, _| (1, false)), "locked");
+        assert!(drops(&|t, _| {
+            t.kind = ToolKind::Pen;
+            (1, true)
+        }));
+        assert!(drops(&|_, c| {
+            c.delete_objects(0, &[], &[0]);
+            (1, true)
+        }), "what it starts on is gone");
+        // Something else put in under it: it still starts on the same box.
+        let (mut tool, mut canvas) = led();
+        canvas.delete_objects(0, &[], &[1]);
+        let far = canvas.layers[0].shapes[0].clone();
+        canvas.layers[0].shapes.insert(0, { let mut s = far; s.translate([900.0, 0.0]); s });
+        canvas.layers[0].rev += 1;
+        tool.sync_arrow(1, &canvas, true);
+        assert_eq!(tool.arrow_on[0].and_then(|h| h.obj), Some(crate::canvas::hit::ObjRef::Shape(1)));
+        // The one let go in the open likewise.
+        let (mut tool, mut canvas) = arrow_slide(RouteKind::Curved);
+        draw_arrow(&mut tool, &mut canvas, [50.0, 30.0], [150.0, 400.0]);
+        tool.sync_arrow(0, &canvas, true);
+        tool.sync_arrow(0, &canvas, true);
+        assert!(tool.loose.is_some());
+        canvas.delete_objects(0, &[], &[0]);
+        tool.sync_arrow(0, &canvas, true);
+        assert!(tool.loose.is_none());
+    }
+
+    #[test]
+    fn the_magnet_off_leaves_arrows_free_unless_alt_is_held() {
+        let (mut tool, mut canvas) = arrow_slide(RouteKind::Straight);
+        tool.select.arrow_snap = false;
+        assert!(tool.arrow_marks(Some([50.0, 30.0]), &canvas).is_empty());
+        draw_arrow(&mut tool, &mut canvas, [50.0, 30.0], [350.0, 70.0]);
+        let Some(Shape::Arrow { a, b, route, .. }) = canvas.layers[0].shapes.last() else { panic!("an arrow") };
+        assert_eq!((*a, *b), ([50.0, 30.0], [350.0, 70.0]));
+        assert!(route.as_ref().is_none_or(|r| !r.is_attached()));
+        // Alt: the very spot under the pointer, magnet or not.
+        tool.select.alt = true;
+        draw_arrow(&mut tool, &mut canvas, [50.0, 30.0], [350.0, 70.0]);
+        let r = last_route(&canvas);
+        assert!(r.is_held() && r.from.unwrap().at.is_some() && r.to.unwrap().at.is_some(), "{r:?}");
+    }
+
+    #[test]
+    fn an_arrow_drawn_on_one_picture_stays_a_plain_mark() {
+        for kind in RouteKind::ALL {
+            let (mut tool, mut canvas) = arrow_slide(kind);
+            draw_arrow(&mut tool, &mut canvas, [30.0, 30.0], [70.0, 70.0]);
+            let Some(Shape::Arrow { a, b, route, .. }) = canvas.layers[0].shapes.last() else { panic!("an arrow") };
+            assert_eq!((*a, *b), ([30.0, 30.0], [70.0, 70.0]));
+            assert!(route.as_ref().is_none_or(|r| !r.is_attached()), "{kind:?}");
+        }
+    }
+
+    /// A picture kept as its layer's background plate, 100 × 100 at `x`:
+    /// a frozen frame, or a capture from before captures were objects.
+    fn plate_at(x: f32) -> crate::canvas::canvas::LayerImage {
+        crate::canvas::canvas::LayerImage { png: vec![7; 4], size: [100, 100], logical_size: [100.0, 100.0], canvas_origin: [x, 0.0], capture_zoom: 1.0 }
+    }
+
+    #[test]
+    fn an_arrow_attaches_to_captures_never_selected_before() {
+        for kind in RouteKind::ALL {
+            // Each capture on a layer of its own, the ink on a third.
+            let (mut tool, _) = arrow_slide(kind);
+            let mut canvas = Canvas::default();
+            canvas.layers[0].image = Some(plate_at(0.0));
+            for image in [Some(plate_at(300.0)), None] {
+                canvas.layers.push(crate::canvas::canvas::Layer { image, ..Default::default() });
+            }
+            canvas.active_layer = 2;
+            assert_eq!(tool.arrow_marks(Some([50.0, 30.0]), &canvas).len(), 1, "marked under the pointer");
+            assert!(canvas.layers[0].image.is_some(), "pointing at it changes nothing");
+            draw_arrow(&mut tool, &mut canvas, [50.0, 30.0], [350.0, 70.0]);
+            let r = canvas.layers[2].shapes.last().and_then(Shape::route).expect("an arrow with a route");
+            assert!(r.is_held(), "{r:?}");
+            let (from, to) = (canvas.layers[0].shapes[0].anchor(), canvas.layers[1].shapes[0].anchor());
+            assert_eq!((r.from.unwrap().obj, r.to.unwrap().obj), (from, to));
+
+            // It follows, and undoing everything gives the captures back.
+            let tip = |c: &Canvas| c.layers[2].shapes[0].arrow_line().unwrap().last().copied().unwrap();
+            let before = tip(&canvas);
+            canvas.transform_objects(1, &[], &[0], &crate::canvas::affine::Affine::translate([500.0, 0.0]));
+            canvas.settle_arrows();
+            assert!(tip(&canvas)[0] > before[0] + 400.0);
+            canvas.undo();
+            canvas.undo();
+            assert!(canvas.layers[2].shapes.is_empty(), "one undo takes the arrow back");
+            canvas.redo();
+            canvas.settle_arrows();
+            assert_eq!(tip(&canvas), before);
+            canvas.undo();
+            canvas.undo();
+            assert!(canvas.layers[0].image.is_some() && canvas.layers[1].image.is_some(), "as they were");
+        }
+    }
+
+    #[test]
+    fn a_capture_and_an_object_on_the_same_layer_can_be_joined() {
+        for flipped in [false, true] {
+            let (mut tool, mut canvas) = arrow_slide(RouteKind::Curved);
+            // The box on the left is 0; the capture lies where the other was.
+            canvas.delete_objects(0, &[], &[1]);
+            canvas.layers[0].image = Some(plate_at(300.0));
+            let (a, b) = ([50.0, 30.0], [350.0, 70.0]);
+            if flipped { draw_arrow(&mut tool, &mut canvas, b, a) } else { draw_arrow(&mut tool, &mut canvas, a, b) }
+            let shapes = &canvas.layers[0].shapes;
+            assert!(matches!(shapes[..], [Shape::Raster { .. }, Shape::Rect { .. }, Shape::Arrow { .. }]), "{}", shapes.len());
+            let r = last_route(&canvas);
+            let ends = (r.from.expect("attached").obj, r.to.expect("attached").obj);
+            let (capture, rect) = (shapes[0].anchor(), shapes[1].anchor());
+            assert_eq!(ends, if flipped { (capture, rect) } else { (rect, capture) });
+        }
     }
 }

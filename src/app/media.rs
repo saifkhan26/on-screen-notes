@@ -533,6 +533,7 @@ pub(super) fn media_shape(
         group: 0,
         tags,
         turn: 0.0,
+        anchor: 0,
         link: 0,
         paper: None,
         grain: None,

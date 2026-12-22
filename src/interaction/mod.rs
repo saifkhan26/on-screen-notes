@@ -92,7 +92,14 @@ pub fn react_tool_shortcut(
     if let Some(b) = t.rect           { if b.matches(key, mods) { tool.kind = ToolKind::Rect;       return; }}
     if let Some(b) = t.ellipse        { if b.matches(key, mods) { tool.kind = ToolKind::Ellipse;    return; }}
     if let Some(b) = t.freehand_arrow { if b.matches(key, mods) { tool.kind = ToolKind::FreehandArrow; return; }}
-    if let Some(b) = t.arrow          { if b.matches(key, mods) { tool.kind = ToolKind::Arrow;      return; }}
+    if let Some(b) = t.arrow          { if b.matches(key, mods) {
+        // Again: the next way for arrows to run.
+        if tool.kind == ToolKind::Arrow {
+            tool.route_kind = tool.route_kind.next();
+        }
+        tool.kind = ToolKind::Arrow;
+        return;
+    }}
     if let Some(b) = t.line           { if b.matches(key, mods) { tool.kind = ToolKind::Line;       return; }}
     // The toolbar's filled-shape button, for the next rectangle or
     // ellipse drawn (and the selected ones: the app follows it).

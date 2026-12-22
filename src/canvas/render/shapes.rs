@@ -2,6 +2,7 @@
 //! labels and their boxes, and dashed borders.
 
 use super::*;
+use crate::canvas::portal::PortalLink;
 
 /// Number of seconds a laser-pointer stroke takes to fade from full
 /// opacity to zero after the user lifts the pen. Tuned for "trail
@@ -172,7 +173,7 @@ pub(super) fn paint_shape(
                 }
             }
         }
-        Shape::Ellipse { a, b, color, stroke_width, border, rotation, filled, .. } => {
+        Shape::Ellipse { a, b, color, stroke_width, border, rotation, filled, portal, .. } => {
             // egui has no native ellipse stroke; approximate with a
             // 64-segment polyline.
             let cx = (a[0] + b[0]) * 0.5;
@@ -195,6 +196,11 @@ pub(super) fn paint_shape(
                 })
                 .collect();
             let stroke = egui::Stroke::new(*stroke_width * zoom, col(*color, layer_opacity));
+            if let Some(portal) = portal {
+                let r = rx.min(ry) * zoom;
+                paint_portal(painter, &pts, to_screen([cx, cy]), r, layer_opacity, stroke, &portal.link);
+                return;
+            }
             if *filled {
                 // The last point repeats the first.
                 painter.add(egui::Shape::convex_polygon(pts[..N].to_vec(), stroke.color, egui::Stroke::NONE));
@@ -222,41 +228,27 @@ pub(super) fn paint_shape(
                 }
             }
         }
-        Shape::Arrow { a, b, color, stroke_width, border, .. } => {
+        Shape::Arrow { color, stroke_width, border, .. } => {
             let w = *stroke_width * zoom;
             let c = col(*color, layer_opacity);
-            let sa = to_screen(*a);
-            let sb = to_screen(*b);
+            let line = shape.arrow_line().unwrap_or_default();
+            let pts: Vec<egui::Pos2> = line.iter().map(|p| to_screen(*p)).collect();
 
             // Shaft: solid round-capped, or dashed-animated.
             match border {
-                BorderStyle::Solid => {
-                    paint_round_line(painter, sa, sb, w, c);
-                }
-                BorderStyle::DashedAnimated => {
-                    let stroke = egui::Stroke::new(w, c);
-                    paint_dashed_polyline(painter, &[sa, sb], stroke, zoom);
-                }
+                BorderStyle::Solid => paint_round_polyline(painter, &pts, w, c),
+                BorderStyle::DashedAnimated => paint_dashed_polyline(painter, &pts, egui::Stroke::new(w, c), zoom),
             }
 
-            // Two head lines fan out from `b`, ±25° from the shaft, length
-            // proportional to stroke width so the arrowhead always looks
-            // in scale with the line. Both head lines use round caps and
-            // the joint at `b` is covered by the shaft's end disc.
-            let dx = b[0] - a[0];
-            let dy = b[1] - a[1];
-            let len = (dx * dx + dy * dy).sqrt().max(1e-6);
-            let ux = dx / len;
-            let uy = dy / len;
-            let head_len = (stroke_width * 4.5).max(10.0);
-            let theta: f32 = 25.0_f32.to_radians();
-            let (s1, c1) = (theta.sin(), theta.cos());
-            let h1 = [b[0] - (ux * c1 - uy * s1) * head_len,
-                     b[1] - (ux * s1 + uy * c1) * head_len];
-            let h2 = [b[0] - (ux * c1 + uy * s1) * head_len,
-                     b[1] - (-ux * s1 + uy * c1) * head_len];
-            paint_round_line(painter, sb, to_screen(h1), w, c);
-            paint_round_line(painter, sb, to_screen(h2), w, c);
+            // Two head lines fan out from the tip, length proportional to
+            // stroke width so the arrowhead always looks in scale with the
+            // line. Both use round caps, and the joint at the tip is
+            // covered by the shaft's end disc.
+            if let Some(tip) = pts.last() {
+                for h in crate::canvas::arrow::head_ends(&line, crate::canvas::arrow::head_len(*stroke_width)) {
+                    paint_round_line(painter, *tip, to_screen(h), w, c);
+                }
+            }
         }
         // A picture still loading (or unreadable) shows as a faint box,
         // so the slide's layout is there at once; a fill shows nothing
@@ -358,6 +350,152 @@ pub(super) fn paint_shape(
             }
         }
     }
+}
+
+/// The text in a circle, as shares of its radius: the sizes the slide's
+/// name is tried at, the small line over it and the gap between them, and
+/// how far out the text may reach.
+const NAME_SIZES: [f32; 5] = [0.34, 0.31, 0.28, 0.25, 0.225];
+const NUMBER_SIZE: f32 = 0.2;
+const NUMBER_GAP: f32 = 0.04;
+const TEXT_REACH: f32 = 0.88;
+/// A line's height, in units of its text size.
+const LINE: f32 = 1.2;
+
+/// A circle that leads to another slide (`canvas::portal`), drawn like the
+/// UI's cards: a disc of dark glass with a soft shadow, that slide's name in
+/// it and its number, small, over the name. The ring is the arrows' colour,
+/// broken once the partner is gone. `ring` is the outline, closed, on
+/// screen, `r` its radius.
+#[allow(clippy::too_many_arguments)]
+fn paint_portal(
+    painter: &egui::Painter,
+    ring: &[egui::Pos2],
+    centre: egui::Pos2,
+    r: f32,
+    opacity: f32,
+    stroke: egui::Stroke,
+    link: &PortalLink,
+) {
+    use crate::ui::theme;
+    let bounds = egui::Rect::from_points(ring);
+    if !painter.clip_rect().expand(r).intersects(bounds) {
+        return;
+    }
+    let shadow = egui::epaint::Shadow {
+        offset: egui::vec2(0.0, r * 0.09),
+        blur: r * 0.42,
+        spread: 0.0,
+        color: egui::Color32::from_black_alpha((110.0 * opacity) as u8),
+    };
+    painter.add(shadow.as_shape(bounds, egui::Rounding::same(r)));
+    let disc = col(crate::canvas::shape::PORTAL_DISC, opacity);
+    painter.add(egui::Shape::convex_polygon(ring[..ring.len() - 1].to_vec(), disc, egui::Stroke::NONE));
+    if *link == PortalLink::Gone {
+        // Still, unlike a dashed border: nothing repaints for it.
+        let faint = egui::Stroke::new(stroke.width, stroke.color.gamma_multiply(0.75));
+        painter.extend(egui::Shape::dashed_line(ring, faint, (r * 0.16).max(2.0), (r * 0.13).max(2.0)));
+    } else {
+        painter.add(egui::Shape::closed_line(ring[..ring.len() - 1].to_vec(), stroke));
+    }
+    // Too small to read: laying text out costs.
+    if r < 9.0 {
+        return;
+    }
+    let (over, name, ink) = match link {
+        PortalLink::To { slide, name } if name.trim().is_empty() => ("Slide".to_string(), (slide + 1).to_string(), theme::TEXT_PRIMARY),
+        PortalLink::To { slide, name } => ((slide + 1).to_string(), name.trim().to_string(), theme::TEXT_PRIMARY),
+        PortalLink::Unread => (String::new(), "…".to_string(), theme::TEXT_MUTED),
+        PortalLink::Gone => (String::new(), "Link is gone".to_string(), theme::TEXT_MUTED),
+    };
+    let family = egui::FontFamily::Name("semibold".into());
+    // Measured at one size, whatever the zoom: egui keeps the layout.
+    let wide = |s: &str| text_line_width(painter, s, 16.0, &family) / 16.0;
+    let (size, lines) = if matches!(link, PortalLink::To { name, .. } if name.trim().is_empty()) {
+        (0.66, vec![name])
+    } else {
+        lines_in_disc(&name, !over.is_empty(), wide)
+    };
+    let line = |words: &str, size: f32, top: f32, ink: egui::Color32| {
+        let (size, w) = (size * r, wide(words) * size * r);
+        paint_text_line(painter, centre + egui::vec2(-w * 0.5, top * r), words, size, &family, ink.gamma_multiply(opacity), 0.0);
+    };
+    let head = if over.is_empty() { 0.0 } else { NUMBER_SIZE * LINE + NUMBER_GAP };
+    let mut top = -(head + lines.len() as f32 * size * LINE) * 0.5;
+    if !over.is_empty() {
+        line(&over, NUMBER_SIZE, top, theme::TEXT_MUTED);
+        top += head;
+    }
+    for words in &lines {
+        line(words, size, top, ink);
+        top += size * LINE;
+    }
+}
+
+/// `name` broken into the lines a circle of radius 1 has room for, and
+/// their text size: as large as it all fits, on three lines at most, else
+/// the smallest, cut short. `numbered` leaves room for the slide's number
+/// over it. `wide` measures text of size 1.
+fn lines_in_disc(name: &str, numbered: bool, wide: impl Fn(&str) -> f32) -> (f32, Vec<String>) {
+    const MOST: usize = 3;
+    let head = if numbered { NUMBER_SIZE * LINE + NUMBER_GAP } else { 0.0 };
+    // How wide line `k` of `n` may be: the circle's width where the line's
+    // top or bottom is further out.
+    let room = |size: f32, n: usize, k: usize| {
+        let top = -(head + n as f32 * size * LINE) * 0.5 + head + k as f32 * size * LINE;
+        let out = top.abs().max((top + size * LINE).abs());
+        2.0 * (TEXT_REACH * TEXT_REACH - out * out).max(0.0).sqrt() / size
+    };
+    let words: Vec<&str> = name.split_whitespace().collect();
+    for size in NAME_SIZES {
+        for n in 1..=MOST {
+            let mut lines = vec![String::new()];
+            let all = words.iter().all(|word| {
+                let k = lines.len() - 1;
+                let longer = if lines[k].is_empty() { word.to_string() } else { format!("{} {word}", lines[k]) };
+                if wide(&longer) <= room(size, n, k) {
+                    lines[k] = longer;
+                    return true;
+                }
+                if lines[k].is_empty() || lines.len() == n || wide(word) > room(size, n, k + 1) {
+                    return false;
+                }
+                lines.push(word.to_string());
+                true
+            });
+            if all && lines.len() == n {
+                return (size, lines);
+            }
+        }
+    }
+    // Too long, or a word wider than the circle: filled letter by letter.
+    let size = NAME_SIZES[NAME_SIZES.len() - 1];
+    let mut lines = vec![String::new()];
+    let mut rest = words.join(" ");
+    while let Some(c) = rest.chars().next() {
+        let k = lines.len() - 1;
+        let last = k + 1 == MOST;
+        let longer = format!("{}{c}", lines[k]);
+        if wide(&longer) <= room(size, MOST, k) {
+            lines[k] = longer;
+            rest.remove(0);
+        } else if !last && !lines[k].is_empty() {
+            // The line ends at its last space, when that is not far back.
+            if let Some(at) = lines[k].rfind(' ').filter(|&at| c != ' ' && lines[k].len() - at <= 9) {
+                rest.insert_str(0, &lines[k][at + 1..]);
+                lines[k].truncate(at);
+            }
+            rest = rest.trim_start().to_string();
+            lines.push(String::new());
+        } else {
+            while !lines[k].is_empty() && wide(&format!("{}…", lines[k].trim_end())) > room(size, MOST, k) {
+                lines[k].pop();
+            }
+            lines[k] = format!("{}…", lines[k].trim_end());
+            break;
+        }
+    }
+    (size, lines)
 }
 
 /// Largest text, in physical pixels, that glyphs are rasterised at.
@@ -705,6 +843,19 @@ pub(super) fn paint_round_line(
     }
 }
 
+/// `paint_round_line` through more points than two.
+fn paint_round_polyline(painter: &egui::Painter, pts: &[egui::Pos2], width: f32, color: egui::Color32) {
+    if let [a, b] = pts {
+        return paint_round_line(painter, *a, *b, width, color);
+    }
+    let (Some(a), Some(b)) = (pts.first(), pts.last()) else { return };
+    painter.add(egui::Shape::line(pts.to_vec(), egui::Stroke::new(width, color)));
+    let r = width * 0.5;
+    if r >= 0.5 {
+        painter.circle_filled(*a, r, color);
+        painter.circle_filled(*b, r, color);
+    }
+}
 
 #[cfg(test)]
 mod dash_tests {
@@ -756,16 +907,16 @@ mod dash_tests {
         use crate::canvas::shape::BorderStyle::{DashedAnimated as Dashed, Solid};
         let orange = [255, 160, 40, 255];
         let rect = |a: [f32; 2], b: [f32; 2], border, filled, rotation| Shape::Rect {
-            a, b, color: orange, stroke_width: 14.0, border, filled, rotation, pin: 0, group: 0, tags: Vec::new(), turn: 0.0,
+            a, b, color: orange, stroke_width: 14.0, border, filled, rotation, pin: 0, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0,
         };
         let ellipse = |a: [f32; 2], b: [f32; 2], border, filled| Shape::Ellipse {
-            a, b, color: orange, stroke_width: 14.0, border, filled, rotation: 0.0, pin: 0, group: 0, tags: Vec::new(), turn: 0.0,
+            a, b, color: orange, stroke_width: 14.0, border, filled, rotation: 0.0, pin: 0, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0, portal: None,
         };
         let shapes = vec![
             rect([30.0, 30.0], [230.0, 170.0], Dashed, false, 0.0),
             ellipse([270.0, 30.0], [500.0, 170.0], Dashed, false),
-            Shape::Line { a: [540.0, 40.0], b: [860.0, 160.0], color: orange, stroke_width: 14.0, border: Dashed, pin: 0, group: 0, tags: Vec::new(), turn: 0.0 },
-            Shape::Arrow { a: [540.0, 120.0], b: [860.0, 200.0], color: [40, 120, 255, 140], stroke_width: 10.0, border: Dashed, pin: 0, group: 0, tags: Vec::new(), turn: 0.0 },
+            Shape::Line { a: [540.0, 40.0], b: [860.0, 160.0], color: orange, stroke_width: 14.0, border: Dashed, pin: 0, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0 },
+            Shape::Arrow { a: [540.0, 120.0], b: [860.0, 200.0], color: [40, 120, 255, 140], stroke_width: 10.0, border: Dashed, pin: 0, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0, route: None },
             rect([30.0, 230.0], [230.0, 380.0], Solid, true, 0.0),
             ellipse([270.0, 230.0], [500.0, 380.0], Solid, true),
             rect([560.0, 240.0], [760.0, 360.0], Solid, true, 0.3),
@@ -778,6 +929,41 @@ mod dash_tests {
                 paint_shape(&painter, &|p: [f32; 2]| egui::pos2(p[0], p[1]), s, 1.0, 1.0, None);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod disc_tests {
+    use super::*;
+
+    /// Whatever a slide is called, its name stays inside the circle and as
+    /// much of it shows as there is room for.
+    #[test]
+    fn a_slides_name_fits_its_circle() {
+        let wide = |s: &str| s.chars().count() as f32 * 0.55;
+        let check = |name: &str| {
+            let (size, lines) = lines_in_disc(name, true, wide);
+            let head = NUMBER_SIZE * LINE + NUMBER_GAP;
+            let top = -(head + lines.len() as f32 * size * LINE) * 0.5 + head;
+            for (k, l) in lines.iter().enumerate() {
+                for y in [top + k as f32 * size * LINE, top + (k + 1) as f32 * size * LINE] {
+                    let out = (wide(l) * size * 0.5).hypot(y);
+                    assert!(out <= TEXT_REACH + 1e-3, "{name:?}: line {l:?} reaches {out}");
+                }
+                assert!(!l.is_empty() && l.trim() == l, "{name:?}: {lines:?}");
+            }
+            (size, lines)
+        };
+        assert_eq!(check("Poses"), (NAME_SIZES[0], vec!["Poses".to_string()]), "a short one is large");
+        let (size, lines) = check("Hands and feet");
+        assert!(size > 0.25 && lines.join(" ") == "Hands and feet", "{size} {lines:?}");
+        let (_, lines) = check("Character sheets and poses for the walk cycle of the second film");
+        assert!(lines.len() == 3 && lines[0] == "Character" && lines[2].ends_with('…'), "{lines:?}");
+        let (_, lines) = check("CharacterSheetsAndPosesForTheWalkCycleFinal2");
+        assert!(lines.len() == 3 && lines[0].starts_with("Character") && lines[2].ends_with('…'), "{lines:?}");
+        for name in ["a", "日本語のスライドの名前がとても長い場合", "x y z w v u t s r q p o n m l k", "  spaced   out  name "] {
+            check(name);
+        }
     }
 }
 

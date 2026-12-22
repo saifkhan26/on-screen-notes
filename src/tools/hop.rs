@@ -5,9 +5,14 @@
 //! selection steps inside it (Enter, or an Alt+click on a member); then
 //! hops go from member to member of that group only, and stepping out
 //! takes the whole group again.
+//!
+//! Where an arrow leaves the selection the way a key points, `follow` goes
+//! along it instead, through the circles that join slides too.
 
-use crate::canvas::canvas::Layer;
+use crate::canvas::canvas::{Canvas, Joined, Layer};
 use crate::canvas::hit::{ObjRef, Selection};
+use crate::canvas::portal::PortalSpot;
+use crate::canvas::shape::Shape;
 use crate::canvas::units::bounds_of;
 
 /// Which way a hop goes, on screen.
@@ -31,16 +36,111 @@ impl Dir {
             Dir::Down => "down",
         }
     }
+
+    fn back(self) -> Dir {
+        match self {
+            Dir::Left => Dir::Right,
+            Dir::Right => Dir::Left,
+            Dir::Up => Dir::Down,
+            Dir::Down => Dir::Up,
+        }
+    }
+
+    /// How much of the unit vector `v` goes this way: 1 all of it, 0 none,
+    /// below 0 the other way.
+    fn share(self, v: [f32; 2]) -> f32 {
+        match self {
+            Dir::Left => -v[0],
+            Dir::Right => v[0],
+            Dir::Up => -v[1],
+            Dir::Down => v[1],
+        }
+    }
 }
 
 /// The selection, `dir`'s nearest object on `l` (see `pick`): another
 /// member of the group the selection is inside, else another group or
 /// object outside a group. `None` when nothing is that way.
 pub fn hop(l: &Layer, sel: &Selection, dir: Dir) -> Option<Selection> {
-    let from = bounds_of(l, &sel.strokes, &sel.shapes)?;
-    let targets = targets(l, sel);
-    let i = pick(from, targets.iter().map(|(_, b)| *b), dir)?;
-    targets.into_iter().nth(i).map(|(s, _)| s)
+    hop_among(l, sel, dir, |_| true)
+}
+
+/// `hop` past the arrows that join two objects: with `follow` they are
+/// ways to go, not places to stop at.
+pub fn hop_past_arrows(l: &Layer, sel: &Selection, dir: Dir) -> Option<Selection> {
+    let joins = |i: usize| l.shapes.get(i).and_then(Shape::route).is_some_and(|r| r.is_held());
+    hop_among(l, sel, dir, |s| !(s.strokes.is_empty() && s.shapes.iter().all(|&i| joins(i))))
+}
+
+/// Where a hop along an arrow goes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    /// To this, on this layer.
+    To(usize, Selection),
+    /// Through circle `circle` (`canvas::portal`) to the slide it leads to.
+    /// `sel` on `layer` is the circle, for when there is no way through.
+    Through { circle: u64, layer: usize, sel: Selection },
+}
+
+/// Along an arrow that leaves the selection the way of `dir`, to what is
+/// at its other end, whichever end has the head. An arrow setting out
+/// within 45° of `dir` counts, else one whose other end lies wholly that
+/// way, unless the nearest object does too and is the better pick. Of
+/// several, the one `pick` takes. A selected circle is also gone through
+/// straight on: away from an arrow on it. `None` when no arrow goes that
+/// way.
+pub fn follow(c: &Canvas, sel: &Selection, dir: Dir) -> Option<Step> {
+    const ALONG: f32 = 0.7;
+    let layer = c.layers.get(c.active_layer)?;
+    let from = bounds_of(layer, &sel.strokes, &sel.shapes)?;
+    let joined = c.joined(c.active_layer, sel);
+    let boxed = |j: &Joined| {
+        let s = one(j.obj);
+        bounds_of(&c.layers[j.layer], &s.strokes, &s.shapes)
+    };
+    let ends: Vec<(Joined, [f32; 4])> = joined.iter().filter_map(|j| Some((*j, boxed(j)?))).collect();
+    let best = |ends: Vec<&(Joined, [f32; 4])>| {
+        // One an arrow goes round to may not lie that way at all.
+        let i = pick(from, ends.iter().map(|e| e.1), dir).or_else(|| nearest_of(from, ends.iter().map(|e| e.1)))?;
+        Some(ends[i].0)
+    };
+    let past = |b: [f32; 4]| facing_right(b, dir)[0] >= facing_right(from, dir)[2];
+    let along = best(ends.iter().filter(|(j, _)| dir.share(j.way) >= ALONG).collect());
+    let aside = || {
+        let j = best(ends.iter().filter(|(_, b)| past(*b)).collect())?;
+        let Some(near) = hop_past_arrows(layer, sel, dir) else { return Some(j) };
+        let b = bounds_of(layer, &near.strokes, &near.shapes)?;
+        let same = j.layer == c.active_layer && near.contains(j.obj);
+        (same || !past(b) || pick(from, [boxed(&j)?, b], dir) == Some(0)).then_some(j)
+    };
+    if let Some(j) = along.or_else(aside) {
+        let there = &c.layers[j.layer];
+        let sel = match inside_group(layer, sel).filter(|&g| j.layer == c.active_layer && there.group_of(j.obj) == g) {
+            Some(_) => one(j.obj),
+            None => whole(there, j.obj),
+        };
+        return Some(match circle_at(there, j.obj) {
+            Some(circle) => Step::Through { circle, layer: j.layer, sel },
+            None => Step::To(j.layer, sel),
+        });
+    }
+    let circle = match (&sel.strokes[..], &sel.shapes[..]) {
+        ([], [i]) => circle_at(layer, ObjRef::Shape(*i))?,
+        _ => return None,
+    };
+    let straight_on = joined.iter().any(|j| dir.back().share(j.way) >= ALONG);
+    straight_on.then(|| Step::Through { circle, layer: c.active_layer, sel: sel.clone() })
+}
+
+/// Where coming out of `circle` on slide `c` leads: to the one object it is
+/// joined to, else to the circle itself, to choose from there. `None` when
+/// the circle is on a hidden layer.
+pub fn beyond(c: &Canvas, circle: PortalSpot) -> Option<(usize, Selection)> {
+    c.layers.get(circle.layer).filter(|l| l.visible && l.opacity > 0.0)?;
+    let at = one(ObjRef::Shape(circle.shape));
+    let joined = c.joined(circle.layer, &at);
+    let only = joined.first().filter(|f| joined.iter().all(|j| (j.layer, j.obj) == (f.layer, f.obj)));
+    Some(only.map_or((circle.layer, at), |j| (j.layer, whole(&c.layers[j.layer], j.obj))))
 }
 
 /// The group the selection is inside: everything selected is in it, and
@@ -110,6 +210,34 @@ pub fn pick(from: [f32; 4], boxes: impl IntoIterator<Item = [f32; 4]>, dir: Dir)
 }
 
 // ---- inside ----------------------------------------------------------------
+
+fn hop_among(l: &Layer, sel: &Selection, dir: Dir, stop: impl Fn(&Selection) -> bool) -> Option<Selection> {
+    let from = bounds_of(l, &sel.strokes, &sel.shapes)?;
+    let mut targets = targets(l, sel);
+    targets.retain(|(s, _)| stop(s));
+    let i = pick(from, targets.iter().map(|(_, b)| *b), dir)?;
+    targets.into_iter().nth(i).map(|(s, _)| s)
+}
+
+/// Of `boxes`, the one whose middle is nearest the middle of `from`.
+fn nearest_of(from: [f32; 4], boxes: impl Iterator<Item = [f32; 4]>) -> Option<usize> {
+    let off = |b: [f32; 4]| (b[0] + b[2] - from[0] - from[2]).hypot(b[1] + b[3] - from[1] - from[3]);
+    boxes.map(off).enumerate().min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
+}
+
+/// `obj` as a click takes it: with the rest of its group.
+fn whole(l: &Layer, obj: ObjRef) -> Selection {
+    match l.group_of(obj) {
+        0 => one(obj),
+        g => l.group_members(g),
+    }
+}
+
+/// The id of the circle that `obj` is, if it is one.
+fn circle_at(l: &Layer, obj: ObjRef) -> Option<u64> {
+    let ObjRef::Shape(i) = obj else { return None };
+    Some(l.shapes.get(i)?.portal()?.id)
+}
 
 /// The group every selected object is in, when they share one.
 fn only_group(l: &Layer, sel: &Selection) -> Option<u64> {
@@ -322,5 +450,126 @@ mod tests {
         assert_eq!(nearest(&l, [25.0, 10.0]), Some(shapes(&[0, 1])), "inside the group's gap: the group");
         assert_eq!(nearest(&l, [10.0, 80.0]), Some(shapes(&[3])));
         assert_eq!(nearest(&Layer::default(), [0.0, 0.0]), None);
+    }
+
+    // ---- along arrows ---------------------------------------------------
+
+    use crate::canvas::arrow::RouteKind;
+    use crate::canvas::shape::BorderStyle;
+
+    /// Boxes, and arrows of this kind from the middle of one to that of
+    /// another, after them in the layer.
+    fn board(kind: RouteKind, boxes: &[[f32; 4]], arrows: &[(usize, usize)]) -> Canvas {
+        let mut c = Canvas::default();
+        for b in boxes {
+            c.add_shape(rect([b[0], b[1]], [b[2], b[3]]));
+        }
+        for &(from, to) in arrows {
+            let mid = |i: usize| [(boxes[i][0] + boxes[i][2]) * 0.5, (boxes[i][1] + boxes[i][3]) * 0.5];
+            let hold = |i: usize| c.arrow_target(mid(i), 1.0, false).filter(|h| h.obj == Some(ObjRef::Shape(i)));
+            let (a, b) = (hold(from).expect("a box"), hold(to).expect("a box"));
+            let arrow = Shape::Arrow { a: mid(from), b: mid(to), color: [0, 0, 0, 255], stroke_width: 4.0, border: BorderStyle::Solid, pin: 0, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0, route: None };
+            c.add_arrow(arrow, kind, Some(a), Some(b));
+        }
+        c.settle_arrows();
+        c
+    }
+
+    fn to(i: usize) -> Option<Step> {
+        Some(Step::To(0, shapes(&[i])))
+    }
+
+    #[test]
+    fn an_arrow_is_followed_past_what_is_nearer_both_ways() {
+        for kind in RouteKind::ALL {
+            // [0] [1] [2]: 0 is joined to 2, over 1.
+            let c = board(kind, &[[0.0, 0.0, 40.0, 40.0], [60.0, 0.0, 100.0, 40.0], [300.0, 0.0, 340.0, 40.0]], &[(0, 2)]);
+            assert_eq!(hop_past_arrows(&c.layers[0], &shapes(&[0]), Dir::Right), Some(shapes(&[1])), "the nearest");
+            assert_eq!(follow(&c, &shapes(&[0]), Dir::Right), to(2), "{kind:?}");
+            assert_eq!(follow(&c, &shapes(&[2]), Dir::Left), to(0), "{kind:?}: against the head too");
+            for dir in [Dir::Left, Dir::Up, Dir::Down] {
+                assert_eq!(follow(&c, &shapes(&[0]), dir), None, "{kind:?} {dir:?}: no arrow goes there");
+            }
+            assert_eq!(follow(&c, &shapes(&[1]), Dir::Right), None, "nothing holds on to 1");
+            // The arrow itself: to either end.
+            assert_eq!(follow(&c, &shapes(&[3]), Dir::Right), to(2), "{kind:?}");
+            assert_eq!(follow(&c, &shapes(&[3]), Dir::Left), to(0), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_fan_goes_out_to_the_one_in_line_and_back_from_every_one() {
+        let kids = [-120.0, -60.0, 0.0, 60.0, 120.0].map(|y| [200.0, y, 300.0, y + 40.0]);
+        let boxes: Vec<[f32; 4]> = std::iter::once([0.0, 0.0, 100.0, 40.0]).chain(kids).collect();
+        let arrows: Vec<(usize, usize)> = (1..=5).map(|i| (0, i)).collect();
+        for kind in RouteKind::ALL {
+            let c = board(kind, &boxes, &arrows);
+            assert_eq!(follow(&c, &shapes(&[0]), Dir::Right), to(3), "{kind:?}: the one in line");
+            for i in 1..=5 {
+                assert_eq!(follow(&c, &shapes(&[i]), Dir::Left), to(0), "{kind:?}: back from {i}");
+            }
+            // From one to the next the nearest object is taken, not an arrow.
+            assert_eq!(follow(&c, &shapes(&[1]), Dir::Down), None, "{kind:?}");
+            assert_eq!(hop_past_arrows(&c.layers[0], &shapes(&[1]), Dir::Down), Some(shapes(&[2])), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_branch_beside_the_way_an_arrow_leaves_is_reached_too() {
+        // 0 is joined to 1, up right, and 2, down right; 3 is a note beside
+        // 0, a little lower.
+        let mut boxes = vec![[0.0, 0.0, 100.0, 40.0], [300.0, -200.0, 400.0, -160.0], [400.0, 200.0, 500.0, 240.0], [140.0, 10.0, 240.0, 50.0]];
+        for kind in [RouteKind::Curved, RouteKind::Elbow] {
+            let c = board(kind, &boxes, &[(0, 1), (0, 2)]);
+            assert_eq!(follow(&c, &shapes(&[0]), Dir::Up), to(1), "{kind:?}");
+            assert_eq!(follow(&c, &shapes(&[0]), Dir::Down), to(2), "{kind:?}: the note is only partly below");
+            assert_eq!(hop_past_arrows(&c.layers[0], &shapes(&[0]), Dir::Down), Some(shapes(&[3])));
+        }
+        boxes[3] = [0.0, 100.0, 100.0, 140.0];
+        let c = board(RouteKind::Curved, &boxes, &[(0, 1), (0, 2)]);
+        assert_eq!(follow(&c, &shapes(&[0]), Dir::Down), None, "the note right below is what the key points at");
+    }
+
+    #[test]
+    fn what_lies_on_a_picture_is_reached_from_it_and_back() {
+        for kind in RouteKind::ALL {
+            let mut c = board(kind, &[[0.0, 0.0, 600.0, 400.0], [400.0, 150.0, 460.0, 190.0]], &[]);
+            let (a, b) = (c.arrow_target([100.0, 170.0], 1.0, true), c.arrow_target([430.0, 170.0], 1.0, false));
+            assert_eq!((a.unwrap().obj, b.unwrap().obj), (Some(ObjRef::Shape(0)), Some(ObjRef::Shape(1))));
+            let arrow = Shape::Arrow { a: [100.0, 170.0], b: [430.0, 170.0], color: [0, 0, 0, 255], stroke_width: 4.0, border: BorderStyle::Solid, pin: 0, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0, route: None };
+            c.add_arrow(arrow, kind, a, b);
+            c.settle_arrows();
+            assert_eq!(follow(&c, &shapes(&[0]), Dir::Right), to(1), "{kind:?}");
+            assert_eq!(follow(&c, &shapes(&[1]), Dir::Left), to(0), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_group_is_followed_from_and_landed_on_whole() {
+        let boxes = [[0.0, 0.0, 40.0, 40.0], [0.0, 60.0, 40.0, 100.0], [300.0, 0.0, 340.0, 40.0], [300.0, 60.0, 340.0, 100.0]];
+        let mut c = board(RouteKind::Curved, &boxes, &[(0, 2), (2, 3)]);
+        for (i, g) in [(0, 5), (1, 5), (2, 6), (3, 6)] {
+            c.layers[0].shapes[i].set_group(g);
+        }
+        let step = |sel: &[usize], dir| match follow(&c, &shapes(sel), dir) {
+            Some(Step::To(0, s)) => s.shapes,
+            None => vec![],
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(step(&[0, 1], Dir::Right), [2, 3], "group to group");
+        assert_eq!(step(&[2, 3], Dir::Left), [0, 1]);
+        assert_eq!(step(&[2], Dir::Down), [3], "inside the group, member to member");
+        assert_eq!(step(&[2], Dir::Left), [0, 1], "an arrow leads out of it");
+    }
+
+    #[test]
+    fn what_is_hidden_is_not_followed_to() {
+        let mut c = board(RouteKind::Straight, &[[0.0, 0.0, 40.0, 40.0], [300.0, 0.0, 340.0, 40.0]], &[(0, 1)]);
+        let far = c.layers[0].shapes.remove(1);
+        c.layers.push(Layer { shapes: vec![far], ..Layer::default() });
+        c.settle_arrows();
+        assert_eq!(follow(&c, &shapes(&[0]), Dir::Right), Some(Step::To(1, shapes(&[0]))), "on to another layer");
+        c.layers[1].visible = false;
+        assert_eq!(follow(&c, &shapes(&[0]), Dir::Right), None);
     }
 }

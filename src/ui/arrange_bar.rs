@@ -36,6 +36,8 @@ pub enum BarAction {
     CopyToNewSlide,
     /// Move the selection to this slide (an index).
     MoveToSlide(usize),
+    /// Go to the slide the selected circle leads to.
+    GoToLinked,
     /// Pin the selection to every slide, or unpin it if all of it is.
     TogglePin,
     /// Mirror the selection left to right (`false`) or top to bottom.
@@ -271,6 +273,8 @@ pub fn show(
     pictures: bool,
     // The web page the one selected label or picture came from.
     page: Option<&str>,
+    // Where the one selected circle leads ("slide 3 · Name").
+    leads_to: Option<&str>,
     tag_edit: &mut Option<TagEdit>,
 ) -> Option<BarAction> {
     let pos = bar_pos(ctx);
@@ -345,6 +349,12 @@ pub fn show(
                     if editable {
                         if let Some(to) = move_btn(ui, slides, keys.arrange.move_to_slide, open_move) {
                             picked = Some(BarAction::MoveToSlide(to));
+                        }
+                    }
+                    if let Some(to) = leads_to {
+                        let tip = with_key(&format!("Go to {to} — where this circle leads (or double-click it)"), k.go_to_linked);
+                        if icon_btn(ui, egui::include_image!("../../assets/icons/go-to-linked.svg"), true, &tip) {
+                            picked = Some(BarAction::GoToLinked);
                         }
                     }
                     let tip = with_key("Show in the slide window — it pops out over the selection, or the open one shows it", k.open_in_window);

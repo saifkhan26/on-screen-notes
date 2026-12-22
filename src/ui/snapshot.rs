@@ -218,6 +218,7 @@ mod tests {
             picture: false,
             grouped: false,
             inside_group: false,
+            portal: false,
             pin: false,
             palette: &palette,
             slides: vec![String::new(); 4],
@@ -235,11 +236,11 @@ mod tests {
             crate::ui::toolbar::show(
                 ctx, &mut tool, &mut cfg.bg_opacity, &mut cfg.bg_color, &mut pal, &mut cfg.smoothing_level, &mut cfg.smoothing,
                 &mut cfg.pressure_curve, &mut cfg.ui_scale, &mut cfg.accent, &mut cfg.fit_on_slide_change,
-                (&mut cfg.shape_snap, &mut cfg.smart_guides, &mut cfg.keep_proportions),
+                (&mut cfg.shape_snap, &mut cfg.smart_guides, &mut cfg.keep_proportions, &mut cfg.follow_arrows),
                 (&mut cfg.beside_fit, &mut cfg.beside_side, &mut cfg.beside_wrap), (&mut cfg.picture_search, "", &mut cfg.browser_link, "", &mut false),
-                (None, None, None), &mut insert, &mut quit, &mut filter, &counts, &mut select, None, false, false, &keys, None,
+                (None, None, None), &mut insert, &mut quit, &mut filter, &counts, &mut select, None, false, false, &mut Default::default(), &keys, None,
             );
-            crate::ui::arrange_bar::show(ctx, 3, true, false, None, &m, &mut apart, &mut dim, &mut pack, &keys, false, None, false, &[], &[], false, None, &mut None);
+            crate::ui::arrange_bar::show(ctx, 3, true, false, None, &m, &mut apart, &mut dim, &mut pack, &keys, false, None, false, &[], &[], false, None, None, &mut None);
             crate::ui::slide_panel::show(ctx, &mut panel, &mut cfg, 10.0, &m);
             crate::ui::layer_panel::show(ctx, &mut cache, 0, &mut m);
             if with_palette {
@@ -285,9 +286,9 @@ mod tests {
             crate::ui::toolbar::show(
                 ctx, &mut tool, &mut cfg.bg_opacity, &mut cfg.bg_color, &mut pal, &mut cfg.smoothing_level, &mut cfg.smoothing,
                 &mut cfg.pressure_curve, &mut cfg.ui_scale, &mut cfg.accent, &mut cfg.fit_on_slide_change,
-                (&mut cfg.shape_snap, &mut cfg.smart_guides, &mut cfg.keep_proportions),
+                (&mut cfg.shape_snap, &mut cfg.smart_guides, &mut cfg.keep_proportions, &mut cfg.follow_arrows),
                 (&mut cfg.beside_fit, &mut cfg.beside_side, &mut cfg.beside_wrap), (&mut cfg.picture_search, "", &mut cfg.browser_link, "", &mut false),
-                (None, None, None), &mut insert, &mut quit, &mut filter, &counts, &mut select, None, false, false, &keys, None,
+                (None, None, None), &mut insert, &mut quit, &mut filter, &counts, &mut select, None, false, false, &mut Default::default(), &keys, None,
             );
         });
         shoot("duplicate-bar", [1100.0, 260.0], 1.0, &[Step::Idle], crate::app::snapshot_dup_bar);
@@ -296,6 +297,87 @@ mod tests {
     /// The arrange bar over one tagged picture: each tag a chip that
     /// finds it, the rest as a count. `OSN_SNAP_CLICK=x,y` clicks there in
     /// a second shot and prints what the bar asked for.
+    /// Two slides joined by circles, as each looks, and a circle whose
+    /// partner is gone; the bar over a selected one.
+    #[test]
+    #[ignore = "writes PNGs to OSN_SNAP_DIR"]
+    fn snapshot_portals() {
+        use crate::canvas::portal::tests_support::loose;
+        use crate::canvas::shape::Shape;
+        use crate::tools::{ActiveTool, ToolKind};
+        let words = |c: &mut Canvas, x: f32, y: f32, words: &str| {
+            c.add_shape(Shape::Text { pos: [x, y], content: words.into(), font_size: 26.0, color: [255, 255, 255, 255], rotation: 0.0, pin: 0, background: Some([40, 44, 56, 255]), group: 0, tags: Vec::new(), turn: 0.0, anchor: 0, link: 0, page: String::new() });
+        };
+        let mut a = Canvas::default();
+        for (x, y, text) in [(60.0, 180.0, "Main idea"), (60.0, 330.0, "Second idea"), (60.0, 480.0, "Third"), (60.0, 630.0, "Fourth"), (760.0, 180.0, "On the dark side"), (760.0, 330.0, "A long name"), (760.0, 480.0, "In white"), (760.0, 630.0, "Its partner was deleted")] {
+            words(&mut a, x, y, text);
+        }
+        let mut b = Canvas::default();
+        words(&mut b, 500.0, 330.0, "What it is about");
+        let mut m = CanvasManager::for_tests((0..14).map(|i| match i { 0 => a.clone(), 1 => b.clone(), _ => Canvas::default() }).collect());
+        for (i, name) in [(1, "Hands"), (2, "Character sheets"), (3, "Character sheets and poses for the walk"), (4, "Moodboard"), (6, "Thumbnails v2"), (7, "Colour keys"), (9, "Old ideas")] {
+            m.rename(i, name);
+        }
+        m.set_locked(9, true);
+        let (blue, red, yellow, white) = ([70, 130, 255, 255], [220, 60, 90, 255], [255, 200, 60, 255], [255, 255, 255, 255]);
+        for (x, y, to, color) in [(80.0, 196.0, Some(1), blue), (80.0, 346.0, Some(2), red), (80.0, 496.0, Some(5), yellow), (80.0, 646.0, Some(4), [20, 20, 20, 255]), (780.0, 196.0, Some(6), blue), (780.0, 346.0, Some(3), yellow), (780.0, 496.0, Some(5), white), (780.0, 646.0, None, red)] {
+            let l = loose(m.active(), [x, y], [x + 420.0, y], color);
+            let half = m.connect_here(l).unwrap();
+            if let Some(to) = to {
+                let n = m.slide(to).unwrap().portals.len() as f32;
+                assert!(m.connect_there(to, &half, [180.0 + 700.0 * n, 346.0], 52.0));
+            }
+        }
+        m.settle_arrows();
+        let cfg = crate::config::AppConfig::default();
+        let media = crate::media::MediaHub::new();
+        let filter = crate::ui::media_filter::MediaFilter::default();
+        let keys = HotkeysConfig::default().parsed();
+        let (mut apart, mut dim, mut pack) = (true, false, crate::tools::arrange::PackMode::default());
+        let circle = m.active().layers[0].shapes.iter().position(|s| s.portal().is_some()).unwrap();
+        let from = m.active().arrow_target([80.0, 196.0], 1.0, false).unwrap();
+        for name in ["portals", "portals-selected", "portals-list", "portals-short-list", "portals-arrival"] {
+            m.go_to(usize::from(name == "portals-arrival"));
+            let few = CanvasManager::for_tests(vec![a.clone(), b.clone(), Canvas::default()]);
+            let m = if name == "portals-short-list" { &few } else { &m };
+            let mut tool = ActiveTool::from_config(&cfg);
+            tool.color = blue;
+            tool.kind = ToolKind::Select;
+            tool.select.sync(true, m.active_index(), m.active());
+            let selected = name == "portals-selected";
+            if selected {
+                tool.select.sel.shapes = vec![circle];
+            }
+            // An arrow let go in the open, and the list beside it.
+            let at = [380.0, 90.0];
+            if name.ends_with("list") {
+                let mut l = loose(m.active(), [80.0, 196.0], at, blue);
+                (l.from, l.at) = (from, at);
+                tool.kind = ToolKind::Arrow;
+                tool.loose = Some(l);
+            }
+            // Come through to the other slide: the arrow follows the pointer.
+            if name == "portals-arrival" {
+                let id = m.active().portals[0].id;
+                tool.lead_from(m.active().circle_hold(id).unwrap(), at);
+                tool.lead_to([560.0, 346.0], m.active());
+            }
+            let leads_to = m.active().layers[0].shapes.get(circle).and_then(Shape::portal).and_then(|p| p.link.slide_label()).filter(|_| selected);
+            let mut cache = crate::ui::overlay::OverlayCache::new();
+            let mut pick = crate::ui::slide_pick::SlidePick::default();
+            shoot(name, [1400.0, 780.0], 1.0, &[Step::Idle, Step::Move(egui::pos2(480.0, 190.0))], |ctx| {
+                let pins = crate::ui::overlay::PinMarks { selected: &[], handles: false, outlines: false };
+                crate::ui::overlay::show(ctx, &mut cache, m, &tool, 0, true, None, None, true, &media, &filter, pins, false, Default::default());
+                if selected {
+                    crate::ui::arrange_bar::show(ctx, 1, true, false, None, m, &mut apart, &mut dim, &mut pack, &keys, false, None, false, &[], &[], false, None, leads_to.as_deref(), &mut None);
+                }
+                if tool.loose.is_some() {
+                    crate::ui::slide_pick::show(ctx, &mut pick, egui::pos2(at[0], at[1]), m);
+                }
+            });
+        }
+    }
+
     #[test]
     #[ignore = "writes PNGs to OSN_SNAP_DIR"]
     fn snapshot_tag_chips() {
@@ -305,7 +387,7 @@ mod tests {
         let tags: Vec<(String, bool)> = [("pose", false), ("character", false), ("ref", true), ("hands", false), ("study", false)].iter().map(|(t, s)| (t.to_string(), *s)).collect();
         let mut asked = None;
         let mut draw = |ctx: &egui::Context| {
-            if let Some(a) = crate::ui::arrange_bar::show(ctx, 1, true, false, None, &m, &mut apart, &mut dim, &mut pack, &keys, false, None, false, &tags, &[], false, Some("https://x.com/kaizin/status/1"), &mut None) {
+            if let Some(a) = crate::ui::arrange_bar::show(ctx, 1, true, false, None, &m, &mut apart, &mut dim, &mut pack, &keys, false, None, false, &tags, &[], false, Some("https://x.com/kaizin/status/1"), None, &mut None) {
                 asked = Some(a);
             }
         };
@@ -323,5 +405,84 @@ mod tests {
                 None => "nothing".into(),
             });
         }
+    }
+
+    /// Arrows of every kind on a slide: many on one box, one selected, one
+    /// bent, one being drawn onto a box, and one whose tip is dragged.
+    #[test]
+    #[ignore = "writes PNGs to OSN_SNAP_DIR"]
+    fn snapshot_arrows() {
+        use crate::canvas::arrow::RouteKind;
+        use crate::canvas::shape::{BorderStyle, Shape};
+        use crate::canvas::stroke::PenSample;
+        use crate::tools::{ActiveTool, ToolKind};
+        let blue = [70, 130, 255, 255];
+        let mut c = Canvas::default();
+        let boxed = |c: &mut Canvas, x: f32, y: f32, words: &str| {
+            c.add_shape(Shape::Text { pos: [x, y], content: words.into(), font_size: 26.0, color: [255, 255, 255, 255], rotation: 0.0, pin: 0, background: Some([40, 44, 56, 255]), group: 0, tags: Vec::new(), turn: 0.0, anchor: 0, link: 0, page: String::new() });
+        };
+        // A mind map in each half of the light side, one on the dark side.
+        let mut places = Vec::new();
+        for (kind, x, y) in [(RouteKind::Curved, 40.0, 60.0), (RouteKind::Elbow, 40.0, 420.0), (RouteKind::Straight, 780.0, 60.0)] {
+            boxed(&mut c, x, y + 130.0, "Main idea");
+            for (i, words) in ["First", "Second one", "Third", "Fourth"].iter().enumerate() {
+                boxed(&mut c, x + 330.0, y + i as f32 * 85.0, words);
+            }
+            places.push((kind, x, y));
+        }
+        let join = |c: &mut Canvas, kind: RouteKind, a: [f32; 2], b: [f32; 2], border: BorderStyle| {
+            let (from, to) = (c.arrow_target(a, 1.0, false), c.arrow_target(b, 1.0, false));
+            assert!(from.is_some() && to.is_some(), "on the boxes: {a:?} {b:?}");
+            c.add_arrow(Shape::Arrow { a, b, color: blue, stroke_width: 4.0, border, pin: 0, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0, route: None }, kind, from, to);
+        };
+        for &(kind, x, y) in &places {
+            for i in 0..4 {
+                let border = if i == 3 { BorderStyle::DashedAnimated } else { BorderStyle::Solid };
+                join(&mut c, kind, [x + 60.0, y + 146.0], [x + 360.0, y + i as f32 * 85.0 + 18.0], border);
+            }
+        }
+        // An ellipse and a turned box, arrows both ways between them.
+        c.add_shape(Shape::Ellipse { a: [800.0, 480.0], b: [960.0, 600.0], color: [255, 160, 40, 255], stroke_width: 4.0, border: BorderStyle::Solid, filled: true, rotation: 0.0, pin: 0, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0, portal: None });
+        c.add_shape(Shape::Rect { a: [1150.0, 600.0], b: [1290.0, 690.0], color: [60, 180, 120, 255], stroke_width: 4.0, border: BorderStyle::Solid, filled: true, rotation: 0.4, pin: 0, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0 });
+        for kind in RouteKind::ALL {
+            join(&mut c, kind, [880.0, 530.0], [1220.0, 645.0], BorderStyle::Solid);
+        }
+        let last = c.layers[0].shapes.len() - 1;
+        c.settle_arrows();
+
+        let cfg = crate::config::AppConfig { arrow_route: RouteKind::Curved, ..Default::default() };
+        let media = crate::media::MediaHub::new();
+        let filter = crate::ui::media_filter::MediaFilter::default();
+        let paint = |name: &str, m: &CanvasManager, tool: &ActiveTool, steps: &[Step]| {
+            let mut cache = crate::ui::overlay::OverlayCache::new();
+            shoot(name, [1400.0, 780.0], 1.0, steps, |ctx| {
+                let pins = crate::ui::overlay::PinMarks { selected: &[], handles: false, outlines: false };
+                crate::ui::overlay::show(ctx, &mut cache, m, tool, 0, true, None, None, true, &media, &filter, pins, false, Default::default());
+            });
+        };
+        let mut m = CanvasManager::for_tests(vec![c]);
+        let mut tool = ActiveTool::from_config(&cfg);
+        tool.kind = ToolKind::Select;
+        tool.select.sync(true, 0, m.active());
+        tool.select.sel.shapes = vec![last];
+        paint("arrows", &m, &tool, &[Step::Idle]);
+        // Its tip on the way to a label.
+        let tip = tool.select.chrome(m.active()).handles[1].0;
+        tool.select.begin(tip, m.active_mut());
+        tool.select.drag([1130.0, 332.0]);
+        paint("arrows-tip-dragged", &m, &tool, &[Step::Idle]);
+        // One being drawn from a label's side to another label.
+        let mut tool = ActiveTool::from_config(&cfg);
+        tool.kind = ToolKind::Arrow;
+        tool.color = [220, 60, 90, 255];
+        tool.size = 5.0;
+        let at = |pos| PenSample { pos, pressure: 1.0, tilt: [0.0; 2] };
+        tool.begin(at([100.0, 206.0]), m.active_mut());
+        tool.update(at([400.0, 440.0]), m.active_mut());
+        paint("arrows-drawing", &m, &tool, &[Step::Idle]);
+        // The Arrow tool resting on the ellipse, near its top.
+        let mut tool = ActiveTool::from_config(&cfg);
+        tool.kind = ToolKind::Arrow;
+        paint("arrows-hover", &m, &tool, &[Step::Move(egui::pos2(880.0, 484.0))]);
     }
 }

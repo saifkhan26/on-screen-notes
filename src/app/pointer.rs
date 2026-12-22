@@ -619,6 +619,16 @@ impl OnScreenNotesApp {
         if let Some(poly) = self.ws.tool.pending_lasso_capture.take().filter(|_| self.canvases.active_editable()) {
             self.queue_lasso_capture(poly, ctx.pixels_per_point());
         }
+        if let Some(id) = self.ws.tool.pending_portal.take() {
+            self.follow_portal(id, ctx);
+        }
+        // An arrow let go in the open: its list of slides is drawn next
+        // frame, before anything else can happen to the slide.
+        if self.ws.tool.loose.is_some() {
+            let (slide, editable) = (self.canvases.active_index(), self.canvases.active_editable());
+            self.ws.tool.sync_arrow(slide, self.canvases.active(), editable);
+            ctx.request_repaint();
+        }
     }
 }
 

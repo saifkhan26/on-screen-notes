@@ -106,6 +106,10 @@ pub struct Stroke {
     /// `Shape::turn`. A zero is not written.
     #[serde(default, skip_serializing_if = "crate::canvas::shape::is_zero")]
     pub turn: f32,
+    /// What arrows attached to this stroke know it by, or 0; see
+    /// `Shape::Rect::anchor`. A zero is not written.
+    #[serde(default, skip_serializing_if = "crate::canvas::shape::is_unanchored")]
+    pub anchor: u64,
 
     /// Canvas units per screen pixel at the zoom the stroke was drawn at
     /// (1 / zoom). The pen draws at the toolbar size as it looks on
@@ -483,6 +487,7 @@ impl Stroke {
             group: 0,
             tags: Vec::new(),
             turn: 0.0,
+            anchor: 0,
         }
     }
 
@@ -510,6 +515,7 @@ impl Stroke {
             group: 0,
             tags: Vec::new(),
             turn: 0.0,
+            anchor: 0,
         }
     }
 
@@ -535,6 +541,7 @@ impl Stroke {
             group: 0,
             tags: Vec::new(),
             turn: 0.0,
+            anchor: 0,
         }
     }
 

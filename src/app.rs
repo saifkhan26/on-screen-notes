@@ -41,6 +41,7 @@ mod dup_check;
 pub(crate) use dup_check::snapshot_bar as snapshot_dup_bar;
 mod pins;
 mod pointer;
+mod portals;
 mod media;
 mod commands;
 mod find;
@@ -925,11 +926,11 @@ fn select_cursor(
     use egui::CursorIcon as C;
     let resize = |x: i8, y: i8| resize_cursor(state.handle_direction(x, y, canvas));
     match state.gesture {
-        Some(Gesture::Move { .. }) | Some(Gesture::Rotate { .. }) | Some(Gesture::Grab { .. }) => Some(C::Grabbing),
+        Some(Gesture::Move { .. } | Gesture::Rotate { .. } | Gesture::Grab { .. } | Gesture::MoveEnd { .. } | Gesture::Bend { .. }) => Some(C::Grabbing),
         Some(Gesture::Resize { x, y, .. }) => Some(resize(x, y)),
         Some(Gesture::Marquee { .. }) => Some(C::Crosshair),
         None => match state.hover(p, canvas) {
-            Hover::Handle(Handle::Rotate) => Some(C::Grab),
+            Hover::Handle(Handle::Rotate | Handle::End(_) | Handle::Bend) => Some(C::Grab),
             Hover::Handle(Handle::Scale { x, y }) => Some(resize(x, y)),
             // On a locked slide a drag from here pans.
             Hover::Selection if state.view_only => Some(C::Grab),

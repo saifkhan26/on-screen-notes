@@ -52,6 +52,10 @@ impl OnScreenNotesApp {
                     self.ws.move_picker_pending = true;
                 }
             }
+            K::GoToLinked => match self.selected_portal().map(|p| p.id) {
+                Some(id) => self.follow_portal(id, ctx),
+                None => say(self, "Select a circle that leads to another slide first".to_string()),
+            },
             K::Colour(i) => {
                 if let Some(&c) = self.config.palette.get(i) {
                     let (color, size) = (self.ws.tool.color, self.ws.tool.size);
@@ -336,6 +340,23 @@ impl OnScreenNotesApp {
                 self.config.shape_snap = !self.config.shape_snap;
                 self.ws.tool.shape_snap = self.config.shape_snap;
                 let msg = if self.config.shape_snap { "Shape snap on" } else { "Shape snap off" };
+                self.toast = Some((msg.to_string(), Instant::now()));
+            }
+            C::ArrowRoute(kind) => {
+                self.config.arrow_route = kind;
+                self.ws.tool.route_kind = kind;
+                self.apply_route_to_selection(kind);
+                self.toast = Some((format!("Arrows: {}", kind.name().to_lowercase()), Instant::now()));
+            }
+            C::ArrowSnap => {
+                self.config.arrow_snap = !self.config.arrow_snap;
+                self.ws.tool.select.arrow_snap = self.config.arrow_snap;
+                let msg = if self.config.arrow_snap { "Arrows attach to objects" } else { "Arrows stay where they are drawn" };
+                self.toast = Some((msg.to_string(), Instant::now()));
+            }
+            C::FollowArrows => {
+                self.config.follow_arrows = !self.config.follow_arrows;
+                let msg = if self.config.follow_arrows { "The arrow keys follow arrows" } else { "The arrow keys go to the nearest object" };
                 self.toast = Some((msg.to_string(), Instant::now()));
             }
             C::KeepProportions => {

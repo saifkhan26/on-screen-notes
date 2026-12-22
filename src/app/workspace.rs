@@ -75,6 +75,9 @@ pub(super) struct Workspace {
     /// The arrange bar's "Move to slide…" list opens next frame: its
     /// key was pressed after the bar was drawn.
     pub(super) move_picker_pending: bool,
+    /// The list of slides an arrow let go in the open can go on to, while
+    /// it is up (`ActiveTool::loose`).
+    pub(super) slide_pick: Option<ui::slide_pick::SlidePick>,
     /// Slide waiting on "Delete this slide?" — the delete key was
     /// pressed on a slide with something on it. Keys go to the dialog
     /// alone while it is up.
@@ -189,6 +192,7 @@ impl Workspace {
             show_layer_preview: false,
             ui_visible: true,
             move_picker_pending: false,
+            slide_pick: None,
             confirm_delete: None,
             confirm_edit: None,
             view_glide: None,

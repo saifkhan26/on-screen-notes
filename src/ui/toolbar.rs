@@ -13,6 +13,7 @@
 //! the button, as bound in `hotkeys.toml`.
 
 use crate::canvas::pad::{Brush, BrushGrain};
+use crate::canvas::arrow::RouteKind;
 use crate::canvas::shape::{BorderStyle, MediaType};
 use crate::canvas::smoothing::{SmoothingOptions, SmoothingType};
 use crate::canvas::stroke::StrokeStyle;
@@ -48,7 +49,7 @@ pub fn show(
     fit_slides: &mut bool,
     // Shape snap, smart guides and keep proportions on / off, in the
     // settings popup.
-    snaps: (&mut bool, &mut bool, &mut bool),
+    snaps: (&mut bool, &mut bool, &mut bool, &mut bool),
     // New media beside the selected picture: what it matches and which
     // side, in the settings popup.
     beside: (&mut BesideFit, &mut BesideSide, &mut bool),
@@ -78,6 +79,8 @@ pub fn show(
     // Rectangles or ellipses are selected: the filled-shape switch shows
     // for them.
     shapes_selected: bool,
+    // The selected arrows, for the buttons that say how arrows run.
+    arrows: &mut ArrowRow,
     // The hotkeys as bound, for the tooltips and the help panel.
     keys: &ParsedHotkeys,
     // Each pad brush's grain (`config.pad_brush_grain`) while a drawing
@@ -130,7 +133,7 @@ pub fn show(
                     interacted |= tool_btn(ui, tool, ToolKind::Rect, t.rect, "Drag out a rectangle");
                     interacted |= tool_btn(ui, tool, ToolKind::Ellipse, t.ellipse, "Drag out an ellipse");
                     interacted |= tool_btn(ui, tool, ToolKind::Line, t.line, "A straight line");
-                    interacted |= tool_btn(ui, tool, ToolKind::Arrow, t.arrow, "A straight arrow");
+                    interacted |= tool_btn(ui, tool, ToolKind::Arrow, t.arrow, "Drag from one object to another to connect them, or let go in the open to pick a slide to connect to. Started in the open it is a plain arrow. Its key again changes how arrows run");
                     interacted |= tool_btn(ui, tool, ToolKind::FreehandArrow, t.freehand_arrow, "Draw a path; an arrowhead goes on its end");
                     // Contextual: the shapes that can have a dashed border,
                     // and the ones that can be filled (or are selected).
@@ -139,6 +142,12 @@ pub fn show(
                     }
                     if matches!(tool.kind, ToolKind::Rect | ToolKind::Ellipse) || shapes_selected {
                         interacted |= fill_toggle_btn(ui, tool, t.filled_shape);
+                    }
+                    if tool.kind == ToolKind::Arrow || arrows.selected {
+                        interacted |= route_btns(ui, tool, arrows);
+                    }
+                    if tool.kind == ToolKind::Arrow {
+                        interacted |= magnet_btn(ui, tool);
                     }
                     theme::divider(ui, BTN_SIZE);
 
@@ -180,6 +189,7 @@ pub fn show(
                         shape_snap: snaps.0,
                         smart_guides: snaps.1,
                         keep_proportions: snaps.2,
+                        follow_arrows: snaps.3,
                         beside_fit: beside.0,
                         beside_side: beside.1,
                         beside_wrap: beside.2,
@@ -204,6 +214,18 @@ pub fn show(
         });
 
     interacted
+}
+
+/// The selected arrows, as the toolbar's buttons for how arrows run see
+/// them.
+#[derive(Debug, Default)]
+pub struct ArrowRow {
+    /// Arrows are selected with the Select tool: the buttons show for them.
+    pub selected: bool,
+    /// How they all run, when they run alike.
+    pub shared: Option<RouteKind>,
+    /// Set when a button is clicked.
+    pub picked: Option<RouteKind>,
 }
 
 /// A bar button's side, points.
@@ -758,6 +780,7 @@ fn help_sections(keys: &ParsedHotkeys) -> Vec<HelpSection> {
             ("Height of the shortest",   a.match_shortest_height),
             ("Height of the tallest",    a.match_tallest_height),
             ("Move to slide…",           a.move_to_slide),
+            ("Go to the linked slide",   a.go_to_linked),
             ("Flip left to right",       a.flip_horizontal),
             ("Flip top to bottom",       a.flip_vertical),
             ("A picture's colours",      a.picture_colours),
@@ -991,6 +1014,45 @@ fn fill_toggle_btn(ui: &mut egui::Ui, tool: &mut ActiveTool, key: Option<Binding
     touched(&response)
 }
 
+/// Straight, curved or right angles: how the next arrow runs, and the
+/// selected ones (the app changes them: `ArrowRow::picked`).
+fn route_btns(ui: &mut egui::Ui, tool: &mut ActiveTool, arrows: &mut ArrowRow) -> bool {
+    let mut interacted = false;
+    let now = if arrows.selected { arrows.shared } else { Some(tool.route_kind) };
+    for kind in RouteKind::ALL {
+        let (icon, about) = match kind {
+            RouteKind::Straight => (egui::include_image!("../../assets/icons/route-straight.svg"), "Arrows run straight. Drag a selected arrow's middle to bend it"),
+            RouteKind::Curved => (egui::include_image!("../../assets/icons/route-curved.svg"), "Arrows run in a soft curve. Drag a selected arrow's middle to shape it"),
+            RouteKind::Elbow => (egui::include_image!("../../assets/icons/route-elbow.svg"), "Arrows run level and upright, round the objects they join. Drag a selected arrow's middle piece to move it"),
+        };
+        let response = theme::icon_button(ui, egui::Image::new(icon), BTN_SIZE, Look::on(now == Some(kind)));
+        let response = tip(response, kind.name(), None, about);
+        if response.clicked() {
+            tool.route_kind = kind;
+            arrows.picked = Some(kind);
+            interacted = true;
+        }
+        interacted |= touched(&response);
+    }
+    interacted
+}
+
+/// Whether arrow ends attach to the objects they are put on.
+fn magnet_btn(ui: &mut egui::Ui, tool: &mut ActiveTool) -> bool {
+    let on = tool.select.arrow_snap;
+    let response = theme::icon_button(ui, egui::Image::new(egui::include_image!("../../assets/icons/magnet.svg")), BTN_SIZE, Look::on(on));
+    let response = if on {
+        tip(response, "Attach to objects", None, "Arrow ends hold on to the objects they are put on. Hold Alt to attach the very spot under the pointer")
+    } else {
+        tip(response, "Attach to objects: off", None, "Arrows stay where they are drawn. Hold Alt to attach one all the same")
+    };
+    if response.clicked() {
+        tool.select.arrow_snap = !on;
+        return true;
+    }
+    touched(&response)
+}
+
 /// Text-in-a-box switch: flips `tool.text_box`, which the Text tool
 /// reads when it places a label (and the app applies to selected
 /// labels).
@@ -1022,6 +1084,7 @@ struct Settings<'a> {
     shape_snap: &'a mut bool,
     smart_guides: &'a mut bool,
     keep_proportions: &'a mut bool,
+    follow_arrows: &'a mut bool,
     beside_fit: &'a mut BesideFit,
     beside_side: &'a mut BesideSide,
     beside_wrap: &'a mut bool,
@@ -1375,6 +1438,13 @@ fn editing_page(ui: &mut egui::Ui, s: Settings) {
         Some("Off, the sides stretch it. Text, and objects turned differently, always keep theirs"),
         |ui| theme::switch(ui, s.keep_proportions),
     );
+    theme::setting_row_more(
+        ui,
+        "Arrow keys follow arrows",
+        Some("They go to the connected object first"),
+        Some("With an object selected, an arrow key goes along the arrow that leaves it that way, through a circle to the other slide too. With none that way, or off, it goes to the nearest object"),
+        |ui| theme::switch(ui, s.follow_arrows),
+    );
 
     theme::section(ui, "New pictures");
     theme::setting_block(
@@ -1514,7 +1584,7 @@ mod tests {
             &mut cfg.ui_scale,
             &mut cfg.accent,
             &mut cfg.fit_on_slide_change,
-            (&mut cfg.shape_snap, &mut cfg.smart_guides, &mut cfg.keep_proportions),
+            (&mut cfg.shape_snap, &mut cfg.smart_guides, &mut cfg.keep_proportions, &mut cfg.follow_arrows),
             (&mut cfg.beside_fit, &mut cfg.beside_side, &mut cfg.beside_wrap),
             (&mut cfg.picture_search, "Reading pictures: 12 of 340", &mut cfg.browser_link, "Listening on 127.0.0.1:47823 · connected: Firefox", &mut false),
             (Some((r"C:\Users\Someone\AppData\Roaming\OnScreenNotes\on-screen-notes\data", &mut false)), Some(&mut cfg.hide_media_files), Some(compression)),
@@ -1526,6 +1596,7 @@ mod tests {
             None,
             false,
             false,
+            &mut ArrowRow::default(),
             &keys,
             pad_open.then_some(&mut cfg.pad_brush_grain),
         );
@@ -1585,6 +1656,10 @@ mod tests {
         rect.kind = ToolKind::Rect;
         rect.fill_shapes = true;
         shoot("toolbar-rect", size, 1.0, &[Step::Idle], |ctx| show_default(ctx, &mut cfg, &mut rect));
+        // The Arrow tool: how arrows run, and the magnet.
+        let mut arrow = ActiveTool::from_config(&crate::config::AppConfig { arrow_route: RouteKind::Curved, ..Default::default() });
+        arrow.kind = ToolKind::Arrow;
+        shoot("toolbar-arrow", size, 1.0, &[Step::Idle], |ctx| show_default(ctx, &mut cfg, &mut arrow));
         // The close button is the toolbar's last; before it, past a
         // divider (9 points, 2 of spacing each side), the help.
         let bar = ctx.memory(|m| m.area_rect(egui::Id::new("osn_toolbar"))).expect("toolbar drawn");

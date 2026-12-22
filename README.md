@@ -52,9 +52,12 @@ layers.
 - **Pen** for ink on the slide; on a **drawing pad** also Pencil (builds
   up like graphite), Marker (see-through felt tip) and Airbrush (soft
   spray that builds up while held still)
-- **Shapes**: rectangle, ellipse, straight line, straight arrow, freehand
-  arrow, with optional animated-dashed border; rectangles and ellipses
-  can be filled solid
+- **Shapes**: rectangle, ellipse, straight line, arrow, freehand arrow,
+  with optional animated-dashed border; rectangles and ellipses can be
+  filled solid
+- **Arrows that connect**: straight, curved or in right angles, from
+  object to object, following them wherever they go. See
+  [Connecting objects](#connecting-objects)
 - **Laser pointer** — strokes fade ~1 s after pen-up
 - **Spotlight** — dims everything except a square around the cursor
 - **Lasso erase** — draw a closed loop, or click corner by corner for a
@@ -209,7 +212,7 @@ the binary on first launch.
 | Eraser | `Ctrl` (hold) | Modifier — pen erases the ink it touches while held |
 | Rectangle | `R` | |
 | Ellipse | `O` | |
-| Straight arrow | `A` | |
+| Arrow | `A` | Again: straight, curved, right angles. Object to object connects them: see [Connecting objects](#connecting-objects) |
 | Freehand arrow | `Shift+A` | |
 | Straight line | toolbar only | |
 | Insert picture / video / GIF | toolbar film button, or drag & drop | See [Videos & GIFs](#videos--gifs) |
@@ -244,6 +247,73 @@ line you are about to draw (for the eraser, how far it reaches). A line
 keeps its width once drawn and scales with the view like everything
 else; the size slider re-widths selected lines the same way. Freehand
 arrows, the laser and shapes keep their size in canvas units.
+
+### Connecting objects
+
+With the Arrow tool (`A`), drag from one object to another: the arrow
+holds on to both and follows when they are moved, resized, turned,
+packed or flipped. An object can have any number of arrows. While the
+tool is out, the object under the pointer is outlined to show what an
+arrow would hold on to:
+
+- on the middle of a side (the dots) or on the edge: that very spot
+- anywhere else on the object: the object as a whole; the arrow picks
+  the side that suits it, and changes it as things move
+- with `Alt` held: the very spot under the pointer
+
+Pictures, videos, frozen frames, text, rectangles, ellipses and closed
+loops drawn with the pen can be connected, selected or not and on any
+layer; handwriting cannot. Between a picture and something lying on it,
+the end on the picture holds the spot it was put on. An arrow begun in
+the open, or drawn inside one object, is a plain arrow and stays where it
+was drawn (`Alt` at its end attaches that end all the same).
+
+The toolbar has three buttons for how arrows run while the Arrow tool is
+out or arrows are selected: **straight**, **curved** and **right
+angles** (which go round the objects they join). They set the next
+arrow and change the selected ones. The **magnet** turns connecting off;
+`Alt` still connects then.
+
+Select one arrow to change it: drag an end onto another object, or off
+it to let go; drag its middle (or the line, once connected) to bend it,
+and back again to undo the bend. Deleting an object deletes the arrows
+on it, in one undo step. Copies of connected objects are connected to
+each other when their arrow is copied with them, and moving objects to
+another slide takes the arrows between them along.
+
+**To another slide.** Drag an arrow from an object and let go in the
+open: a list of the slides opens there. Pick one, and the arrow runs into
+a circle that carries that slide's name, with its number small above it.
+You are taken to that slide, where a matching circle waits with an arrow
+on your pointer: click what it should point at. A click that misses
+changes nothing, and `Esc` leaves the arrow at the circle, to be drawn
+from there later. `Esc` or a click elsewhere on the list leaves the first
+arrow as you drew it. With many slides, type part of a name or a number
+to shorten the list; `Enter` takes the first.
+
+- Double-click a circle to go to the other one; it works on a locked
+  slide too. The arrow-out-of-circle button on the selection's bar does
+  the same, and a key can be set (`go_to_linked` in `hotkeys.toml`).
+- A circle is an object like any other: move it, resize it, recolour it,
+  and draw as many arrows to and from it as you like.
+- The circles find each other wherever they are: slides can be moved and
+  renamed, and a circle moved to another slide, or cut and pasted, still
+  leads where it did. A copy of a circle is a plain ellipse.
+- When a circle or its slide is deleted, the other one is drawn broken
+  and says so. Undo, or bring the slide back, and it works again.
+- Undo works on one slide at a time: undoing a connection here leaves the
+  other slide's circle there, broken, to be deleted.
+- A locked slide is on the list but cannot be picked.
+
+**With the arrow keys.** With an object selected, an arrow key goes along
+the arrow that leaves it that way and selects what is at the other end,
+whichever way the arrow points. Of several, the one most in line is
+taken. Through a circle it goes on to the other slide, to the object
+joined to the circle there; where that is none or more than one, to the
+circle itself. A selected circle is gone through by the key that points
+away from its arrow. When no arrow goes that way, the nearest object is
+selected, connected or not. Off in Settings → Editing → *Arrow keys follow
+arrows*, or in the command palette, they always take the nearest one.
 
 ### Dashed border
 
@@ -551,6 +621,7 @@ All hotkeys (globals + in-overlay shortcuts) are configurable via
 | Toggle floating UI | `Tab` |
 | UI bigger / smaller / back to 100 % — toolbar, panels and popups; the slides keep their size on screen (also Settings → General → UI size) | unbound; set `ui_scale_up` / `ui_scale_down` / `ui_scale_reset` (`Ctrl+=` / `Ctrl+-` / `Ctrl+0` are free to bind: egui's own zoom keys are off) |
 | Cancel pending (eyedropper / lasso / text / selection) | `Esc` |
+| Selection: next object left / right / up / down, along an arrow first ([Connecting objects](#connecting-objects)) | `←` / `→` / `↑` / `↓` |
 | Selection: delete / duplicate | `Delete` / `Ctrl+D` |
 | Selection: copy to a new slide | `Ctrl+Shift+D` |
 | Selection: group / ungroup (`Alt`+click picks one object of a group) | `Ctrl+G` / `Ctrl+Shift+G` |

@@ -457,6 +457,17 @@ pub fn show(
     } else {
         None
     };
+    // Arrows attached to what is moving go along as they will land; so does
+    // the one arrow whose end or bend is being dragged.
+    let rerouted = match (sel_preview, layer_xform) {
+        (Some((l, sel, m)), _) => manager.active().rerouted(|li, obj| (li == l && sel.contains(obj)).then_some(m)),
+        (None, Some((l, a, b))) => {
+            let m = crate::canvas::affine::Affine { a, b: 0.0, c: 0.0, d: a, tx: b[0], ty: b[1] };
+            manager.active().rerouted(|li, _| (li == l).then_some(m))
+        }
+        (None, None) if tool.kind == ToolKind::Select => tool.select.arrow_preview(manager.active()).into_iter().collect(),
+        (None, None) => Vec::new(),
+    };
     // Pre-build per-layer image-texture IDs for the active canvas
     // before opening the panel so the borrow on `cache` is released
     // before the renderer runs. Scope the temporary so the `active`
@@ -565,6 +576,7 @@ pub fn show(
                 layer_xform,
                 sel_preview,
                 hidden,
+                &rerouted,
             );
 
             // Pins, over the slide and in the order they were last
@@ -788,6 +800,21 @@ pub fn show(
                 paint_select_chrome(ui.painter(), origin, canvas.zoom, &tool.select.chrome(canvas));
             }
 
+            // Arrow tool — what the arrow's ends are on, or where one begun
+            // here would start.
+            if tool.kind == ToolKind::Arrow && show_selection && manager.active_editable() {
+                let canvas = manager.active();
+                let origin = rect.min + egui::vec2(canvas.pan[0], canvas.pan[1]);
+                let zoom = canvas.zoom.max(1e-3);
+                let hovered = ctx.input(|i| i.pointer.hover_pos()).filter(|h| {
+                    rect.contains(*h) && ctx.layer_id_at(*h).is_none_or(|l| l.order == egui::Order::Background)
+                });
+                let p = hovered.map(|h| flip.point(rect, h) - origin).map(|v| [v.x / zoom, v.y / zoom]);
+                for hold in tool.arrow_marks(p, canvas) {
+                    paint_arrow_target(ui.painter(), origin, canvas.zoom, &hold);
+                }
+            }
+
             // Pins: a faint outline and a badge on each, so they read as
             // something apart from the slide; frame and handles on the
             // selected one.
@@ -844,6 +871,7 @@ pub fn show(
                             layer_xform,
                             sel_preview,
                             None,
+                            &rerouted,
                         );
                     }
                     ctx.request_repaint();
@@ -971,6 +999,24 @@ pub fn paint_select_chrome(painter: &egui::Painter, origin: egui::Pos2, zoom: f3
         painter.rect_stroke(r, egui::Rounding::ZERO, egui::Stroke::new(2.5, egui::Color32::from_black_alpha(90)));
         painter.rect_stroke(r, egui::Rounding::ZERO, egui::Stroke::new(1.0, line));
     }
+    if let Some(h) = &chrome.target {
+        paint_arrow_target(painter, origin, zoom, h);
+    }
+    // One arrow: its line lit along the middle, so it reads as selected
+    // at any width, and a round handle at either end and in the middle.
+    if !chrome.arrow.is_empty() {
+        let pts: Vec<egui::Pos2> = chrome.arrow.iter().map(|p| to_screen(*p)).collect();
+        painter.add(egui::Shape::line(pts.clone(), egui::Stroke::new(3.0, under)));
+        painter.add(egui::Shape::line(pts, egui::Stroke::new(1.4, line)));
+        for (p, handle) in &chrome.handles {
+            // The middle one smaller: the ends are what is dragged most.
+            let r = if *handle == crate::tools::select_tool::Handle::Bend { 4.0 } else { 5.5 };
+            let p = to_screen(*p);
+            painter.circle_filled(p, r + 1.5, under);
+            painter.circle_filled(p, r, egui::Color32::WHITE);
+            painter.circle_stroke(p, r, egui::Stroke::new(1.4, knob));
+        }
+    }
     // Smart guides the moving selection lined up on: dashed over a dark
     // halo, so they read apart from the selection's solid frame.
     for g in &chrome.guides {
@@ -1024,8 +1070,32 @@ pub fn paint_select_chrome(painter: &egui::Painter, origin: egui::Pos2, zoom: f3
                     painter.rect_filled(inner, egui::Rounding::same(1.0), egui::Color32::WHITE);
                     painter.rect_stroke(inner, egui::Rounding::same(1.0), egui::Stroke::new(1.4, knob));
                 }
+                // An arrow's, which has no frame: drawn above.
+                crate::tools::select_tool::Handle::End(_) | crate::tools::select_tool::Handle::Bend => {}
             }
         }
+    }
+}
+
+/// What an arrow's end would hold on to: a line round the object, a dot on
+/// each side's middle, and the spot it takes filled in. With none filled
+/// it holds the object as a whole. Laid out like `paint_select_chrome`.
+pub fn paint_arrow_target(painter: &egui::Painter, origin: egui::Pos2, zoom: f32, hold: &crate::canvas::canvas::Hold) {
+    let to_screen = |p: [f32; 2]| egui::pos2(origin.x + p[0] * zoom, origin.y + p[1] * zoom);
+    let line = crate::ui::theme::chrome_line();
+    let under = crate::ui::theme::CHROME_UNDER;
+    let round: Vec<egui::Pos2> = hold.body.outline(2.0 / zoom.max(1e-3)).into_iter().map(to_screen).collect();
+    painter.add(egui::Shape::closed_line(round.clone(), egui::Stroke::new(4.0, under)));
+    painter.add(egui::Shape::closed_line(round, egui::Stroke::new(2.0, line)));
+    for (p, _) in hold.body.sides() {
+        painter.circle_filled(to_screen(p), 4.5, under);
+        painter.circle_filled(to_screen(p), 3.0, egui::Color32::WHITE);
+    }
+    if let Some(at) = hold.at {
+        let p = to_screen(hold.body.spot(at).0);
+        painter.circle_filled(p, 8.0, under);
+        painter.circle_filled(p, 6.5, egui::Color32::WHITE);
+        painter.circle_filled(p, 4.0, egui::Color32::from_gray(30));
     }
 }
 

@@ -15,12 +15,18 @@
 //! from something that would move pans the view instead (`Gesture::Grab`,
 //! panned by the app). Nothing on the slide changes but the active layer.
 //!
+//! One arrow selected by itself has no frame but three handles: either end,
+//! which can be dragged onto an object or off it (`canvas::arrow`), and the
+//! middle, which bends it. Dragging the line of an attached arrow bends it
+//! too: it cannot go anywhere else.
+//!
 //! Coordinates are canvas-local throughout. Sizes that should look the
 //! same at any zoom (handle size, click slop) are given in screen pixels
 //! and divided by the canvas zoom where they are used.
 
 use crate::canvas::affine::Affine;
-use crate::canvas::canvas::{shape_bounds, shape_bounds_turned, Canvas, Layer};
+use crate::canvas::arrow;
+use crate::canvas::canvas::{agree, shape_bounds, shape_bounds_turned, ArrowEnd, Canvas, Hold, Layer};
 use crate::canvas::hit::{self, CanvasHit, ObjRef, Selection};
 use crate::canvas::shape::{Obb, Shape};
 use crate::tools::guides::{Bounds, Guides};
@@ -50,6 +56,12 @@ const ROTATE_SNAP: f32 = std::f32::consts::PI / 12.0;
 /// Gaps narrower than this (screen px) between a group's members are
 /// inside its outline in the selection, as in the groups highlight.
 const GROUP_BRIDGE_PX: f32 = 12.0;
+/// A bent arrow's middle dragged this near (screen px) to where it runs
+/// by itself goes back to that.
+const UNBEND_PX: f32 = 6.0;
+/// An arrow shorter than this (screen px) shows no middle handle: it would
+/// sit on the other two.
+const MIDDLE_MIN_PX: f32 = 56.0;
 
 /// One of the grab points on the selection frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +72,10 @@ pub enum Handle {
     /// on; off, a corner stretches both ways and a side along one axis.
     Scale { x: i8, y: i8 },
     Rotate,
+    /// Either end of an arrow selected by itself.
+    End(ArrowEnd),
+    /// Its middle.
+    Bend,
 }
 
 /// What the pointer is doing between pen-down and pen-up.
@@ -75,6 +91,11 @@ pub enum Gesture {
     /// the proportions may change (taken at pen-down, see `begin_gesture`).
     Resize { x: i8, y: i8, frame: Obb, cur: [f32; 2], stretch: bool },
     Rotate { frame: Obb, start: [f32; 2], cur: [f32; 2] },
+    /// One end of the arrow at `index` goes where the pointer is, or onto
+    /// what is there.
+    MoveEnd { index: usize, end: ArrowEnd, start: [f32; 2], cur: [f32; 2] },
+    /// The arrow at `index` bends as far as the pointer goes.
+    Bend { index: usize, start: [f32; 2], cur: [f32; 2] },
     /// `view_only`: a press on what a drag would move. The app pans the
     /// view while it drags; let go where it pressed, it was a click, which
     /// selects `click_target` (`None`: the selection stays as it is).
@@ -114,6 +135,18 @@ pub struct Chrome {
     /// Smart guides the moving selection lines up on: each from one end
     /// to the other.
     pub guides: Vec<[[f32; 2]; 2]>,
+    /// The line of the one arrow selected, in place of a frame.
+    pub arrow: Vec<[f32; 2]>,
+    /// What the arrow end being dragged would hold on to, let go now.
+    pub target: Option<Hold>,
+}
+
+/// An arrow while one of its handles is dragged.
+struct ArrowDrag {
+    shape: Shape,
+    middle: Option<[f32; 2]>,
+    hold: Option<Hold>,
+    bend: Option<[f32; 2]>,
 }
 
 #[derive(Default)]
@@ -136,6 +169,9 @@ pub struct SelectState {
     /// other things are picked with it (the pins window's pins), which
     /// move along. Pushed in by the app each frame.
     pub move_only: bool,
+    /// Arrow ends attach to the objects they are put on (the toolbar's
+    /// magnet), pushed in by the app. The Arrow tool goes by it too.
+    pub arrow_snap: bool,
     /// The slide takes no edits (locked, or a locked slide window): the
     /// tool only picks, with no handles, and never moves, resizes, turns
     /// or turns a plate into a picture. Pushed in by the app each frame.
@@ -152,6 +188,11 @@ pub struct SelectState {
 }
 
 impl SelectState {
+    /// Nothing selected; arrow ends attach to objects or not.
+    pub fn attaching(arrow_snap: bool) -> Self {
+        Self { arrow_snap, ..Default::default() }
+    }
+
     /// What the next `sync` with these drops only because the window goes
     /// elsewhere — another tool, slide or layer: the slide and layer the
     /// selection is on, as the app may remember it. `None` when nothing
@@ -358,6 +399,88 @@ impl SelectState {
         if turns.all(|t| (t - first).abs() < 1e-4) { first } else { 0.0 }
     }
 
+    // ---- one arrow ---------------------------------------------------------
+
+    /// The index of the arrow that is the whole selection.
+    fn lone_arrow(&self, layer: &Layer) -> Option<usize> {
+        let [i] = self.sel.shapes[..] else { return None };
+        (self.sel.strokes.is_empty() && matches!(layer.shapes.get(i), Some(Shape::Arrow { .. }))).then_some(i)
+    }
+
+    /// What an arrow end put at `p` holds on to. With Alt the very spot
+    /// under the pointer, whether or not ends attach by themselves.
+    pub fn arrow_hold(&self, p: [f32; 2], canvas: &Canvas) -> Option<Hold> {
+        (self.arrow_snap || self.alt).then(|| canvas.arrow_target(p, 1.0 / canvas.zoom.max(1e-3), self.alt)).flatten()
+    }
+
+    /// The arrow whose end or middle is being dragged, as it would be let
+    /// go now. `None` until the pointer has travelled.
+    fn arrow_drag(&self, canvas: &Canvas) -> Option<ArrowDrag> {
+        let li = canvas.active_layer;
+        let zoom = canvas.zoom.max(1e-3);
+        let travelled = |s: [f32; 2], c: [f32; 2]| (c[0] - s[0]).hypot(c[1] - s[1]) >= DRAG_SLOP_PX / zoom;
+        match self.gesture? {
+            Gesture::MoveEnd { index, end, start, cur } if travelled(start, cur) => {
+                let (mut from, mut to, r, _) = canvas.arrow_ends(li, index)?;
+                let Some(Shape::Arrow { a, b, .. }) = canvas.layers.get(li)?.shapes.get(index) else { return None };
+                let found = self.arrow_hold(cur, canvas);
+                let held = |bind: Option<arrow::Bind>| bind.and_then(|b| canvas.hold_of(b));
+                let hold = match end {
+                    ArrowEnd::Start => agree(found, held(r.to), cur, *b).0,
+                    ArrowEnd::Tip => agree(held(r.from), found, *a, cur).1,
+                };
+                let put = hold.map_or(arrow::End::Free(cur), |h| arrow::End::On(h.body, h.at));
+                match end {
+                    ArrowEnd::Start => from = put,
+                    ArrowEnd::Tip => to = put,
+                }
+                let (shape, middle) = canvas.arrow_between(li, index, &from, &to, r.bend)?;
+                Some(ArrowDrag { shape, middle, hold, bend: r.bend })
+            }
+            Gesture::Bend { index, start, cur } if travelled(start, cur) => {
+                let (from, to, r, width) = canvas.arrow_ends(li, index)?;
+                let mid = arrow::route(r.kind, &from, &to, r.bend, width).mid?;
+                let p = [mid[0] + cur[0] - start[0], mid[1] + cur[1] - start[1]];
+                let bend = arrow::bend_to(r.kind, &from, &to, width, p, UNBEND_PX / zoom);
+                let (shape, middle) = canvas.arrow_between(li, index, &from, &to, bend)?;
+                Some(ArrowDrag { shape, middle, hold: None, bend })
+            }
+            _ => None,
+        }
+    }
+
+    /// The arrow being dragged by a handle, to draw in place of its own:
+    /// `(layer, index, arrow)`.
+    pub fn arrow_preview(&self, canvas: &Canvas) -> Option<(usize, usize, Shape)> {
+        let (Gesture::MoveEnd { index, .. } | Gesture::Bend { index, .. }) = self.gesture? else { return None };
+        Some((canvas.active_layer, index, self.arrow_drag(canvas)?.shape))
+    }
+
+    /// The line and handles of the arrow at `i`, moved by `m`.
+    fn arrow_chrome(&self, out: &mut Chrome, canvas: &Canvas, i: usize, m: &Affine) {
+        let li = canvas.active_layer;
+        let drag = self.arrow_drag(canvas);
+        out.target = drag.as_ref().and_then(|d| d.hold);
+        let now = drag.map(|d| (d.shape, d.middle)).or_else(|| {
+            let (from, to, r, _) = canvas.arrow_ends(li, i)?;
+            let (mut shape, middle) = canvas.arrow_between(li, i, &from, &to, r.bend)?;
+            shape.apply_affine(m);
+            Some((shape, middle.map(|p| m.apply(p))))
+        });
+        let Some((shape, middle)) = now else { return };
+        let Some(line) = shape.arrow_line().map(std::borrow::Cow::into_owned) else { return };
+        if !self.view_only {
+            let (a, b) = (line[0], line[line.len() - 1]);
+            out.handles.push((a, Handle::End(ArrowEnd::Start)));
+            out.handles.push((b, Handle::End(ArrowEnd::Tip)));
+            let length: f32 = line.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum();
+            if let Some(p) = middle.filter(|_| length * canvas.zoom >= MIDDLE_MIN_PX) {
+                out.handles.push((p, Handle::Bend));
+            }
+        }
+        out.arrow = line;
+    }
+
     // ---- gesture → transform ----------------------------------------------
 
     /// The transform the in-flight gesture would apply, or `None` when
@@ -366,7 +489,7 @@ impl SelectState {
     pub fn preview_affine(&self, zoom: f32) -> Option<Affine> {
         let zoom = zoom.max(1e-3);
         let m = match self.gesture? {
-            Gesture::Marquee { .. } | Gesture::Grab { .. } => return None,
+            Gesture::Marquee { .. } | Gesture::Grab { .. } | Gesture::MoveEnd { .. } | Gesture::Bend { .. } => return None,
             Gesture::Move { start, cur } => {
                 let d = [cur[0] - start[0], cur[1] - start[1]];
                 if (d[0] * d[0] + d[1] * d[1]).sqrt() < DRAG_SLOP_PX / zoom { return None; }
@@ -439,6 +562,8 @@ impl SelectState {
             groups: Vec::new(),
             objects: Vec::new(),
             guides: Vec::new(),
+            arrow: Vec::new(),
+            target: None,
         };
         if let Some(Gesture::Marquee { start, cur, .. }) = self.gesture {
             out.marquee = Some([
@@ -460,6 +585,10 @@ impl SelectState {
             if !m.is_identity() {
                 out.guides = g.snap([cur[0] - start[0], cur[1] - start[1]], GUIDE_REACH_PX / zoom).lines;
             }
+        }
+        if let Some(i) = self.lone_arrow(layer).filter(|_| !self.move_only) {
+            self.arrow_chrome(&mut out, canvas, i, &m);
+            return out;
         }
         let c = base.corners().map(|p| m.apply(p));
         out.frame = Some(c);
@@ -559,9 +688,9 @@ impl SelectState {
     fn handle_at(&self, p: [f32; 2], canvas: &Canvas) -> Option<Handle> {
         let reach = HANDLE_GRAB_PX / canvas.zoom.max(1e-3);
         let rank = |h: &Handle| match h {
-            Handle::Rotate => 0,
+            Handle::Rotate | Handle::End(_) => 0,
             Handle::Scale { x, y } if *x != 0 && *y != 0 => 1,
-            Handle::Scale { .. } => 2,
+            Handle::Scale { .. } | Handle::Bend => 2,
         };
         let mut handles = self.chrome(canvas).handles;
         handles.sort_by_key(|(_, h)| rank(h));
@@ -574,8 +703,10 @@ impl SelectState {
             .map(|(_, h)| h)
     }
 
+    /// Whether `p` is on the selection's frame or inside it. An arrow by
+    /// itself has none: the box round it is mostly not the arrow.
     fn inside_frame(&self, p: [f32; 2], layer: &Layer, zoom: f32) -> bool {
-        self.frame(layer, zoom).is_some_and(|f| {
+        self.lone_arrow(layer).is_none() && self.frame(layer, zoom).is_some_and(|f| {
             let q = f.to_local(p);
             q[0].abs() <= f.half[0] && q[1].abs() <= f.half[1]
         })
@@ -633,6 +764,15 @@ impl SelectState {
     /// `begin_gesture`), and for a move take what it can line up with.
     pub fn begin(&mut self, p: [f32; 2], canvas: &mut Canvas) {
         self.begin_gesture(p, canvas);
+        // An attached arrow stays where it holds on: its line bends.
+        if let (Some(Gesture::Move { start, cur }), Some(layer), false) =
+            (self.gesture, canvas.layers.get(canvas.active_layer), self.move_only)
+        {
+            let attached = |i: &usize| layer.shapes[*i].route().is_some_and(arrow::ArrowRoute::is_attached);
+            if let Some(index) = self.lone_arrow(layer).filter(attached) {
+                self.gesture = Some(Gesture::Bend { index, start, cur });
+            }
+        }
         self.guides = match self.gesture {
             Some(Gesture::Move { .. }) if self.guides_on => self.make_guides(canvas),
             _ => None,
@@ -658,7 +798,11 @@ impl SelectState {
         let layer = canvas.layers.get(li)?;
         let strokes: HashSet<usize> = self.sel.strokes.iter().copied().collect();
         let shapes: HashSet<usize> = self.sel.shapes.iter().copied().collect();
-        let start = crate::canvas::units::bounds_of(layer, &self.sel.strokes, &self.sel.shapes)?;
+        // Attached arrows follow whatever the move does, so they neither
+        // line up nor are lined up with.
+        let follows = |s: &Shape| s.route().is_some_and(arrow::ArrowRoute::is_attached);
+        let own: Vec<usize> = self.sel.shapes.iter().copied().filter(|&i| layer.shapes.get(i).is_some_and(|s| !follows(s))).collect();
+        let start = crate::canvas::units::bounds_of(layer, &self.sel.strokes, &own)?;
         let mut targets: Vec<Bounds> = Vec::new();
         for (i, l) in canvas.layers.iter().enumerate() {
             if !l.visible || l.opacity <= 0.0 {
@@ -668,7 +812,7 @@ impl SelectState {
             let moving_stroke = |k: usize| here && strokes.contains(&k);
             let moving_shape = |k: usize| here && shapes.contains(&k);
             targets.extend(l.strokes.iter().enumerate().filter(|(k, _)| !moving_stroke(*k)).filter_map(|(_, s)| s.bounds()));
-            targets.extend(l.shapes.iter().enumerate().filter(|(k, _)| !moving_shape(*k)).map(|(_, s)| shape_bounds(s)));
+            targets.extend(l.shapes.iter().enumerate().filter(|(k, s)| !moving_shape(*k) && !follows(s)).map(|(_, s)| shape_bounds(s)));
             for g in crate::canvas::units::groups(l) {
                 if g.strokes.iter().any(|&k| moving_stroke(k)) || g.shapes.iter().any(|&k| moving_shape(k)) {
                     continue;
@@ -738,6 +882,8 @@ impl SelectState {
                     let stretch = !self.keep_proportions && self.stretchable(layer);
                     Gesture::Resize { x, y, frame, cur: p, stretch }
                 }
+                Handle::End(end) => Gesture::MoveEnd { index: self.sel.shapes[0], end, start: p, cur: p },
+                Handle::Bend => Gesture::Bend { index: self.sel.shapes[0], start: p, cur: p },
             });
             return;
         }
@@ -850,7 +996,9 @@ impl SelectState {
             Some(Gesture::Marquee { cur, .. })
             | Some(Gesture::Move { cur, .. })
             | Some(Gesture::Resize { cur, .. })
-            | Some(Gesture::Rotate { cur, .. }) => *cur = p,
+            | Some(Gesture::Rotate { cur, .. })
+            | Some(Gesture::MoveEnd { cur, .. })
+            | Some(Gesture::Bend { cur, .. }) => *cur = p,
             Some(Gesture::Grab { .. }) | None => {}
         }
     }
@@ -919,6 +1067,21 @@ impl SelectState {
             // Nothing moves on a slide that takes no edits, whatever set
             // the gesture.
             Some(_) if self.view_only => {}
+            Some(gesture @ (Gesture::MoveEnd { index, .. } | Gesture::Bend { index, .. })) => {
+                // `arrow_drag` reads the gesture from `self`.
+                self.gesture = Some(gesture);
+                if let Some(d) = self.arrow_drag(canvas) {
+                    if let Gesture::MoveEnd { end, cur, .. } = gesture {
+                        // Put on this layer's plate, the arrow is one up.
+                        if let Some(up @ 1..) = canvas.move_arrow_end(li, index, end, cur, d.hold) {
+                            self.sel.shapes = vec![index + up];
+                            self.rebind_here(canvas);
+                        }
+                    } else {
+                        canvas.bend_arrow(li, index, d.bend);
+                    }
+                }
+            }
             Some(gesture) => {
                 // `preview_affine` reads the gesture from `self`.
                 self.gesture = Some(gesture);
@@ -980,7 +1143,7 @@ mod tests {
     }
 
     fn rect(a: [f32; 2], b: [f32; 2]) -> Shape {
-        Shape::Rect { a, b, color: [0; 4], stroke_width: 2.0, border: BorderStyle::Solid, filled: false, rotation: 0.0, pin: 0, group: 0, tags: Vec::new(), turn: 0.0 }
+        Shape::Rect { a, b, color: [0; 4], stroke_width: 2.0, border: BorderStyle::Solid, filled: false, rotation: 0.0, pin: 0, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0 }
     }
 
     fn image(pos: [f32; 2], size: [f32; 2]) -> Shape {
@@ -993,6 +1156,7 @@ mod tests {
             group: 0,
             tags: Vec::new(),
             turn: 0.0,
+            anchor: 0,
             link: 0,
             paper: None,
             grain: None,
@@ -1389,6 +1553,7 @@ mod tests {
             group: 0,
             tags: Vec::new(),
             turn: 0.0,
+            anchor: 0,
             link: 0,
             page: String::new(),
         });
@@ -1733,5 +1898,183 @@ mod tests {
         click(&mut t, &mut c, [350.0, 350.0]);
         assert_eq!((c.active_layer, &t.sel), (0, &Selection { strokes: vec![], shapes: vec![0] }));
         assert!(c.undo_log.is_empty());
+    }
+
+    /// Boxes left (0) and right (1), an arrow (2) from one to the other, a
+    /// third box (3) below, and the arrow selected.
+    fn joined(kind: arrow::RouteKind) -> (SelectState, Canvas) {
+        let mut c = Canvas::default();
+        c.add_shape(rect([0.0, 0.0], [100.0, 100.0]));
+        c.add_shape(rect([300.0, 0.0], [400.0, 100.0]));
+        let (from, to) = (c.arrow_target([50.0, 30.0], 1.0, false), c.arrow_target([350.0, 70.0], 1.0, false));
+        c.add_arrow(
+            Shape::Arrow { a: [50.0, 30.0], b: [350.0, 70.0], color: [0; 4], stroke_width: 4.0, border: BorderStyle::Solid, pin: 0, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0, route: None },
+            kind,
+            from,
+            to,
+        );
+        c.add_shape(rect([300.0, 300.0], [400.0, 400.0]));
+        let mut t = tool(&c);
+        t.arrow_snap = true;
+        t.sel.shapes = vec![2];
+        (t, c)
+    }
+
+    fn arrow_at(c: &Canvas) -> ([f32; 2], [f32; 2], &arrow::ArrowRoute) {
+        match &c.layers[0].shapes[2] {
+            Shape::Arrow { a, b, route: Some(r), .. } => (*a, *b, r),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn handle(t: &SelectState, c: &Canvas, want: Handle) -> [f32; 2] {
+        t.chrome(c).handles.iter().find(|(_, h)| *h == want).expect("a handle").0
+    }
+
+    #[test]
+    fn an_arrow_by_itself_shows_its_ends_and_middle_and_no_frame() {
+        let (mut t, c) = joined(arrow::RouteKind::Straight);
+        let ch = t.chrome(&c);
+        assert!(ch.frame.is_none());
+        assert_eq!(ch.handles.len(), 3);
+        assert!(ch.arrow.len() >= 2);
+        // With another object it is a selection like any.
+        t.sel.shapes = vec![1, 2];
+        let ch = t.chrome(&c);
+        assert!(ch.frame.is_some() && ch.arrow.is_empty());
+        // A slide that takes no edits shows the line and nothing to drag.
+        t.sel.shapes = vec![2];
+        t.view_only = true;
+        let ch = t.chrome(&c);
+        assert!(ch.handles.is_empty() && !ch.arrow.is_empty());
+    }
+
+    #[test]
+    fn an_end_dragged_onto_another_object_goes_with_that_one() {
+        let (mut t, mut c) = joined(arrow::RouteKind::Straight);
+        let before = c.undo_log.len();
+        let tip = handle(&t, &c, Handle::End(ArrowEnd::Tip));
+        t.begin(tip, &mut c);
+        assert!(matches!(t.gesture, Some(Gesture::MoveEnd { end: ArrowEnd::Tip, .. })), "{:?}", t.gesture);
+        // On the way over nothing it hangs loose, and nothing is marked.
+        t.drag([350.0, 200.0]);
+        assert!(t.chrome(&c).target.is_none());
+        assert!(t.arrow_preview(&c).is_some());
+        // Over the third box: marked, and the preview is what comes of it.
+        t.drag([350.0, 350.0]);
+        assert!(t.chrome(&c).target.is_some());
+        let Some((0, 2, Shape::Arrow { b: shown, .. })) = t.arrow_preview(&c) else { panic!("a preview") };
+        t.end([350.0, 350.0], &mut c);
+        let (_, b, r) = arrow_at(&c);
+        assert!(near(shown, b), "{shown:?} {b:?}");
+        assert_eq!(r.to.expect("attached").obj, c.layers[0].shapes[3].anchor());
+        assert_eq!(c.undo_log.len(), before + 1);
+        // It goes with that box now, not with the old one.
+        c.transform_objects(0, &[], &[1], &Affine::translate([0.0, -500.0]));
+        c.settle_arrows();
+        assert!(near(arrow_at(&c).1, b));
+        c.transform_objects(0, &[], &[3], &Affine::translate([200.0, 0.0]));
+        c.settle_arrows();
+        assert!(arrow_at(&c).1[0] > b[0] + 50.0);
+        for _ in 0..3 {
+            c.undo();
+        }
+        c.settle_arrows();
+        assert_eq!(arrow_at(&c).2.to.expect("attached").obj, c.layers[0].shapes[1].anchor());
+        // Off every object: loose, where it was let go.
+        let tip = handle(&t, &c, Handle::End(ArrowEnd::Tip));
+        t.begin(tip, &mut c);
+        t.drag([350.0, 220.0]);
+        t.end([350.0, 220.0], &mut c);
+        assert!(arrow_at(&c).2.to.is_none() && near(arrow_at(&c).1, [350.0, 220.0]));
+    }
+
+    #[test]
+    fn the_middle_or_the_line_bends_an_attached_arrow_and_it_straightens_again() {
+        for kind in arrow::RouteKind::ALL {
+            let (mut t, mut c) = joined(kind);
+            // Not level with each other: right angles have a middle piece.
+            c.transform_objects(0, &[], &[1], &Affine::translate([0.0, 180.0]));
+            c.settle_arrows();
+            let ends = |c: &Canvas| (arrow_at(c).0, arrow_at(c).1);
+            let mid = handle(&t, &c, Handle::Bend);
+            t.begin(mid, &mut c);
+            assert!(matches!(t.gesture, Some(Gesture::Bend { index: 2, .. })), "{kind:?}");
+            let to = [mid[0] + 10.0, mid[1] + 60.0];
+            t.drag(to);
+            t.end(to, &mut c);
+            assert!(arrow_at(&c).2.bend.is_some(), "{kind:?}");
+            assert!(arrow_at(&c).2.is_held(), "{kind:?}: still attached");
+            // A click on it selects and changes nothing.
+            let (bent, steps) = (ends(&c), c.undo_log.len());
+            let mid = handle(&t, &c, Handle::Bend);
+            click(&mut t, &mut c, mid);
+            assert_eq!((ends(&c), c.undo_log.len()), (bent, steps), "{kind:?}");
+            assert_eq!(t.sel.shapes, vec![2]);
+        }
+        // By its line, a third along: the same.
+        let (mut t, mut c) = joined(arrow::RouteKind::Straight);
+        let (a, b, _) = arrow_at(&c);
+        let third = [a[0] + (b[0] - a[0]) / 4.0, a[1] + (b[1] - a[1]) / 4.0];
+        t.begin(third, &mut c);
+        assert!(matches!(t.gesture, Some(Gesture::Bend { .. })), "{:?}", t.gesture);
+        t.drag([third[0], third[1] + 50.0]);
+        t.end([third[0], third[1] + 50.0], &mut c);
+        assert!(arrow_at(&c).2.bend.is_some());
+        // Its middle back on the straight line: straight again.
+        let mid = handle(&t, &c, Handle::Bend);
+        t.begin(mid, &mut c);
+        let back = [mid[0], 52.0];
+        t.drag(back);
+        t.end(back, &mut c);
+        assert_eq!(arrow_at(&c).2.bend, None);
+    }
+
+    #[test]
+    fn a_loose_arrow_is_dragged_and_one_in_a_selection_moves_along() {
+        let mut c = Canvas::default();
+        c.add_arrow(
+            Shape::Arrow { a: [0.0, 0.0], b: [200.0, 0.0], color: [0; 4], stroke_width: 4.0, border: BorderStyle::Solid, pin: 0, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0, route: None },
+            arrow::RouteKind::Curved,
+            None,
+            None,
+        );
+        let mut t = tool(&c);
+        t.begin([40.0, 0.0], &mut c);
+        assert!(matches!(t.gesture, Some(Gesture::Move { .. })), "{:?}", t.gesture);
+        t.drag([40.0, 80.0]);
+        t.end([40.0, 80.0], &mut c);
+        assert!(matches!(c.layers[0].shapes[0], Shape::Arrow { a: [0.0, 80.0], b: [200.0, 80.0], .. }));
+
+        // Two boxes and their arrow, moved together.
+        let (mut t, mut c) = joined(arrow::RouteKind::Elbow);
+        let (a, b, _) = arrow_at(&c);
+        t.sel.shapes = vec![0, 1, 2];
+        t.begin([200.0, 80.0], &mut c);
+        t.drag([230.0, 580.0]);
+        t.end([230.0, 580.0], &mut c);
+        c.settle_arrows();
+        let (a2, b2, _) = arrow_at(&c);
+        assert!(near(a2, [a[0] + 30.0, a[1] + 500.0]) && near(b2, [b[0] + 30.0, b[1] + 500.0]), "{a2:?} {b2:?}");
+    }
+
+    #[test]
+    fn an_end_dragged_onto_a_capture_attaches_and_the_arrow_stays_selected() {
+        let (mut t, mut c) = joined(arrow::RouteKind::Curved);
+        // The arrow's own layer, whose shapes all move up one.
+        c.layers[0].image = Some(LayerImage { canvas_origin: [600.0, 0.0], logical_size: [100.0, 100.0], ..plate() });
+        let tip = handle(&t, &c, Handle::End(ArrowEnd::Tip));
+        t.begin(tip, &mut c);
+        t.drag([650.0, 60.0]);
+        assert!(t.chrome(&c).target.is_some());
+        t.end([650.0, 60.0], &mut c);
+        assert_eq!(t.sel.shapes, vec![3]);
+        t.sync(true, 0, &c);
+        assert_eq!(t.sel.shapes, vec![3], "and it is still the arrow after a frame");
+        let r = c.layers[0].shapes[3].route().expect("the arrow");
+        assert_eq!(r.to.expect("attached").obj, c.layers[0].shapes[0].anchor());
+        assert_ne!(c.layers[0].shapes[0].anchor(), 0);
+        c.undo();
+        assert!(c.layers[0].shapes[3].route().unwrap().is_held(), "back on the box");
     }
 }

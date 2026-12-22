@@ -158,14 +158,16 @@ impl OnScreenNotesApp {
             // takes raw bools (not Modifiers).
             let ctrl  = mods.ctrl || mods.command;
             let shift = mods.shift;
-            // "Delete this slide?", the command palette, the find bar
-            // and the tag row take the keys while they are up.
+            // "Delete this slide?", the command palette, the find bar,
+            // the tag row and an arrow's list of slides take the keys
+            // while they are up.
             if text_consumed
                 || self.ws.confirm_delete.is_some()
                 || self.ws.confirm_edit.is_some()
                 || self.ws.commands.is_open()
                 || self.ws.find.is_open()
                 || self.ws.tag_edit.is_some()
+                || self.ws.tool.loose.is_some()
             {
                 // Still allow scroll-wheel events (handled below
                 // outside this for-loop) but drop key events.
