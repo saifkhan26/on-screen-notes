@@ -11,12 +11,13 @@
 use crate::canvas::canvas::Canvas;
 use crate::canvas::CanvasManager;
 use crate::canvas::render;
-use crate::canvas::shape::Shape;
-use crate::ui::picture_cache::Source;
+use crate::canvas::shape::{PictureRef, Shape};
+use crate::ui::picture_cache::{PictureCache, Source};
 use crate::canvas::stroke::{PenSample, Stroke};
 use crate::tools::{ActiveTool, ToolKind};
 use crate::ui::loupe::LoupeState;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// What a layer thumbnail was drawn from: `(strokes, shapes, image bytes, rev)`.
@@ -42,13 +43,15 @@ pub struct OverlayCache {
     layer_thumbs: HashMap<(usize, usize), (ThumbPrint, egui::TextureHandle)>,
     /// Pixels of pictures, loaded at the size shown: stored ones, ones
     /// kept in the slide, and video posters.
-    pictures: crate::ui::picture_cache::PictureCache,
+    pictures: PictureCache,
     /// Where the canvas was drawn last frame, to tell which pictures are
     /// on screen before this frame's layout runs.
     last_canvas_rect: Option<egui::Rect>,
     /// The drawing pad open now (`canvas::pad`): the picture whose pixel
     /// bytes start at this address shows this GPU texture instead.
     pad: Option<(usize, egui::TextureId)>,
+    /// Pads put away, still shown as they were left.
+    stand_ins: Vec<StandIn>,
     /// The slide window's frame is drawing (`enter_child`): nothing is
     /// freed in it, since a texture the overlay made this frame could be
     /// the one let go of, and its pictures stay out of the overlay's
@@ -57,6 +60,69 @@ pub struct OverlayCache {
     /// Textures replaced during the slide window's frame, let go of at
     /// the next `begin_frame`.
     retired: Vec<egui::TextureHandle>,
+}
+
+/// A drawing pad put away: its GPU texture goes on being shown in its
+/// picture's place while the pixels are on their way into the slide, and
+/// then until the picture's own copy is loaded. So nothing waits for
+/// either, and the picture does not flicker.
+struct StandIn {
+    tex: egui::TextureId,
+    /// The picture's bytes. Held, not just their address: while they are,
+    /// no other picture's can come to be there.
+    png: Arc<Vec<u8>>,
+    /// What the picture is stored as, once the picture store has it.
+    stored: Option<PictureRef>,
+    /// The slide has the pad's pixels: the picture's own copy takes over
+    /// when it is loaded.
+    settled: bool,
+    loaded: bool,
+    /// The `show` call it was last wanted in.
+    drawn: u64,
+}
+
+impl StandIn {
+    fn is_for(&self, bytes: &Arc<Vec<u8>>, picture: Option<&PictureRef>) -> bool {
+        Arc::ptr_eq(&self.png, bytes) || (picture.is_some() && picture == self.stored.as_ref())
+    }
+
+    /// Not needed any more, or not looked at for two frames: a picture
+    /// coming into view loads as any does.
+    fn done(&self, shows: u64) -> bool {
+        self.settled && (self.loaded || shows.saturating_sub(self.drawn) > 2)
+    }
+}
+
+/// The texture to draw a still picture with: its own (`PictureCache`), or
+/// that of the pad just put away that stands in for it.
+#[allow(clippy::too_many_arguments)]
+fn still_texture(
+    pictures: &mut PictureCache,
+    stand_ins: &mut [StandIn],
+    shows: u64,
+    ctx: &egui::Context,
+    png: &Arc<Vec<u8>>,
+    picture: Option<&PictureRef>,
+    px_size: [u32; 2],
+    long: f32,
+    visible: bool,
+) -> Option<egui::TextureId> {
+    let (source, preview, full) = match picture {
+        Some(p) => (Source::File(p.clone()), Some(png), 0),
+        None => (Source::Inline(png.clone()), None, px_size[0].max(px_size[1])),
+    };
+    let Some(s) = stand_ins.iter_mut().find(|s| s.is_for(png, picture)) else {
+        return pictures.texture(ctx, &source, preview, long, full, visible);
+    };
+    if visible {
+        s.drawn = shows;
+    }
+    if !s.settled {
+        return Some(s.tex);
+    }
+    let own = pictures.texture_when_loaded(ctx, &source, preview, long, full, visible);
+    s.loaded |= own.is_some();
+    own.or(Some(s.tex))
 }
 
 /// When a texture was last drawn: the `show` call and the time.
@@ -96,9 +162,12 @@ impl OverlayCache {
 
     /// Pictures that moved from their slide to the media folder keep what
     /// was loaded for them (see `PictureCache::carry`).
-    pub fn carry_pictures(&mut self, swaps: &[(std::sync::Arc<Vec<u8>>, crate::canvas::shape::PictureRef)]) {
+    pub fn carry_pictures(&mut self, swaps: &[(Arc<Vec<u8>>, PictureRef)]) {
         for (from, to) in swaps {
             self.pictures.carry(from, to);
+            for s in self.stand_ins.iter_mut().filter(|s| Arc::ptr_eq(&s.png, from)) {
+                s.stored = Some(to.clone());
+            }
         }
     }
 
@@ -106,6 +175,35 @@ impl OverlayCache {
     /// `key` shows `texture`, live, wherever it is drawn.
     pub fn set_pad(&mut self, pad: Option<(usize, egui::TextureId)>) {
         self.pad = pad;
+    }
+
+    /// A pad was put away, its pixels not in the slide yet: go on showing
+    /// its texture `tex` for the picture whose bytes are `png`.
+    pub fn stand_in(&mut self, tex: egui::TextureId, png: Arc<Vec<u8>>) {
+        self.stand_ins.retain(|s| s.tex != tex);
+        self.stand_ins.push(StandIn { tex, png, stored: None, settled: false, loaded: false, drawn: self.shows });
+    }
+
+    /// The slide has what pad texture `tex` shows, as the picture whose
+    /// bytes are `png` now; `None` if no picture came of it.
+    pub fn settle_stand_in(&mut self, tex: egui::TextureId, png: Option<Arc<Vec<u8>>>) {
+        let Some(s) = self.stand_ins.iter_mut().find(|s| s.tex == tex) else { return };
+        s.settled = true;
+        s.loaded = png.is_none();
+        s.drawn = self.shows;
+        if let Some(png) = png.filter(|p| !Arc::ptr_eq(p, &s.png)) {
+            s.png = png;
+            s.stored = None;
+        }
+    }
+
+    /// Pad textures nothing shows any more, to be freed now: before
+    /// anything is drawn in a frame, and not in a second window's.
+    pub fn take_stand_ins_done(&mut self) -> Vec<egui::TextureId> {
+        let shows = self.shows;
+        let done = self.stand_ins.iter().filter(|s| s.done(shows)).map(|s| s.tex).collect();
+        self.stand_ins.retain(|s| !s.done(shows));
+        done
     }
 
     /// Pictures are still loading at their on-screen size.
@@ -256,8 +354,8 @@ impl OverlayCache {
             let long = obb.half[0].max(obb.half[1]) * 2.0 * zoom * ppp;
             (long, r.intersects(near))
         };
-        let pad = self.pad;
-        let pictures = &mut self.pictures;
+        let (pad, shows) = (self.pad, self.shows);
+        let (pictures, stand_ins) = (&mut self.pictures, &mut self.stand_ins);
         pictures.count_shown(overlay);
         let shapes = canvas
             .layers
@@ -280,10 +378,7 @@ impl OverlayCache {
                             }
                             let (long, on_screen) = footprint(shape);
                             let visible = on_screen && layer.visible;
-                            match picture {
-                                Some(p) => pictures.texture(ctx, &Source::File((**p).clone()), Some(png), long, 0, visible),
-                                None => pictures.texture(ctx, &Source::Inline(png.clone()), None, long, px_size[0].max(px_size[1]), visible),
-                            }
+                            still_texture(pictures, stand_ins, shows, ctx, png, picture.as_deref(), *px_size, long, visible)
                         }
                         _ => None,
                     })
@@ -315,8 +410,8 @@ impl OverlayCache {
         use crate::canvas::hit::ObjRef;
         let ppp = ctx.pixels_per_point();
         let near = view.expand(view.width().max(view.height()) * 0.25);
-        let pad = self.pad;
-        let pictures = &mut self.pictures;
+        let (pad, shows) = (self.pad, self.shows);
+        let (pictures, stand_ins) = (&mut self.pictures, &mut self.stand_ins);
         pictures.count_shown(overlay);
         let textures = pinned
             .iter()
@@ -340,10 +435,7 @@ impl OverlayCache {
                         let [x0, y0, x1, y1] = o.aabb();
                         let r = egui::Rect::from_min_max(origin + egui::vec2(x0, y0) * zoom, origin + egui::vec2(x1, y1) * zoom);
                         let long = o.half[0].max(o.half[1]) * 2.0 * zoom * ppp;
-                        match picture {
-                            Some(pic) => pictures.texture(ctx, &Source::File((**pic).clone()), Some(png), long, 0, r.intersects(near)),
-                            None => pictures.texture(ctx, &Source::Inline(png.clone()), None, long, px_size[0].max(px_size[1]), r.intersects(near)),
-                        }
+                        still_texture(pictures, stand_ins, shows, ctx, png, picture.as_deref(), *px_size, long, r.intersects(near))
                     })
                     .collect()
             })
@@ -1152,3 +1244,88 @@ pub fn predict_ahead(stroke: &Stroke) -> Stroke {
     out
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn png(w: u32, h: u32) -> Arc<Vec<u8>> {
+        let mut out = Vec::new();
+        image::RgbaImage::new(w, h).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+        Arc::new(out)
+    }
+
+    /// One frame that draws the picture `png` (stored as `picture`), if
+    /// any, 300 pixels long.
+    fn draw(cache: &mut OverlayCache, png: Option<(&Arc<Vec<u8>>, Option<&PictureRef>)>) -> Option<egui::TextureId> {
+        let ctx = egui::Context::default();
+        let mut id = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            cache.begin_frame(ctx);
+            if let Some((png, picture)) = png {
+                id = still_texture(&mut cache.pictures, &mut cache.stand_ins, cache.shows, ctx, png, picture, [300, 200], 300.0, true);
+            }
+        });
+        id
+    }
+
+    #[test]
+    fn a_pad_put_away_is_shown_until_its_picture_is_loaded() {
+        let mut cache = OverlayCache::default();
+        let (tex, before, after) = (egui::TextureId::User(7), png(300, 200), png(300, 200));
+        cache.stand_in(tex, before.clone());
+        // Its pixels are on their way: shown however long they take.
+        for _ in 0..10 {
+            assert_eq!(draw(&mut cache, Some((&before, None))), Some(tex));
+            assert!(cache.take_stand_ins_done().is_empty());
+        }
+        cache.settle_stand_in(tex, Some(after.clone()));
+        assert_eq!(draw(&mut cache, Some((&after, None))), Some(tex), "no blank frame, and no decode in it");
+        // Then its own copy, and the pad's texture goes.
+        let started = Instant::now();
+        while draw(&mut cache, Some((&after, None))) == Some(tex) {
+            assert!(started.elapsed() < Duration::from_secs(20), "it loads");
+            assert!(cache.take_stand_ins_done().is_empty());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(cache.take_stand_ins_done(), [tex]);
+        assert!(cache.stand_ins.is_empty());
+    }
+
+    #[test]
+    fn a_pad_put_away_is_followed_into_the_media_folder() {
+        let mut cache = OverlayCache::default();
+        let (tex, own, preview) = (egui::TextureId::User(7), png(300, 200), png(4, 3));
+        cache.stand_in(tex, own.clone());
+        cache.settle_stand_in(tex, Some(own.clone()));
+        // Stored before its copy was loaded; the file is not readable.
+        let to = PictureRef { file: "no-such-file.png".into(), size: [300, 200], crop: None, mirror: false };
+        cache.carry_pictures(&[(own, to.clone())]);
+        for _ in 0..5 {
+            assert_eq!(draw(&mut cache, Some((&preview, Some(&to)))), Some(tex));
+        }
+        assert!(cache.take_stand_ins_done().is_empty());
+    }
+
+    #[test]
+    fn a_pad_put_away_out_of_sight_gives_its_texture_back() {
+        let mut cache = OverlayCache::default();
+        let (a, b, own) = (egui::TextureId::User(7), egui::TextureId::User(8), png(30, 20));
+        // One still on its way is kept, in sight or not.
+        cache.stand_in(a, own.clone());
+        for _ in 0..10 {
+            draw(&mut cache, None);
+        }
+        assert!(cache.take_stand_ins_done().is_empty());
+        cache.settle_stand_in(a, Some(own.clone()));
+        assert!(cache.take_stand_ins_done().is_empty(), "just settled: the next frame may draw it");
+        for _ in 0..3 {
+            draw(&mut cache, None);
+        }
+        assert_eq!(cache.take_stand_ins_done(), [a]);
+        // No picture came of it.
+        cache.stand_in(b, own);
+        cache.settle_stand_in(b, None);
+        assert_eq!(cache.take_stand_ins_done(), [b]);
+    }
+}

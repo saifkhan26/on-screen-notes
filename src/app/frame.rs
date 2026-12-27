@@ -532,9 +532,6 @@ impl OnScreenNotesApp {
             self.open_pin_slide(id, area);
         }
         let stays = !std::mem::take(&mut self.window_close) && open;
-        // Pad textures let go of in the window's frame are freed by the
-        // overlay's next one, never in the window's own pass.
-        self.ws.pad.take_left(&mut ws.pad);
         let second = second::Second { win, ws: Some(ws) };
         if stays {
             return Some(second);

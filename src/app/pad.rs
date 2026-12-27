@@ -17,7 +17,16 @@
 //! What was drawn is never dropped: the pad knows its slide by id
 //! (`Canvas::id`), so it finds it after slides were moved or deleted; it
 //! goes into the slide when its window closes; and one that could not be
-//! put away is held and tried again (`PadState::unsaved`).
+//! put away is held and tried again (`PadsAway::unsaved`).
+//!
+//! Neither end stops the app. A picture is read for drawing on another
+//! thread, strokes begun meanwhile being held for it (`Opening`). A pad
+//! put away has its pixels fetched from the GPU over the next frames and
+//! made into a PNG on another thread (`Leaving`), its texture shown in the
+//! picture's place until the picture itself is loaded
+//! (`OverlayCache::stand_in`). A key or button pressed before the pixels
+//! are in waits for them (`finish_pads`), so what it does, an undo or a
+//! copy, finds the slide as if they had gone in at once.
 
 use super::*;
 use crate::canvas::canvas::{Canvas, SlideId};
@@ -25,23 +34,77 @@ use crate::canvas::pad::{self, find, Brush, PadFrame, Put, Walk};
 use crate::canvas::pad_gpu::{self, Session};
 use crate::input::pen::PenEvent;
 use crate::tools::ToolKind;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 
-/// The drawing pad open now, if any.
+/// The drawing pad open in a window now, if any.
 #[derive(Default)]
 pub(super) struct PadState {
     edit: Option<PadEdit>,
-    /// Shown textures of pads put away, freed at the start of the next
-    /// frame: never in the frame that drew them.
-    retired: Vec<egui::TextureId>,
-    /// Pads put away whose pixels could not be put into their slide:
-    /// held, and tried again every `RETRY`.
-    unsaved: Vec<PadEdit>,
-    /// When one of them last failed.
-    failed: Option<Instant>,
+    /// The picture being read to be drawn on (`edit` is `None` then).
+    opening: Option<Opening>,
+    /// A new pad was asked for while another was on its way into its
+    /// slide: made once it is there, so undo takes the new one back first.
+    new_wanted: bool,
     /// A press outside the open pad put it away; the rest of that gesture
     /// draws nothing.
     swallow: bool,
+}
+
+/// The pads put away, whichever window they were open in, until their
+/// slides have their pixels.
+#[derive(Default)]
+pub(super) struct PadsAway {
+    /// In the order they were put away, which is the order they go in.
+    leaving: Vec<Leaving>,
+    /// Those whose pixels could not be put into their slide: held, and
+    /// tried again every `RETRY`.
+    unsaved: Vec<PadEdit>,
+    /// When one of them last failed.
+    failed: Option<Instant>,
+}
+
+/// A pad on its way into its slide.
+struct Leaving {
+    edit: PadEdit,
+    step: Step,
+    since: Instant,
+}
+
+/// How far the pixels of a pad put away have come.
+enum Step {
+    /// Coming back from the GPU.
+    Reading(pad_gpu::Readback),
+    /// Being made into a PNG, on another thread.
+    Encoding(Receiver<Option<Vec<u8>>>),
+    /// All there is to do is put them in: the PNG, or `None` with nothing
+    /// drawn.
+    Ready(Option<Vec<u8>>),
+    /// They could not be had.
+    Failed,
+}
+
+/// The picture being read, on another thread, to be drawn on.
+struct Opening {
+    slide: SlideId,
+    /// Where it is on it, and the address of its bytes, as in `PadEdit`.
+    at: [usize; 2],
+    key: usize,
+    frame: PadFrame,
+    /// The tool before, given back if it can't be opened.
+    prev_tool: ToolKind,
+    /// What the pen did on it meanwhile, and whether erasing: drawn once
+    /// it is open.
+    held: Vec<(PenEvent, bool)>,
+    done: Receiver<Result<Opened, String>>,
+}
+
+/// A picture read for drawing on.
+struct Opened {
+    picture: pad_gpu::Unshown,
+    /// Its ink was lifted off white paper (`lift_off_white`): a pad made
+    /// before pads had paper of their own.
+    lifted: bool,
 }
 
 struct PadEdit {
@@ -88,26 +151,129 @@ const PAPERS: [([u8; 3], &str); 5] = [
 ];
 
 impl PadState {
-    /// Take what `other` has left to see to, to see to it with this one's:
-    /// textures to free, and pads still to be put into their slides.
-    pub(super) fn take_left(&mut self, other: &mut PadState) {
-        self.retired.append(&mut other.retired);
-        self.unsaved.append(&mut other.unsaved);
-        self.failed = self.failed.max(other.failed);
-    }
-
+    /// A pad is open, or about to be.
     pub(super) fn is_open(&self) -> bool {
-        self.edit.is_some()
+        self.edit.is_some() || self.opening.is_some()
     }
 
     /// For `app::press_log`.
     pub(super) fn debug(&self) -> String {
-        format!("open={} swallow={}", self.edit.is_some(), self.swallow)
+        format!("open={} opening={} swallow={}", self.edit.is_some(), self.opening.is_some(), self.swallow)
+    }
+
+    /// The slide it is on.
+    fn slide(&self) -> Option<SlideId> {
+        self.edit.as_ref().map(|e| e.slide).or(self.opening.as_ref().map(|o| o.slide))
     }
 
     /// What the canvas draws in the open pad's place.
     fn shown(&self) -> Option<(usize, egui::TextureId)> {
         self.edit.as_ref().map(|e| (e.key, e.session.texture_id()))
+    }
+}
+
+impl Step {
+    /// Go on as far as can be without waiting.
+    fn advance(&mut self, size: [u32; 2]) {
+        *self = match std::mem::replace(self, Step::Failed) {
+            Step::Reading(r) if r.ready() => {
+                let (tx, rx) = mpsc::channel();
+                let spawned = std::thread::Builder::new().name("osn-pad-save".into()).spawn(move || {
+                    let _ = tx.send(png_of(r, size));
+                });
+                match spawned {
+                    Ok(_) => Step::Encoding(rx),
+                    // The pad still has its pixels: tried again later.
+                    Err(e) => {
+                        log::warn!("could not start a thread to save a pad: {e}");
+                        Step::Failed
+                    }
+                }
+            }
+            Step::Encoding(rx) => match rx.try_recv() {
+                Ok(png) => Step::made(png),
+                Err(TryRecvError::Empty) => Step::Encoding(rx),
+                Err(TryRecvError::Disconnected) => Step::Failed,
+            },
+            as_it_was => as_it_was,
+        };
+    }
+
+    /// Wait for the rest of it.
+    fn finish(self, size: [u32; 2]) -> Self {
+        match self {
+            Step::Reading(r) => {
+                r.wait();
+                Step::made(png_of(r, size))
+            }
+            Step::Encoding(rx) => Step::made(rx.recv().ok().flatten()),
+            done => done,
+        }
+    }
+
+    fn made(png: Option<Vec<u8>>) -> Self {
+        png.map_or(Step::Failed, |p| Step::Ready(Some(p)))
+    }
+
+    fn is_done(&self) -> bool {
+        matches!(self, Step::Ready(_) | Step::Failed)
+    }
+}
+
+/// The pixels back from the GPU as a PNG.
+fn png_of(r: pad_gpu::Readback, [w, h]: [u32; 2]) -> Option<Vec<u8>> {
+    pad::encode_png(&image::RgbaImage::from_raw(w, h, r.into_pixels()?)?)
+}
+
+/// Read picture `s` for drawing on. `old_pad`: it may be a pad from before
+/// pads had paper of their own (`lift_off_white`). Slow with a big one, so
+/// not for the UI thread. What to say if it can't be done.
+fn read_picture(s: &Shape, old_pad: bool, has_paper: bool) -> Result<Opened, String> {
+    let started = Instant::now();
+    let media_dir = crate::persistence::paths::media_dir().ok();
+    let img = crate::clipboard::still_pixels(s, media_dir.as_deref()).ok_or("Could not read the picture's pixels")?;
+    let (w, h) = img.dimensions();
+    let max = pad_gpu::max_side();
+    if w > max || h > max {
+        return Err(format!("Pictures up to {max} pixels a side can be drawn on; this one is {w}×{h}"));
+    }
+    let mut pixels = img.into_raw();
+    let lifted = old_pad && pad::is_opaque(&pixels);
+    if lifted {
+        pad::lift_off_white(&mut pixels);
+    }
+    let picture = pad_gpu::Unshown::new(Some(pixels), w, h, has_paper || lifted).ok_or("The GPU could not open the picture for drawing")?;
+    log::info!("picture {w}x{h} read for drawing on in {:?}", started.elapsed());
+    Ok(Opened { picture, lifted })
+}
+
+/// Whether something was pressed, or dropped or pasted in, this frame that
+/// may change a slide or read it. The Esc that puts a pad away repeats
+/// while it is held, and does nothing to one.
+fn acted(ctx: &egui::Context, pen_events: &[PenEvent]) -> bool {
+    use egui::Event as E;
+    pen_events.iter().any(|e| matches!(e, PenEvent::Down(_)))
+        || ctx.input(|i| {
+            !i.raw.dropped_files.is_empty()
+                || i.events.iter().any(|e| match e {
+                    E::Key { key, pressed, .. } => *pressed && *key != egui::Key::Escape,
+                    E::PointerButton { pressed, .. } => *pressed,
+                    E::Copy | E::Cut | E::Paste(_) => true,
+                    _ => false,
+                })
+        })
+}
+
+/// The bytes of the picture at address `key` on slide `c`.
+fn bytes_at(c: &Canvas, key: usize, hint: [usize; 2]) -> Option<Arc<Vec<u8>>> {
+    let [li, si] = find(c, key, hint)?;
+    bytes_of(&c.layers[li].shapes[si])
+}
+
+fn bytes_of(s: &Shape) -> Option<Arc<Vec<u8>>> {
+    match s {
+        Shape::Raster { png, .. } => Some(Arc::clone(png)),
+        _ => None,
     }
 }
 
@@ -125,28 +291,40 @@ fn stored_as(c: &Canvas, to: &crate::canvas::shape::PictureRef, hint: [usize; 2]
 }
 
 impl OnScreenNotesApp {
-    /// Once a frame, before anything is drawn: free what pads put away
-    /// last frame, put the open one away if its slide, tool or picture
-    /// went, follow the picture, and have the canvas show it live.
-    pub(super) fn pad_frame_start(&mut self) {
-        // Never in the slide window's frame: a texture made earlier this
-        // frame could be the one freed. Its pads' go to the overlay's.
+    /// Once a frame, before anything is drawn: go on with the pads put
+    /// away and the one being opened, put the open one away if its slide,
+    /// tool or picture went, follow the picture, and have the canvas show
+    /// it live.
+    pub(super) fn pad_frame_start(&mut self, ctx: &egui::Context, pen_events: &[PenEvent]) {
+        // The rest of a press outside a pad does nothing, the mouse press
+        // Windows makes of a pen's included.
+        if !self.pads_away.leaving.is_empty() && !self.ws.pad.swallow && acted(ctx, pen_events) {
+            self.finish_pads();
+        }
+        // Not in the slide window's frame: a texture made earlier this
+        // frame could be the one freed.
         if !self.canvases.in_view() {
-            for id in self.ws.pad.retired.drain(..) {
+            self.pads_step();
+            for id in self.overlay_cache.take_stand_ins_done() {
                 pad_gpu::free_texture(id);
             }
-            if self.ws.pad.failed.is_some_and(|t| t.elapsed() >= RETRY) {
+            if self.pads_away.failed.is_some_and(|t| t.elapsed() >= RETRY) {
                 self.retry_unsaved_pads();
             }
         }
-        if let Some(e) = self.ws.pad.edit.as_ref() {
-            let leave = self.canvases.active().id != e.slide
+        if self.ws.pad.new_wanted && self.pads_away.leaving.is_empty() {
+            let area = self.overlay_cache.canvas_rect(ctx);
+            self.new_pad(ctx, area);
+        }
+        if let Some(slide) = self.ws.pad.slide() {
+            let leave = self.canvases.active().id != slide
                 || !self.canvases.active_editable()
                 || !matches!(self.ws.tool.kind, ToolKind::Pen | ToolKind::Eraser | ToolKind::LassoErase);
             if leave {
                 self.close_pad(false);
             }
         }
+        self.pad_opened();
         if let Some(e) = self.ws.pad.edit.as_mut() {
             if matches!(self.ws.tool.kind, ToolKind::Pen | ToolKind::Eraser) {
                 e.brush_tool = self.ws.tool.kind;
@@ -173,6 +351,13 @@ impl OnScreenNotesApp {
         self.overlay_cache.set_pad(self.ws.pad.shown());
     }
 
+    /// Whether a pad is being opened or is on its way into its slide, in
+    /// any window: frames should keep coming for it.
+    pub(super) fn pads_busy(&self) -> bool {
+        let windows = self.slide_windows.iter().chain(self.pins_window.as_ref()).filter_map(|s| s.ws.as_ref());
+        !self.pads_away.leaving.is_empty() || std::iter::once(&self.ws).chain(windows).any(|w| w.pad.opening.is_some() || w.pad.new_wanted)
+    }
+
     /// The picture store moved the bytes of a picture being drawn on, in
     /// any window, to the media folder: follow them to the slide's new
     /// (preview) bytes.
@@ -180,14 +365,25 @@ impl OnScreenNotesApp {
         if swaps.is_empty() {
             return;
         }
+        let canvases = &self.canvases;
+        let follow = |slide: SlideId, at: &mut [usize; 2], key: &mut usize| {
+            let Some((_, to)) = swaps.iter().find(|(from, _)| Arc::as_ptr(from) as usize == *key) else { return };
+            if let Some(now) = canvases.slide_by_id(slide).and_then(|c| stored_as(c, to, *at)) {
+                (*at, *key) = now;
+            }
+        };
         let windows = self.slide_windows.iter_mut().chain(self.pins_window.as_mut()).filter_map(|s| s.ws.as_mut());
         for pad in std::iter::once(&mut self.ws).chain(windows).map(|w| &mut w.pad) {
-            for e in pad.edit.iter_mut().chain(&mut pad.unsaved) {
-                let Some((_, to)) = swaps.iter().find(|(from, _)| Arc::as_ptr(from) as usize == e.key) else { continue };
-                if let Some((at, key)) = self.canvases.slide_by_id(e.slide).and_then(|c| stored_as(c, to, e.at)) {
-                    (e.at, e.key) = (at, key);
-                }
+            if let Some(e) = pad.edit.as_mut() {
+                follow(e.slide, &mut e.at, &mut e.key);
             }
+            if let Some(o) = pad.opening.as_mut() {
+                follow(o.slide, &mut o.at, &mut o.key);
+            }
+        }
+        let away = self.pads_away.leaving.iter_mut().map(|l| &mut l.edit).chain(&mut self.pads_away.unsaved);
+        for e in away {
+            follow(e.slide, &mut e.at, &mut e.key);
         }
     }
 
@@ -198,6 +394,7 @@ impl OnScreenNotesApp {
     /// more (`pad::px_for`). With nothing selected it is in the middle of
     /// the view at one pixel a screen pixel (smaller if the view is).
     pub(super) fn new_pad(&mut self, ctx: &egui::Context, canvas_rect: egui::Rect) {
+        self.ws.pad.new_wanted = false;
         if !self.may_edit() {
             return;
         }
@@ -216,6 +413,10 @@ impl OnScreenNotesApp {
             Some(([b[0], b[1]], size, px))
         });
         self.close_pad(false);
+        self.ws.pad.new_wanted = !self.pads_away.leaving.is_empty();
+        if self.ws.pad.new_wanted {
+            return;
+        }
         let (pos, size, px) = like.unwrap_or_else(|| {
             let px = pad::NEW_SIZE;
             let mut size = [px[0] as f32 / ppp / zoom, px[1] as f32 / ppp / zoom];
@@ -250,8 +451,15 @@ impl OnScreenNotesApp {
         };
         self.insert_and_select(Vec::new(), vec![shape], [0.0, 0.0]);
         let layer = self.canvases.active().active_layer;
-        if let Some(&i) = self.ws.tool.select.sel.shapes.first() {
-            self.open_pad(layer, i);
+        let Some(&i) = self.ws.tool.select.sel.shapes.first() else { return };
+        // Clear pixels: nothing to read, so it is open at once.
+        match pad_gpu::Unshown::new(None, px[0], px[1], true).and_then(|p| p.show()) {
+            Some(session) => {
+                pad_gpu::warm_grain(&[self.config.pad_grain.texture]);
+                let prev_tool = self.take_up_pen();
+                self.start_pad([layer, i], session, prev_tool, false);
+            }
+            None => self.toast = Some(("The GPU could not open the pad for drawing".to_string(), Instant::now())),
         }
     }
 
@@ -269,24 +477,27 @@ impl OnScreenNotesApp {
     }
 
     /// Open picture `shape` on `layer` of the active slide for drawing on.
-    fn open_pad(&mut self, layer: usize, shape: usize) -> bool {
+    /// Its pixels are read on another thread; `pad_opened` does the rest.
+    fn open_pad(&mut self, layer: usize, shape: usize) {
         self.close_pad(false);
-        let say = |app: &mut Self, msg: &str| {
-            app.toast = Some((msg.to_string(), Instant::now()));
-            false
-        };
+        let slide = self.canvases.active().id;
+        let at = [layer, shape];
+        let bytes = |app: &Self| app.canvases.active().layers.get(layer).and_then(|l| l.shapes.get(shape)).and_then(bytes_of);
+        // Just put away: wait for what was drawn, to go on from there.
+        let key = bytes(self).map(|b| Arc::as_ptr(&b) as usize);
+        let away = self.pads_away.leaving.iter().map(|l| &l.edit).chain(&self.pads_away.unsaved);
+        if away.into_iter().any(|e| e.slide == slide && Some(e.key) == key) {
+            self.retry_unsaved_pads();
+            self.finish_pads();
+        }
+        let say = |app: &mut Self, msg: &str| app.toast = Some((msg.to_string(), Instant::now()));
         if !pad_gpu::available() {
             return say(self, "Drawing pads need the GPU renderer");
         }
-        let slide = self.canvases.active().id;
-        let Some(s) = self.canvases.active().layers.get(layer).and_then(|l| l.shapes.get(shape)).cloned() else {
-            return false;
-        };
-        let Shape::Raster { png, media, link, paper, grain, color, kind, .. } = &s else {
+        let Some(s) = self.canvases.active().layers.get(layer).and_then(|l| l.shapes.get(shape)).cloned() else { return };
+        let Shape::Raster { png, media, link, paper, grain, color, kind, picture, px_size, .. } = &s else {
             return say(self, "Only a picture can be drawn on");
         };
-        let mut paper = *paper;
-        let grain = *grain;
         // Pads made before they had paper of their own: white pictures
         // with ink drawn into them, told apart by the colour they were
         // made with. Their ink is lifted off the white once, and white
@@ -299,37 +510,77 @@ impl OnScreenNotesApp {
             return say(self, "This picture is linked to a PureRef board; a resync would undo drawing on it");
         }
         let key = Arc::as_ptr(png) as usize;
-        let media_dir = crate::persistence::paths::media_dir().ok();
-        let Some(img) = crate::clipboard::still_pixels(&s, media_dir.as_deref()) else {
-            return say(self, "Could not read the picture's pixels");
-        };
-        let (w, h) = img.dimensions();
-        let max = pad_gpu::max_side();
-        if w > max || h > max {
-            return say(self, &format!("Pictures up to {max} pixels a side can be drawn on; this one is {w}×{h}"));
-        }
-        let Some(frame) = PadFrame::of(&s, [w, h]) else { return false };
-        let mut pixels = img.into_raw();
-        let lifted = old_pad && pad::is_opaque(&pixels);
-        if lifted {
-            pad::lift_off_white(&mut pixels);
-            paper = Some(pad::WHITE);
-        }
-        let Some(session) = Session::new(pixels, w, h, paper.is_some()) else {
-            return say(self, "The GPU could not open the picture for drawing");
-        };
+        let size = picture.as_ref().map_or(*px_size, |p| p.size);
+        let Some(frame) = PadFrame::of(&s, size) else { return };
         // The grain strokes take, ready before the first one is drawn.
         pad_gpu::warm_grain(&[grain.unwrap_or(self.config.pad_grain).texture]);
-        let prev_tool = self.ws.tool.kind;
-        if !matches!(prev_tool, ToolKind::Pen | ToolKind::Eraser) {
+        let has_paper = paper.is_some();
+        let (tx, done) = mpsc::channel();
+        let spawned = std::thread::Builder::new().name("osn-pad-open".into()).spawn(move || {
+            let _ = tx.send(read_picture(&s, old_pad, has_paper));
+        });
+        if let Err(e) = spawned {
+            log::warn!("could not start a thread to open a pad: {e}");
+            return say(self, "Could not open the picture for drawing");
+        }
+        let prev_tool = self.take_up_pen();
+        self.ws.pad.opening = Some(Opening { slide, at, key, frame, prev_tool, held: Vec::new(), done });
+        self.ws.tool.pad_open = true;
+    }
+
+    /// Have a drawing tool in hand for a pad; the one before it.
+    fn take_up_pen(&mut self) -> ToolKind {
+        let prev = self.ws.tool.kind;
+        if !matches!(prev, ToolKind::Pen | ToolKind::Eraser) {
             self.ws.tool.kind = ToolKind::Pen;
         }
+        prev
+    }
+
+    /// Once a frame: the picture being read is in, or could not be. Open
+    /// it, and draw what the pen did meanwhile.
+    fn pad_opened(&mut self) {
+        let Some(o) = self.ws.pad.opening.as_ref() else { return };
+        let read = match o.done.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("Could not open the picture for drawing".to_string()),
+        };
+        let Some(o) = self.ws.pad.opening.take() else { return };
+        let at = find(self.canvases.active(), o.key, o.at);
+        let opened = read.and_then(|r| {
+            let at = at.ok_or("The picture went away")?;
+            let session = r.picture.show().ok_or("The GPU could not open the picture for drawing")?;
+            Ok((at, session, r.lifted))
+        });
+        match opened {
+            Ok((at, session, lifted)) => {
+                self.start_pad(at, session, o.prev_tool, lifted);
+                for (ev, erase) in o.held {
+                    self.pad_pointer(ev, erase);
+                }
+            }
+            Err(msg) => {
+                self.ws.tool.kind = o.prev_tool;
+                self.toast = Some((msg, Instant::now()));
+            }
+        }
+    }
+
+    /// The picture `at` (`[layer, shape]`) of the active slide is on the
+    /// GPU as `session`: the pad is open. `lifted`: its ink was lifted off
+    /// white paper, which it gets now.
+    fn start_pad(&mut self, at: [usize; 2], session: Session, prev_tool: ToolKind, lifted: bool) {
+        let c = self.canvases.active();
+        let slide = c.id;
+        let original = c.layers[at[0]].shapes[at[1]].clone();
+        let (Some(png), Some(frame)) = (bytes_of(&original), PadFrame::of(&original, session.size())) else { return };
+        let Shape::Raster { paper, grain, .. } = &original else { return };
         self.ws.pad.edit = Some(PadEdit {
             session,
             slide,
-            at: [layer, shape],
-            key,
-            original: s,
+            at,
+            key: Arc::as_ptr(&png) as usize,
             frame,
             walk: None,
             prev_tool,
@@ -338,9 +589,10 @@ impl OnScreenNotesApp {
             // A lifted old pad's new pixels must reach the slide even if
             // nothing is drawn.
             saved_edits: if lifted { u64::MAX } else { 0 },
-            paper,
-            grain,
+            paper: *paper,
+            grain: *grain,
             paper_changed: false,
+            original,
         });
         if lifted {
             self.set_pad_paper(pad::WHITE, false);
@@ -348,28 +600,41 @@ impl OnScreenNotesApp {
         self.ws.tool.pad_open = true;
         self.overlay_cache.set_pad(self.ws.pad.shown());
         self.toast = Some(("Drawing on the picture: pen, pencil, marker, airbrush. Ctrl erases, X lasso-erases. Esc when done".to_string(), Instant::now()));
-        true
     }
 
     /// Put the open pad away: its pixels go into the slide, one undo step
-    /// there for the whole time it was open. `restore_tool` gives back the
-    /// tool it was opened from (Esc does; a tool picked to leave it stays).
+    /// there for the whole time it was open, over the next few frames.
+    /// `restore_tool` gives back the tool it was opened from (Esc does; a
+    /// tool picked to leave it stays).
     pub(super) fn close_pad(&mut self, restore_tool: bool) {
-        let Some(e) = self.ws.pad.edit.take() else { return };
+        let prev_tool = match (self.ws.pad.edit.as_ref(), self.ws.pad.opening.take()) {
+            (Some(e), _) => e.prev_tool,
+            (None, Some(o)) => o.prev_tool,
+            (None, None) => return,
+        };
         self.ws.tool.pad_open = false;
         self.ws.tool.pending_pad_erase = None;
         self.overlay_cache.set_pad(None);
         if restore_tool {
-            self.ws.tool.kind = e.prev_tool;
+            self.ws.tool.kind = prev_tool;
         }
-        self.settle_pad(e);
+        if let Some(e) = self.ws.pad.edit.take() {
+            self.put_away(e);
+        }
+    }
+
+    /// `close_pad`, with the slide holding the pixels on return: for what
+    /// goes on to use the picture, or to take it away.
+    pub(super) fn close_pad_now(&mut self) {
+        self.close_pad(false);
+        self.finish_pads();
     }
 
     /// Put the open pad away if it is on layer `layer`, which is about to
     /// go or be cleared.
     pub(super) fn close_pad_on(&mut self, layer: usize) {
         if self.ws.pad.edit.as_ref().is_some_and(|e| e.at[0] == layer) {
-            self.close_pad(false);
+            self.close_pad_now();
         }
     }
 
@@ -379,34 +644,80 @@ impl OnScreenNotesApp {
         std::mem::swap(&mut self.ws, &mut ws);
         self.close_pad(false);
         std::mem::swap(&mut self.ws, &mut ws);
-        self.ws.pad.take_left(&mut ws.pad);
         // This window's own pad, if one is open, shows live as before.
         self.overlay_cache.set_pad(self.ws.pad.shown());
     }
 
-    /// The app is closing: put away the pads open in every window.
+    /// The app is closing: put away the pads open in every window, and
+    /// wait for them all.
     pub(super) fn close_every_pad(&mut self) {
         self.close_pad(false);
         for s in std::mem::take(&mut self.slide_windows).into_iter().chain(self.pins_window.take()) {
             self.put_away_pad_of(s);
         }
+        self.finish_pads();
         self.retry_unsaved_pads();
+        self.finish_pads();
+    }
+
+    /// Start pad `e`, open no more, on its way into its slide. It goes on
+    /// being shown as it is meanwhile.
+    fn put_away(&mut self, mut e: PadEdit) {
+        e.session.end();
+        let shown_for = self.canvases.slide_by_id(e.slide).and_then(|c| bytes_at(c, e.key, e.at)).or_else(|| bytes_of(&e.original));
+        if let Some(png) = shown_for {
+            self.overlay_cache.stand_in(e.session.texture_id(), png);
+        }
+        let step = match e.session.edits != e.saved_edits {
+            true => e.session.start_read().map_or(Step::Failed, Step::Reading),
+            false => Step::Ready(None),
+        };
+        self.pads_away.leaving.push(Leaving { edit: e, step, since: Instant::now() });
+        self.pads_step();
+    }
+
+    /// Go on with the pads on their way into their slides, without
+    /// waiting, and put in those whose pixels are here.
+    fn pads_step(&mut self) {
+        for l in &mut self.pads_away.leaving {
+            l.step.advance(l.edit.session.size());
+        }
+        while self.pads_away.leaving.first().is_some_and(|l| l.step.is_done()) {
+            let l = self.pads_away.leaving.remove(0);
+            self.settle_pad(l);
+        }
+    }
+
+    /// Wait for the pads on their way into their slides: before anything
+    /// that changes a slide or reads its pictures.
+    pub(super) fn finish_pads(&mut self) {
+        for l in std::mem::take(&mut self.pads_away.leaving) {
+            let step = l.step.finish(l.edit.session.size());
+            self.settle_pad(Leaving { step, ..l });
+        }
     }
 
     /// Try again to put away the pads that could not be.
     fn retry_unsaved_pads(&mut self) {
-        self.ws.pad.failed = None;
-        for e in std::mem::take(&mut self.ws.pad.unsaved) {
-            self.settle_pad(e);
+        self.pads_away.failed = None;
+        for e in std::mem::take(&mut self.pads_away.unsaved) {
+            self.put_away(e);
         }
     }
 
-    /// Put pad `e`, open no more, into its slide; hold it (`unsaved`) if
-    /// that can't be done now.
-    fn settle_pad(&mut self, mut e: PadEdit) {
-        let msg = match self.pad_write(&mut e) {
-            Some(put) => {
-                self.ws.pad.retired.push(e.session.texture_id());
+    /// Put pad `l`, whose pixels are here (`Step::is_done`), into its
+    /// slide; hold it (`unsaved`) if that can't be done now.
+    fn settle_pad(&mut self, l: Leaving) {
+        let Leaving { edit: e, step, since } = l;
+        let tex = e.session.texture_id();
+        let put = match step {
+            Step::Ready(png) => self.pad_write(&e, png.map(Arc::new)),
+            _ => None,
+        };
+        let msg = match put {
+            Some((put, png)) => {
+                self.overlay_cache.settle_stand_in(tex, png);
+                log::info!("pad {:?} put away in {:?}", e.session.size(), since.elapsed());
                 match put {
                     Put::InPlace => return,
                     Put::AsNew => "The picture being drawn on was gone, so the drawing is back as a new one",
@@ -415,33 +726,25 @@ impl OnScreenNotesApp {
             }
             None => {
                 log::error!("a pad could not be put into its slide");
-                self.ws.pad.unsaved.push(e);
-                self.ws.pad.failed = Some(Instant::now());
+                self.pads_away.unsaved.push(e);
+                self.pads_away.failed = Some(Instant::now());
                 "Could not save the drawing into the slide yet — it is kept, and tried again"
             }
         };
         self.toast = Some((msg.to_string(), Instant::now()));
     }
 
-    /// Put the pad's pixels, if anything was drawn, and its paper into its
-    /// slide, one undo step there. What became of it, `None` if it could
-    /// not be done.
-    fn pad_write(&mut self, e: &mut PadEdit) -> Option<Put> {
-        e.session.end();
-        let drawn = e.session.edits != e.saved_edits;
-        if !drawn && !e.paper_changed {
-            let there = self.canvases.slide_by_id(e.slide).is_some_and(|c| find(c, e.key, e.at).is_some());
-            return Some(if there { Put::InPlace } else { Put::Gone });
+    /// Put `png`, the pad's pixels if anything was drawn, and its paper
+    /// into its slide, one undo step there. What became of it and the
+    /// bytes its picture has now; `None` if it could not be done.
+    fn pad_write(&mut self, e: &PadEdit, png: Option<Arc<Vec<u8>>>) -> Option<(Put, Option<Arc<Vec<u8>>>)> {
+        let there = self.canvases.slide_by_id(e.slide).and_then(|c| bytes_at(c, e.key, e.at));
+        if png.is_none() && !e.paper_changed {
+            return Some((if there.is_some() { Put::InPlace } else { Put::Gone }, there));
         }
-        let started = Instant::now();
-        let [w, h] = e.session.size();
-        let drawn = match drawn {
-            true => Some((pad::encode_png(&image::RgbaImage::from_raw(w, h, e.session.read_pixels()?)?)?, [w, h])),
-            false => None,
-        };
+        let drawn = png.clone().map(|p| (p, e.session.size()));
         let put = self.canvases.edit_slide_by_id(e.slide, |c| pad::put_back(c, e.key, e.at, &e.original, drawn, e.paper, e.grain))?;
-        log::info!("pad {w}x{h} written into its slide in {:?}", started.elapsed());
-        Some(put)
+        Some((put, png.or(there)))
     }
 
     /// A pen or mouse step, in canvas units. `true` when the pad took it:
@@ -453,7 +756,7 @@ impl OnScreenNotesApp {
             }
             return true;
         }
-        if self.ws.pad.edit.is_none() {
+        if !self.ws.pad.is_open() {
             return false;
         }
         // Lasso erase draws its loop as off a pad (`ActiveTool`); the
@@ -462,11 +765,16 @@ impl OnScreenNotesApp {
             return false;
         }
         if let PenEvent::Down(s) = ev {
-            if !self.ws.pad.edit.as_ref().is_some_and(|e| e.frame.contains(s.pos)) {
+            let frame = self.ws.pad.edit.as_ref().map(|e| e.frame).or(self.ws.pad.opening.as_ref().map(|o| o.frame));
+            if !frame.is_some_and(|f| f.contains(s.pos)) {
                 self.close_pad(false);
                 self.ws.pad.swallow = true;
                 return true;
             }
+        }
+        if let Some(o) = self.ws.pad.opening.as_mut() {
+            o.held.push((ev, erase));
+            return true;
         }
         let brush = if erase || self.ws.tool.kind == ToolKind::Eraser { Brush::Eraser } else { Brush::of_style(self.ws.tool.style) };
         let brush_grain = self.config.pad_brush_grain.get(brush);
@@ -510,6 +818,10 @@ impl OnScreenNotesApp {
     /// out). An airbrush held still keeps spraying; a lasso closed over
     /// the pad rubs out what it covers, and the brush is back.
     pub(super) fn pad_flush(&mut self, ctx: &egui::Context) {
+        // One closed over a pad still being opened waits for it.
+        if self.ws.pad.opening.is_some() {
+            return;
+        }
         let lasso = self.ws.tool.pending_pad_erase.take();
         let Some(e) = self.ws.pad.edit.as_mut() else { return };
         let now = Instant::now();
@@ -543,7 +855,7 @@ impl OnScreenNotesApp {
     /// its strokes. Taken out of the frame's keys before anything else
     /// sees them.
     pub(super) fn pad_keys(&mut self, ctx: &egui::Context) {
-        if self.ws.pad.edit.is_none() || ctx.wants_keyboard_input() {
+        if !self.ws.pad.is_open() || ctx.wants_keyboard_input() {
             return;
         }
         let shortcut = |b: Option<crate::input::hotkeys_config::Binding>| {
@@ -565,6 +877,10 @@ impl OnScreenNotesApp {
             }
         } else if esc {
             self.close_pad(true);
+            // Another key in the same frame acts right after this.
+            if acted(ctx, &[]) {
+                self.finish_pads();
+            }
         }
     }
 
@@ -707,5 +1023,127 @@ impl OnScreenNotesApp {
         if let Some(g) = g {
             self.config.pad_grain = g;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canvas::pad::Stamp;
+
+    fn drawn_on() -> Session {
+        let mut s = Session::new(vec![0; 64 * 48 * 4], 64, 48, true).expect("opens");
+        s.begin(Brush::Pen, [200, 30, 10, 255], None);
+        s.push(&[Stamp { c: [20.0, 20.0], r: 5.0, flow: 1.0 }]);
+        s
+    }
+
+    /// A pad put away gives the same picture whether its pixels are waited
+    /// for or come in over the frames.
+    #[test]
+    fn a_pads_pixels_come_in_without_waiting_for_them() {
+        if pad_gpu::tests::gpu().is_none() {
+            return;
+        }
+        let mut s = drawn_on();
+        let size = s.size();
+        let Step::Ready(Some(waited)) = Step::Reading(s.start_read().unwrap()).finish(size) else { panic!("read") };
+        let px = image::load_from_memory(&waited).unwrap().to_rgba8();
+        assert_eq!(px.get_pixel(20, 20).0, [200, 30, 10, 255]);
+
+        let mut step = Step::Reading(s.start_read().unwrap());
+        let started = Instant::now();
+        while !step.is_done() {
+            assert!(started.elapsed() < Duration::from_secs(20), "it comes");
+            step.advance(size);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(matches!(step, Step::Ready(Some(png)) if png == waited));
+
+        // Cut short with the PNG being made: waited for, not made twice
+        // and not lost.
+        let r = s.start_read().unwrap();
+        r.wait();
+        let mut step = Step::Reading(r);
+        step.advance(size);
+        assert!(!matches!(step, Step::Reading(_) | Step::Failed));
+        assert!(matches!(step.finish(size), Step::Ready(Some(png)) if png == waited));
+        pad_gpu::free_texture(s.texture_id());
+    }
+
+    #[test]
+    fn a_thread_that_gave_nothing_is_a_failed_step_not_an_empty_pad() {
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        let mut step = Step::Encoding(rx);
+        step.advance([1, 1]);
+        assert!(matches!(step, Step::Failed));
+        let (tx, rx) = mpsc::channel();
+        tx.send(None).unwrap();
+        assert!(matches!(Step::Encoding(rx).finish([1, 1]), Step::Failed));
+        // Nothing drawn is not a failure.
+        assert!(matches!(Step::Ready(None).finish([1, 1]), Step::Ready(None)));
+    }
+
+    #[test]
+    fn a_key_or_press_waits_for_a_pad_on_its_way_but_not_the_esc_that_closed_it() {
+        let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+        let button = |pressed| egui::Event::PointerButton {
+            pos: egui::Pos2::ZERO,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let after = |events: Vec<egui::Event>| {
+            let ctx = egui::Context::default();
+            let mut got = false;
+            let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| got = acted(ctx, &[]));
+            got
+        };
+        for e in [key(egui::Key::Z, true), button(true), egui::Event::Copy, egui::Event::Paste("x".into())] {
+            assert!(after(vec![e.clone()]), "{e:?}");
+        }
+        for e in [key(egui::Key::Escape, true), key(egui::Key::Z, false), button(false), egui::Event::PointerMoved(egui::Pos2::ZERO)] {
+            assert!(!after(vec![e.clone()]), "{e:?}");
+        }
+    }
+
+    /// An old white pad is lifted off its paper as it is read, a picture
+    /// is not.
+    #[test]
+    fn a_picture_is_read_for_drawing_on() {
+        if pad_gpu::tests::gpu().is_none() {
+            return;
+        }
+        let white = pad::encode_png(&image::RgbaImage::from_pixel(40, 30, image::Rgba([255; 4]))).unwrap();
+        let shape = |png: Vec<u8>| Shape::Raster {
+            pos: [0.0, 0.0],
+            size: [40.0, 30.0],
+            png: Arc::new(png),
+            px_size: [40, 30],
+            color: pad::WHITE,
+            rotation: 0.0,
+            kind: crate::canvas::shape::RasterKind::Image,
+            media: None,
+            picture: None,
+            pin: 0,
+            flip: false,
+            group: 0,
+            tags: Vec::new(),
+            turn: 0.0,
+            anchor: 0,
+            link: 0,
+            paper: None,
+            grain: None,
+        };
+        for old in [true, false] {
+            let o = read_picture(&shape(white.clone()), old, false).unwrap();
+            assert_eq!(o.lifted, old);
+            let mut s = o.picture.show().unwrap();
+            let px = s.start_read().map(|r| (r.wait(), r.into_pixels().unwrap())).unwrap().1;
+            assert_eq!(px[3], if old { 0 } else { 255 });
+            pad_gpu::free_texture(s.texture_id());
+        }
+        assert!(read_picture(&shape(vec![1, 2, 3]), false, false).is_err());
     }
 }

@@ -65,6 +65,8 @@ impl OnScreenNotesApp {
         let Some((slide, layer, shape)) = self.selected_picture() else {
             return say(self, "Select one picture to crop");
         };
+        // One being drawn on gets its pixels first, and new bytes with them.
+        self.close_pad_now();
         let Some(s) = self.canvases.active().layers.get(layer).and_then(|l| l.shapes.get(shape)) else { return };
         let Shape::Raster { png, media, .. } = s else { return };
         if media.is_some() {
@@ -74,7 +76,6 @@ impl OnScreenNotesApp {
             return say(self, "Unpin the picture to crop it");
         }
         let key = Arc::as_ptr(png) as usize;
-        self.close_pad(false);
         self.ws.crop.edit = Some(CropEdit { slide, layer, shape, key, rect: CropRect::WHOLE, held: None });
         // Its selection handles would sit on the crop's.
         self.ws.tool.select.sel = Default::default();

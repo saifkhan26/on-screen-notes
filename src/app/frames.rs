@@ -43,6 +43,7 @@ impl OnScreenNotesApp {
             || !self.media_imports.is_empty()
             || self.canvases.is_loading()
             || self.overlay_cache.pictures_busy()
+            || self.pads_busy()
     }
 
     /// Whether the pen was over one of this app's windows within

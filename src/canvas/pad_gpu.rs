@@ -23,7 +23,7 @@
 //! At pen-up the stroke's rectangle of the pad is copied aside for undo
 //! and what shows becomes the pad. Each frame's stamps are one draw call;
 //! nothing comes back to the CPU until the pad is put away
-//! (`read_pixels`). Blending is in the stored (sRGB) values, as egui
+//! (`start_read`). Blending is in the stored (sRGB) values, as egui
 //! blends; egui samples the shown texture through an sRGB view, which
 //! gives back exactly those values.
 
@@ -438,34 +438,52 @@ pub struct Session {
     pub edits: u64,
 }
 
-impl Session {
-    /// Open `rgba` (straight, `w`×`h`) for drawing; `has_paper` for a pad
-    /// (paper behind its pixels). `None` without a GPU or for a picture
-    /// too big for it.
-    pub fn new(mut rgba: Vec<u8>, w: u32, h: u32, has_paper: bool) -> Option<Self> {
+/// Rows of a picture written to the GPU at a time. A write holds up every
+/// other use of the GPU while it copies, the frame being drawn too: a
+/// big picture in one go would be felt there.
+const WRITE_ROWS: u32 = 128;
+
+/// A picture on the GPU, ready to be drawn on once `show` gives it to
+/// egui. Can be made on any thread: textures are made and written, but
+/// nothing is submitted (the GPU's queue is the UI thread's, which also
+/// presents on it).
+pub struct Unshown {
+    session: Session,
+    /// It has pixels, still to be copied into what shows.
+    filled: bool,
+}
+
+impl Unshown {
+    /// Take `rgba` (straight, `w`×`h`; `None` for a new pad's clear
+    /// pixels) for drawing; `has_paper` for a pad (paper behind its
+    /// pixels). `None` without a GPU or for a picture too big for it.
+    pub fn new(rgba: Option<Vec<u8>>, w: u32, h: u32, has_paper: bool) -> Option<Self> {
         let g = GPU.get()?;
-        if w == 0 || h == 0 || w > max_side() || h > max_side() || rgba.len() != (w * h * 4) as usize {
+        if w == 0 || h == 0 || w > max_side() || h > max_side() || rgba.as_ref().is_some_and(|p| p.len() != w as usize * h as usize * 4) {
             return None;
         }
         let device = &g.rs.device;
-        let erase_white = !has_paper && pad::is_opaque(&rgba);
-        pad::premultiply(&mut rgba);
+        let erase_white = !has_paper && rgba.as_deref().is_some_and(pad::is_opaque);
         let pad_tex = texture(device, "pad", w, h, false);
         let stroke = texture_as(device, "pad stroke", w, h, STROKE_FMT, false);
         let display = texture(device, "pad shown", w, h, true);
-        let full = [0, 0, w, h];
-        for t in [&pad_tex, &display] {
-            g.rs.queue.write_texture(
-                corner(t, 0, 0),
-                &rgba,
-                wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
-                extent(full),
-            );
+        let filled = rgba.is_some();
+        // Clear pixels need no writing: wgpu's textures start clear.
+        if let Some(mut rgba) = rgba {
+            pad::premultiply(&mut rgba);
+            let row = w as usize * 4;
+            for (i, rows) in rgba.chunks(row * WRITE_ROWS as usize).enumerate() {
+                let y = i as u32 * WRITE_ROWS;
+                g.rs.queue.write_texture(
+                    corner(&pad_tex, 0, y),
+                    rows,
+                    wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None },
+                    extent([0, y, w, (y + WRITE_ROWS).min(h)]),
+                );
+            }
         }
         let stroke_view = stroke.create_view(&Default::default());
         let display_view = display.create_view(&Default::default());
-        let display_srgb = display.create_view(&wgpu::TextureViewDescriptor { format: Some(SRGB), ..Default::default() });
-        let tex_id = g.rs.renderer.write().register_native_texture(device, &display_srgb, wgpu::FilterMode::Linear);
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pad uniforms"),
             size: std::mem::size_of::<Uniforms>() as u64,
@@ -480,14 +498,14 @@ impl Session {
             layout: &g.compose_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&stroke_view) }],
         });
-        Some(Self {
+        let session = Session {
             size: [w, h],
             pad: pad_tex,
             display,
             stroke,
             stroke_view,
             display_view,
-            tex_id,
+            tex_id: egui::TextureId::default(),
             uniforms,
             instances,
             instance_cap,
@@ -503,7 +521,32 @@ impl Session {
             undo: Vec::new(),
             redo: Vec::new(),
             edits: 0,
-        })
+        };
+        Some(Self { session, filled })
+    }
+
+    /// The picture, given to egui to draw. On the UI thread.
+    pub fn show(self) -> Option<Session> {
+        let g = GPU.get()?;
+        let Self { mut session, filled } = self;
+        let device = &g.rs.device;
+        if filled {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pad open") });
+            let [w, h] = session.size;
+            enc.copy_texture_to_texture(corner(&session.pad, 0, 0), corner(&session.display, 0, 0), extent([0, 0, w, h]));
+            g.rs.queue.submit(Some(enc.finish()));
+        }
+        let srgb = session.display.create_view(&wgpu::TextureViewDescriptor { format: Some(SRGB), ..Default::default() });
+        session.tex_id = g.rs.renderer.write().register_native_texture(device, &srgb, wgpu::FilterMode::Linear);
+        Some(session)
+    }
+}
+
+impl Session {
+    /// Open `rgba` (straight, `w`×`h`) for drawing, at once (`Unshown`).
+    #[cfg(test)]
+    pub fn new(rgba: Vec<u8>, w: u32, h: u32, has_paper: bool) -> Option<Self> {
+        Unshown::new(Some(rgba), w, h, has_paper)?.show()
     }
 
     /// The pixels' size.
@@ -692,20 +735,17 @@ impl Session {
         true
     }
 
-    /// The pad's pixels, straight RGBA, `size()` big. Waits for the GPU
-    /// (tens of milliseconds on a big pad). Ends a stroke in hand first.
+    /// The pad's pixels, straight RGBA, `size()` big. Waits for the GPU.
+    /// Ends a stroke in hand first.
+    #[cfg(test)]
     pub fn read_pixels(&mut self) -> Option<Vec<u8>> {
         let back = self.start_read()?;
-        if !back.wait() {
-            log::warn!("could not read a pad back from the GPU");
-            return None;
-        }
-        back.into_pixels()
+        back.wait().then(|| back.into_pixels())?
     }
 
     /// Start bringing the pad's pixels back from the GPU, as they are
     /// now (`Readback`). Ends a stroke in hand first.
-    fn start_read(&mut self) -> Option<Readback> {
+    pub fn start_read(&mut self) -> Option<Readback> {
         self.end();
         let g = GPU.get()?;
         let [w, h] = self.size;
@@ -729,7 +769,6 @@ impl Session {
         g.rs.queue.submit(Some(enc.finish()));
         let mapped = Arc::new(OnceLock::new());
         let done = Arc::clone(&mapped);
-        // No warning here: `read_pixels` says when one fails.
         buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
             let _ = done.set(r.is_ok());
         });
@@ -738,7 +777,7 @@ impl Session {
 }
 
 /// A pad's pixels on their way back from the GPU (`Session::start_read`).
-struct Readback {
+pub struct Readback {
     buffer: wgpu::Buffer,
     size: [u32; 2],
     /// Bytes a row takes in `buffer`: wgpu pads rows to its alignment.
@@ -748,8 +787,20 @@ struct Readback {
 }
 
 impl Readback {
-    /// Wait for the pixels; whether they could be read.
-    fn wait(&self) -> bool {
+    /// Whether the wait is over, looking without waiting: `into_pixels`
+    /// has the pixels, or never will.
+    pub fn ready(&self) -> bool {
+        if self.mapped.get().is_none() {
+            if let Some(g) = GPU.get() {
+                let _ = g.rs.device.poll(wgpu::Maintain::Poll);
+            }
+        }
+        self.mapped.get().is_some()
+    }
+
+    /// Wait for the pixels; whether they could be read. On the UI thread
+    /// only: a frame can't be submitted while another thread waits.
+    pub fn wait(&self) -> bool {
         if let Some(g) = GPU.get() {
             // Another thread polling the same device (tests do) can be
             // the one that runs this copy's callback, a moment after our
@@ -765,9 +816,10 @@ impl Readback {
         self.mapped.get().copied().unwrap_or(false)
     }
 
-    /// The pixels, straight RGBA, once `wait` said they are back; `None`
-    /// before, or if they could not be read.
-    fn into_pixels(self) -> Option<Vec<u8>> {
+    /// The pixels, straight RGBA, once `ready` or `wait` said they are
+    /// back; `None` before, or if they could not be read. Copies them all,
+    /// so best not on the UI thread.
+    pub fn into_pixels(self) -> Option<Vec<u8>> {
         if self.mapped.get() != Some(&true) {
             return None;
         }
@@ -825,12 +877,12 @@ fn render_pass<'a>(enc: &'a mut wgpu::CommandEncoder, view: &'a wgpu::TextureVie
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The real pipelines on this machine's GPU, without a window. `None`
     /// (the test passes without checking) where there is no GPU.
-    fn gpu() -> Option<()> {
+    pub(crate) fn gpu() -> Option<()> {
         if GPU.get().is_some() {
             return Some(());
         }
@@ -911,6 +963,34 @@ mod tests {
         assert_eq!(at(&s.read_pixels().unwrap(), w, 20, 16), on);
         assert_eq!(s.edits, 5);
         free_texture(s.texture_id());
+    }
+
+    /// As a pad is opened: taken up on another thread, in more writes than
+    /// one, and what shows is what is drawn on.
+    #[test]
+    fn a_picture_taken_up_on_another_thread_is_whole() {
+        if gpu().is_none() {
+            return;
+        }
+        let (w, h) = (90u32, WRITE_ROWS * 2 + 37);
+        let px: Vec<u8> = (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w % 256) as u8, (i / w / 256) as u8, 255]).collect();
+        let sent = px.clone();
+        let made = std::thread::spawn(move || Unshown::new(Some(sent), w, h, false)).join().unwrap().expect("fits");
+        let mut s = made.show().expect("shows");
+        assert!(s.erase_white, "a picture with nothing see-through");
+        assert_eq!(s.read_pixels().unwrap(), px);
+        // What shows becomes the pad where a stroke ends: the same there.
+        s.begin(Brush::Pen, [0, 0, 0, 255], None);
+        s.push(&[Stamp { c: [45.0, 200.0], r: 2.0, flow: 1.0 }, Stamp { c: [45.0, 280.0], r: 2.0, flow: 1.0 }]);
+        let got = s.read_pixels().unwrap();
+        assert_eq!(at(&got, w, 45, 200), [0, 0, 0, 255]);
+        assert_eq!(at(&got, w, 45, 240), at(&px, w, 45, 240));
+        free_texture(s.texture_id());
+
+        let mut new = Unshown::new(None, w, h, true).unwrap().show().unwrap();
+        assert!(!new.erase_white && new.read_pixels().unwrap().iter().all(|&b| b == 0), "a new pad is clear");
+        free_texture(new.texture_id());
+        assert!(Unshown::new(Some(vec![0; 12]), w, h, true).is_none(), "not its pixels");
     }
 
     #[test]

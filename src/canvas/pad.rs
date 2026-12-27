@@ -647,7 +647,9 @@ pub fn is_opaque(rgba: &[u8]) -> bool {
 /// A new pad's pixels: clear (no ink yet), `size` big, as a PNG. Its
 /// paper is the shape's.
 pub fn blank_png(size: [u32; 2]) -> Option<Vec<u8>> {
-    encode_png(&image::RgbaImage::new(size[0], size[1]))
+    // No filter: rows of zeros gain nothing from trying them all, and it
+    // is made on the UI thread.
+    png_filtered(&image::RgbaImage::new(size[0], size[1]), image::codecs::png::FilterType::NoFilter)
 }
 
 /// The pixels as they show on `paper` (both straight RGBA): what copying
@@ -720,10 +722,14 @@ pub const WHITE: [u8; 4] = [255, 255, 255, 255];
 /// A pad's pixels as a PNG, quickly: a pad is saved each time it is put
 /// away, and the media folder keeps it as it is.
 pub fn encode_png(img: &image::RgbaImage) -> Option<Vec<u8>> {
-    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    png_filtered(img, image::codecs::png::FilterType::Adaptive)
+}
+
+fn png_filtered(img: &image::RgbaImage, filter: image::codecs::png::FilterType) -> Option<Vec<u8>> {
+    use image::codecs::png::{CompressionType, PngEncoder};
     use image::ImageEncoder;
     let mut out = Vec::new();
-    PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Adaptive)
+    PngEncoder::new_with_quality(&mut out, CompressionType::Fast, filter)
         .write_image(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgba8)
         .map_err(|e| log::warn!("could not encode a pad: {e}"))
         .ok()?;
@@ -764,13 +770,13 @@ pub fn put_back(
     key: usize,
     hint: [usize; 2],
     original: &Shape,
-    drawn: Option<(Vec<u8>, [u32; 2])>,
+    drawn: Option<(Arc<Vec<u8>>, [u32; 2])>,
     paper: Option<[u8; 4]>,
     grain: Option<Grain>,
 ) -> Put {
-    let draw = |s: &mut Shape, (bytes, size): (Vec<u8>, [u32; 2])| {
+    let draw = |s: &mut Shape, (bytes, size): (Arc<Vec<u8>>, [u32; 2])| {
         if let Shape::Raster { png, px_size, picture, .. } = s {
-            *png = Arc::new(bytes);
+            *png = bytes;
             *px_size = size;
             // The pixels are the slide's own now; the picture store
             // moves big ones to the media folder again.
@@ -1170,7 +1176,7 @@ mod tests {
         let (mut c, key) = slide_with_pad();
         let original = c.layers[1].shapes[0].clone();
         c.layers.swap(0, 1);
-        let put = put_back(&mut c, key, [1, 0], &original, Some((vec![1, 2], [4, 4])), None, None);
+        let put = put_back(&mut c, key, [1, 0], &original, Some((Arc::new(vec![1, 2]), [4, 4])), None, None);
         assert_eq!(put, Put::InPlace);
         assert_eq!(bytes(&c.layers[0].shapes[0]), [1, 2]);
         assert_ne!(bytes(&c.layers[1].shapes[0]), [1, 2], "the other picture is left alone");
@@ -1186,7 +1192,7 @@ mod tests {
         // Nothing drawn: nothing comes back.
         assert_eq!(put_back(&mut c, key, [1, 0], &original, None, Some(WHITE), None), Put::Gone);
         assert!(c.layers.iter().map(|l| l.shapes.len()).eq([1, 0]) && c.undo_log.is_empty());
-        let put = put_back(&mut c, key, [1, 0], &original, Some((vec![1, 2], [4, 4])), Some(WHITE), None);
+        let put = put_back(&mut c, key, [1, 0], &original, Some((Arc::new(vec![1, 2]), [4, 4])), Some(WHITE), None);
         assert_eq!(put, Put::AsNew);
         let s = c.layers[c.active_layer].shapes.last().unwrap();
         assert_eq!(bytes(s), [1, 2]);

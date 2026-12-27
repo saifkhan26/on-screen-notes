@@ -370,6 +370,40 @@ impl PictureCache {
         full: u32,
         visible: bool,
     ) -> Option<TextureId> {
+        self.texture_from(ctx, source, preview, shown, full, visible, true)
+    }
+
+    /// As `texture`, for a picture something else is shown in place of
+    /// until this has it (a drawing pad just put away): never decoded
+    /// here, however new, and `None` until there is a copy with the
+    /// pixels to show it `shown` long, not merely its preview.
+    pub fn texture_when_loaded(
+        &mut self,
+        ctx: &egui::Context,
+        source: &Source,
+        preview: Option<&Arc<Vec<u8>>>,
+        shown: f32,
+        full: u32,
+        visible: bool,
+    ) -> Option<TextureId> {
+        let id = self.texture_from(ctx, source, preview, shown, full, visible, false);
+        let e = self.entries.get(source)?;
+        let small_will_do = e.preview.is_some() && e.preview_does(shown);
+        id.filter(|_| e.tex.is_some() || small_will_do)
+    }
+
+    /// `texture`; `decode_now` allows a new picture to be decoded here.
+    #[allow(clippy::too_many_arguments)]
+    fn texture_from(
+        &mut self,
+        ctx: &egui::Context,
+        source: &Source,
+        preview: Option<&Arc<Vec<u8>>>,
+        shown: f32,
+        full: u32,
+        visible: bool,
+        decode_now: bool,
+    ) -> Option<TextureId> {
         let tick = self.tick;
         let fresh = !self.entries.contains_key(source);
         if fresh {
@@ -416,7 +450,7 @@ impl PictureCache {
             _ => None,
         };
         if let Some((len, is_preview)) = png {
-            if fresh && visible && self.fresh <= DECODE_NOW_PICTURES && len <= DECODE_NOW_BYTES {
+            if decode_now && fresh && visible && self.fresh <= DECODE_NOW_PICTURES && len <= DECODE_NOW_BYTES {
                 let (img, real) = if is_preview { (decode_png(preview.expect("checked"), u32::MAX), 0) } else { decode_source(source, want) };
                 match img {
                     Some(img) => {
@@ -708,6 +742,35 @@ mod tests {
 
     fn stored(name: &str) -> Source {
         Source::File(PictureRef { file: name.into(), size: [4000, 3000], crop: None, mirror: false })
+    }
+
+    /// A pad put away has its pixels on the GPU still: decoding them all
+    /// again before the next frame was half the freeze of closing one.
+    #[test]
+    fn a_picture_stood_in_for_is_loaded_behind_it() {
+        let ctx = egui::Context::default();
+        let mut cache = PictureCache::default();
+        let p = Source::Inline(png(300, 200));
+        let mut shown = None;
+        let mut look = |cache: &mut PictureCache| {
+            let d = frame(&ctx, |ctx| {
+                cache.begin_frame(ctx);
+                shown = cache.texture_when_loaded(ctx, &p, None, 300.0, 300, true);
+            });
+            (d.set.len(), shown)
+        };
+        assert_eq!(look(&mut cache), (0, None), "a new picture, not decoded in the frame");
+        assert!(cache.busy(), "but asked for");
+        let started = Instant::now();
+        loop {
+            let (_, id) = look(&mut cache);
+            if id.is_some() {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "it loads");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(cache.entries[&p].tex.is_some() && !cache.busy());
     }
 
     /// A slide of hundreds of pictures shown small read every file in

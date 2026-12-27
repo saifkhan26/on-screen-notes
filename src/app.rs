@@ -65,6 +65,9 @@ pub struct OnScreenNotesApp {
     /// gestures, the selection, panels, find, crop, the pad. The slide
     /// window keeps another (`app::workspace`).
     ws: workspace::Workspace,
+    /// Drawing pads put away, in any window, on their way into their
+    /// slides.
+    pads_away: pad::PadsAway,
     pen: PenInput,
     hotkeys: Option<Hotkeys>,
     overlay_cache: ui::overlay::OverlayCache,
@@ -600,6 +603,7 @@ impl OnScreenNotesApp {
             hotkeys_cfg,
             canvases,
             ws: workspace::Workspace::new(tool, eraser_override),
+            pads_away: Default::default(),
             pen,
             hotkeys,
             overlay_cache: ui::overlay::OverlayCache::new(),

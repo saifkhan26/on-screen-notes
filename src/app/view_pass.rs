@@ -20,7 +20,7 @@ impl OnScreenNotesApp {
         }
 
         // The drawing pad: put away if it must be, shown live if open.
-        self.pad_frame_start();
+        self.pad_frame_start(ctx, pen_events);
         self.crop_frame_start();
 
         // ---- Zoom to fit / selection: glide and peek ----------------------

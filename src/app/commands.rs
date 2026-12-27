@@ -276,6 +276,8 @@ impl OnScreenNotesApp {
                 app.apply_sel_action(action, canvas_rect, ppp);
             }
         };
+        // A pad put away earlier this frame is in its slide first.
+        self.finish_pads();
         match cmd {
             C::Key(k) => self.apply_key_action(k, ctx),
             C::Tool(kind, style) => {
