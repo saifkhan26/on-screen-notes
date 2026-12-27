@@ -8,6 +8,11 @@
 //! (`PictureRef`): its bytes go unchanged to a file in the media folder,
 //! and the slide keeps the file's name and a small preview.
 //!
+//! A video's or GIF's poster, the still that shows until it plays, goes the
+//! same way: a slide of 665 clips was 456 MB, all but 5 MB of it posters.
+//! The object is still known by its video or GIF; `PictureRef` only says
+//! where its poster is.
+//!
 //! This runs in the background, for pictures already on slides as they
 //! load and for new ones as they are pasted, captured or inserted. Worker
 //! threads write each file and make its preview; once all of a slide's
@@ -28,6 +33,9 @@ use std::time::{Duration, Instant};
 /// Pictures smaller than this stay in the slide: storing them would save
 /// little.
 const MIN_BYTES: usize = 64 << 10;
+/// The same for posters, which are small to begin with and come by the
+/// hundred: those between the two sizes were 19 MB of that slide.
+const MIN_POSTER_BYTES: usize = 16 << 10;
 /// How often the slides are looked through.
 const LOOK_EVERY: Duration = Duration::from_millis(500);
 
@@ -81,13 +89,13 @@ fn workers() -> usize {
 }
 
 /// The bytes of a picture that should be stored, if `shape` is one: a
-/// still picture kept in the slide, big enough to be worth it. Fill
-/// stickers stay, as the eraser edits their pixels.
+/// still picture or a video's or GIF's poster kept in the slide, big
+/// enough to be worth it. Fill stickers stay, as the eraser edits their
+/// pixels.
 fn candidate(shape: &Shape) -> Option<&Arc<Vec<u8>>> {
-    match shape {
-        Shape::Raster { png, kind: RasterKind::Image, media: None, picture: None, .. } if png.len() >= MIN_BYTES => Some(png),
-        _ => None,
-    }
+    let Shape::Raster { png, kind: RasterKind::Image, media, picture: None, .. } = shape else { return None };
+    let least = if media.is_some() { MIN_POSTER_BYTES } else { MIN_BYTES };
+    (png.len() >= least).then_some(png)
 }
 
 impl PictureStore {
@@ -294,6 +302,7 @@ fn store(png: &[u8], dir: &Path) -> Result<Stored> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::shape::{MediaKind, MediaRef};
 
     struct TempDir(PathBuf);
 
@@ -407,6 +416,78 @@ mod tests {
         let mut want = vec![(Arc::as_ptr(&big), stored(&shapes[0]).unwrap().file.clone()), (Arc::as_ptr(&other), stored(&shapes[3]).unwrap().file.clone())];
         want.sort();
         assert_eq!(swapped, want, "the cache is told what each became");
+    }
+
+    fn clip(png: &Arc<Vec<u8>>, kind: MediaKind, file: &str) -> Shape {
+        let mut s = picture(png, RasterKind::Image);
+        if let Shape::Raster { media, .. } = &mut s {
+            *media = Some(Box::new(MediaRef { file: file.into(), kind, source_name: "walk.mp4".into(), meta: None, id: crate::canvas::shape::fresh_media_id() }));
+        }
+        s
+    }
+
+    #[test]
+    fn a_videos_poster_goes_to_a_file_and_the_video_stays_what_it_was() {
+        let media = TempDir::new("poster");
+        let (big, middling, small) = (noise_png(200, 21), noise_png(90, 22), noise_png(40, 23));
+        assert!((MIN_POSTER_BYTES..MIN_BYTES).contains(&middling.len()) && small.len() < MIN_POSTER_BYTES);
+        let mut c = Canvas::default();
+        c.layers[0].shapes = vec![
+            clip(&big, MediaKind::Video, "00000000000000aa.mp4"),
+            clip(&middling, MediaKind::Gif, "00000000000000bb.gif"),
+            clip(&small, MediaKind::Video, "00000000000000cc.mp4"),
+            picture(&middling, RasterKind::Image),
+        ];
+        let before = c.layers[0].shapes.clone();
+        let inline = crate::persistence::serialize_canvas(&c).unwrap().len();
+        let mut slides = vec![Some(c)];
+        let mut store = PictureStore::new(Some(media.0.clone()));
+        let swaps = run(&mut store, &mut slides, |s| s[0].as_ref().unwrap().layers[0].shapes.iter().filter_map(stored).count() == 2);
+        assert_eq!(swaps.len(), 2, "the caches are told of both");
+
+        let c = slides[0].as_ref().unwrap();
+        let shapes = &c.layers[0].shapes;
+        assert!(stored(&shapes[2]).is_none(), "a tiny poster stays");
+        assert!(stored(&shapes[3]).is_none(), "a picture that size stays, as before");
+        for (i, original, side) in [(0, &big, 200), (1, &middling, 90)] {
+            assert_eq!(shapes[i].media(), before[i].media(), "the same clip, and the same player");
+            assert_eq!(shapes[i].media_type(), before[i].media_type());
+            let p = stored(&shapes[i]).unwrap();
+            assert_eq!(p.size, [side, side]);
+            assert_eq!(std::fs::read(media.0.join(&p.file)).unwrap(), **original, "the poster's very bytes");
+            // Both files count as used, or cleanup would take one.
+            let names: Vec<&str> = shapes[i].media_files().collect();
+            assert_eq!(names, [before[i].media().unwrap().file.as_str(), p.file.as_str()]);
+        }
+        let mut used = std::collections::HashSet::new();
+        c.saved_media_files(&mut used);
+        assert_eq!(used.len(), 5, "three clips and two posters");
+
+        let text = crate::persistence::serialize_canvas(c).unwrap();
+        assert!(text.len() * 2 < inline, "{} vs {inline}", text.len());
+        let back = crate::persistence::parse_canvas(&text, 0).unwrap();
+        for (a, b) in back.layers[0].shapes.iter().zip(shapes) {
+            assert_eq!(stored(a), stored(b));
+            assert_eq!(a.media().map(|m| &m.file), b.media().map(|m| &m.file));
+        }
+    }
+
+    #[test]
+    fn an_undo_that_brings_back_a_whole_poster_has_it_stored_again() {
+        let media = TempDir::new("poster-undo");
+        let png = noise_png(200, 24);
+        let mut c = Canvas::default();
+        c.layers[0].shapes.push(clip(&png, MediaKind::Video, "00000000000000aa.mp4"));
+        let old = c.layers[0].shapes[0].clone();
+        let mut slides = vec![Some(c)];
+        let mut store = PictureStore::new(Some(media.0.clone()));
+        run(&mut store, &mut slides, |s| stored(&s[0].as_ref().unwrap().layers[0].shapes[0]).is_some());
+        let first = stored(&slides[0].as_ref().unwrap().layers[0].shapes[0]).cloned();
+        slides[0].as_mut().unwrap().layers[0].shapes[0] = old.clone();
+        store.looked = None;
+        assert_eq!(store.tick(&mut slides, 0).len(), 1, "known already: no new work");
+        let s = &slides[0].as_ref().unwrap().layers[0].shapes[0];
+        assert_eq!((stored(s).cloned(), s.media()), (first, old.media()));
     }
 
     #[test]
@@ -551,13 +632,23 @@ mod tests {
                 for (sb, sa) in lb.shapes.iter().zip(&la.shapes) {
                     match (sb, sa) {
                         (
-                            Shape::Raster { pos, size, png, color, rotation, kind, media: None, picture: None, pin, .. },
-                            Shape::Raster { pos: p2, size: s2, color: c2, rotation: r2, kind: k2, media: None, picture: Some(p), pin: pin2, .. },
+                            Shape::Raster { png, picture: None, .. },
+                            Shape::Raster { png: preview, px_size: small, picture: Some(p), .. },
                         ) => {
-                            assert_eq!((pos, size, color, rotation, kind, pin), (p2, s2, c2, r2, k2, pin2), "{name:?}: moved");
+                            // Put back, it is the shape there was: nothing
+                            // else about it changed, a video's or GIF's
+                            // own file included.
+                            let mut as_before = sb.clone();
+                            if let Shape::Raster { png, px_size, picture, .. } = &mut as_before {
+                                (*png, *px_size, *picture) = (Arc::clone(preview), *small, Some(p.clone()));
+                            }
+                            assert_eq!(ron::to_string(&as_before).unwrap(), ron::to_string(sa).unwrap(), "{name:?}: more than its pixels moved");
                             let file = std::fs::read(crate::persistence::media_files::path(&after.join("media"), &p.file)).unwrap();
-                            assert!(file == **png, "{name:?}: {} differs from the picture it holds", p.file);
                             let img = image::load_from_memory(png).unwrap();
+                            // Compressed since (`persistence::compress`),
+                            // it holds the same pixels in other bytes.
+                            let same = file == **png || image::load_from_memory(&file).unwrap().to_rgba8() == img.to_rgba8();
+                            assert!(same, "{name:?}: {} differs from the picture it holds", p.file);
                             assert_eq!(p.size, [img.width(), img.height()]);
                             stored_here += 1;
                         }

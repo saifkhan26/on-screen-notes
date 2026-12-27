@@ -359,11 +359,7 @@ impl Canvas {
     /// deleted.
     pub fn media_files(&self, out: &mut std::collections::HashSet<String>) {
         self.saved_media_files(out);
-        let mut add = |s: &Shape| {
-            if let Some(f) = s.media_file() {
-                out.insert(f.to_string());
-            }
-        };
+        let mut add = |s: &Shape| out.extend(s.media_files().map(str::to_string));
         let mut entries: Vec<&UndoEntry> = self.undo_log.iter().chain(&self.redo_log).collect();
         while let Some(entry) = entries.pop() {
             // No catch-all arm: a new entry kind that holds shapes must
@@ -410,9 +406,7 @@ impl Canvas {
     /// with the app).
     pub fn saved_media_files(&self, out: &mut std::collections::HashSet<String>) {
         for s in self.layers.iter().flat_map(|l| &l.shapes).chain(&self.legacy_shapes) {
-            if let Some(f) = s.media_file() {
-                out.insert(f.to_string());
-            }
+            out.extend(s.media_files().map(str::to_string));
         }
     }
 

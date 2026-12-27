@@ -57,9 +57,10 @@ const FRAMES: usize = 6;
 enum Source {
     /// Its file in the media folder, the part shown.
     Stored(PictureRef),
-    /// A video or GIF in the media folder, and its poster's bytes (read
-    /// alone if the frames cannot be: no ffmpeg, say).
-    Media { file: String, kind: MediaKind, poster: Arc<Vec<u8>> },
+    /// A video or GIF in the media folder, and its poster (read alone if
+    /// the frames cannot be: no ffmpeg, say): the bytes its slide keeps,
+    /// and the file the poster is stored in, if it is.
+    Media { file: String, kind: MediaKind, poster: Arc<Vec<u8>>, stored: Option<PictureRef> },
     /// The bytes its slide keeps.
     Bytes(Arc<Vec<u8>>),
 }
@@ -192,9 +193,9 @@ fn readers() -> usize {
 /// picture by its file and crop, a video or GIF by its file (and how many
 /// frames are read of it), any other by its bytes.
 fn key_of(png: &[u8], picture: Option<&PictureRef>, media: Option<&MediaRef>) -> Arc<str> {
-    match (picture, media) {
-        (Some(p), _) => format!("file:{}:{:?}", p.file, p.crop).into(),
-        (None, Some(m)) => format!("media:{}:{FRAMES}", m.file).into(),
+    match (media, picture) {
+        (Some(m), _) => format!("media:{}:{FRAMES}", m.file).into(),
+        (None, Some(p)) => format!("file:{}:{:?}", p.file, p.crop).into(),
         (None, None) => format!("bytes:{:016x}:{}", Fnv::of(png), png.len()).into(),
     }
 }
@@ -269,9 +270,9 @@ impl PictureVectors {
                     Some(Slot::Got(_) | Slot::Unreadable) => read += 1,
                     Some(Slot::Waiting) => {}
                     None => {
-                        let source = match (picture.as_deref(), media.as_deref()) {
-                            (Some(p), _) => Source::Stored(p.clone()),
-                            (None, Some(m)) => Source::Media { file: m.file.clone(), kind: m.kind, poster: Arc::clone(png) },
+                        let source = match (media.as_deref(), picture.as_deref()) {
+                            (Some(m), stored) => Source::Media { file: m.file.clone(), kind: m.kind, poster: Arc::clone(png), stored: stored.cloned() },
+                            (None, Some(p)) => Source::Stored(p.clone()),
                             (None, None) => Source::Bytes(Arc::clone(png)),
                         };
                         if jobs.send(Job { key: Arc::clone(&key), source }).is_ok() {
@@ -482,21 +483,23 @@ fn reader(jobs: &Mutex<Receiver<Job>>, to_model: &SyncSender<Prepped>, out: &Sen
 /// (`prep::read_side`) — or a video's or GIF's poster and frames. Empty
 /// when nothing could be read.
 fn read(source: &Source, media: Option<&Path>) -> Vec<RgbaImage> {
+    use crate::persistence::media_files;
     let picture = |b: &[u8]| image::load_from_memory(b).ok().map(|i| i.to_rgba8());
+    let open = |p: &PictureRef| media_files::open_image(&media_files::path(media?, &p.file)).ok().map(|i| i.to_rgba8());
     match source {
         Source::Stored(p) => {
-            let Some(path) = media.map(|m| crate::persistence::media_files::path(m, &p.file)) else { return Vec::new() };
-            let img = image::ImageReader::open(path).ok().and_then(|r| r.with_guessed_format().ok()).and_then(|r| r.decode().ok());
-            img.map(|img| {
-                let img = img.to_rgba8();
-                let [_, _, w, h] = p.crop.unwrap_or([0, 0, img.width(), img.height()]);
-                p.view(&img, prep::read_side(w, h))
-            })
-            .into_iter()
-            .collect()
+            open(p)
+                .map(|img| {
+                    let [_, _, w, h] = p.crop.unwrap_or([0, 0, img.width(), img.height()]);
+                    p.view(&img, prep::read_side(w, h))
+                })
+                .into_iter()
+                .collect()
         }
-        Source::Media { file, kind, poster } => {
-            let mut frames: Vec<RgbaImage> = picture(poster).into_iter().collect();
+        Source::Media { file, kind, poster, stored } => {
+            // The stored poster at full size; its preview if that is gone.
+            let full = stored.as_ref().and_then(|p| Some(p.view(&open(p)?, u32::MAX)));
+            let mut frames: Vec<RgbaImage> = full.or_else(|| picture(poster)).into_iter().collect();
             if let Some(path) = media.map(|m| crate::persistence::media_files::path(m, file)) {
                 match spread(&path, *kind) {
                     Ok(more) => frames.extend(more.iter().map(prep::shrink)),
@@ -716,6 +719,35 @@ mod tests {
         assert_ne!(key_of(b"x", Some(&whole), None), key_of(b"x", Some(&p), None), "another crop is another picture");
         assert_eq!(key_of(b"same", None, None), key_of(b"same", None, None));
         assert_ne!(key_of(b"same", None, None), key_of(b"other", None, None));
+    }
+
+    /// What is kept of a video (its vector, tags turned down for it) is
+    /// kept by this key: storing its poster must not change it.
+    #[test]
+    fn a_video_is_known_by_its_file_wherever_its_poster_is() {
+        let m = MediaRef { file: "00cd.mp4".into(), kind: MediaKind::Video, source_name: String::new(), meta: None, id: 1 };
+        let p = PictureRef { file: "00ab.png".into(), size: [10, 10], crop: None, mirror: false };
+        assert_eq!(key_of(b"poster", None, Some(&m)), key_of(b"preview", Some(&p), Some(&m)));
+    }
+
+    #[test]
+    fn a_videos_poster_is_read_from_its_file_else_from_the_slide() {
+        let dir = std::env::temp_dir().join(format!("osn-vector-poster-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = |side: u32| {
+            let mut b = Vec::new();
+            RgbaImage::new(side, side).write_to(&mut std::io::Cursor::new(&mut b), image::ImageFormat::Png).unwrap();
+            b
+        };
+        std::fs::write(dir.join("00000000000000ab.png"), png(48)).unwrap();
+        let read_with = |file: &str| {
+            let stored = Some(PictureRef { file: file.into(), size: [48, 48], crop: None, mirror: false });
+            // No such GIF: only its poster can be read.
+            read(&Source::Media { file: "00000000000000cd.gif".into(), kind: MediaKind::Gif, poster: Arc::new(png(9)), stored }, Some(&dir))
+        };
+        let sides: Vec<Vec<u32>> = ["00000000000000ab.png", "00000000000000ff.png"].iter().map(|f| read_with(f).iter().map(|i| i.width()).collect()).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(sides, [vec![48], vec![9]]);
     }
 
     /// Runs the real model: `OSN_MODEL_DIR` must hold it (or fetch it) and

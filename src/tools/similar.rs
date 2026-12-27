@@ -521,11 +521,12 @@ pub fn search<'a>(
     for (slide, c) in slides {
         for (layer, l) in c.layers.iter().enumerate() {
             for (shape, s) in l.shapes.iter().enumerate() {
-                let Shape::Raster { png, kind: RasterKind::Image, picture, .. } = s else { continue };
+                let Shape::Raster { png, kind: RasterKind::Image, picture, media, .. } = s else { continue };
                 if from.at == Some((slide, layer, shape)) {
                     continue;
                 }
-                let same_file = match (&from.file, picture) {
+                // A video's or GIF's stored poster is not the picture itself.
+                let same_file = match (&from.file, picture.as_ref().filter(|_| media.is_none())) {
                     (Some(a), Some(b)) if a.file == b.file => Some(a.crop == b.crop && a.mirror == b.mirror),
                     _ => None,
                 };
@@ -855,6 +856,13 @@ mod tests {
         let crop = |c: Option<[u32; 4]>| PictureRef { file: "f.jpg".into(), size: [300, 200], crop: c, mirror: false };
         // Another crop of the query's own file, with pixels nothing like it.
         s2.layers[0].shapes.push(raster(png_of(&scene(99, 50, 50)), Some(crop(Some([0, 0, 50, 50]))))); // 1
+        // A video whose stored poster is that very file: what it looks
+        // like decides, not the file.
+        let mut video = raster(png_of(&scene(77, 300, 200)), Some(crop(None)));
+        if let Shape::Raster { media, .. } = &mut video {
+            *media = Some(Box::new(crate::canvas::shape::MediaRef { file: "v.mp4".into(), kind: crate::canvas::shape::MediaKind::Video, source_name: String::new(), meta: None, id: 1 }));
+        }
+        s2.layers[0].shapes.push(video); // 2
         let from = Origin { at: Some((0, 0, 2)), file: Some(crop(None)) };
         let q = Query::of(&a).unwrap();
         let hits = search(&q, &from, [(0, &s1), (1, &s2)], |png| Signature::of_bytes(png));

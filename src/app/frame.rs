@@ -589,7 +589,7 @@ impl OnScreenNotesApp {
                 .obj_clipboard
                 .1
                 .iter()
-                .filter_map(|s| s.media_file().map(str::to_string))
+                .flat_map(|s| s.media_files().map(str::to_string))
                 .collect();
             let media_in_use = (self.media_imports.is_empty() && self.pureref_jobs.is_empty()).then_some(&clipboard_media);
             self.canvases.save_all(media_in_use);

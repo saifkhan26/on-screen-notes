@@ -137,9 +137,10 @@ enum BarAction {
 /// and what was ignored of it (`app::similar`).
 fn persistent_id(shape: &Shape) -> Option<String> {
     let Shape::Raster { png, picture, media, .. } = shape else { return None };
-    Some(match (picture, media) {
-        (Some(p), _) => similar::picture_id(p),
-        (None, Some(m)) => format!("media:{}", m.file),
+    // A GIF by its own file, not by its stored poster's.
+    Some(match (media, picture) {
+        (Some(m), _) => format!("media:{}", m.file),
+        (None, Some(p)) => similar::picture_id(p),
         (None, None) => similar::bytes_id(png),
     })
 }
@@ -416,8 +417,8 @@ impl OnScreenNotesApp {
         let id = |i: usize| -> Option<String> {
             let mut s = *job.spots.get(i)?;
             match s.locate(canvases)? {
-                Shape::Raster { picture: Some(p), .. } => Some(similar::picture_id(p)),
                 Shape::Raster { media: Some(m), .. } => Some(format!("media:{}", m.file)),
+                Shape::Raster { picture: Some(p), .. } => Some(similar::picture_id(p)),
                 _ => found.bytes_ids.get(&i).cloned(),
             }
         };
@@ -707,6 +708,22 @@ mod tests {
         assert!(found(&m, &[Spot::of(1, 0, 0, &b), Spot::of(1, 0, 1, &fill_again)], &HashSet::new()).is_empty());
         // a's copy made in the app shares its bytes: not a picture brought in again.
         assert!(found(&m, &[Spot::of(0, 0, 1, &a)], &HashSet::new()).is_empty());
+    }
+
+    /// "Keep both" is remembered by these ids: a GIF keeps its own when
+    /// its poster goes to the media folder.
+    #[test]
+    fn a_gif_keeps_its_id_when_its_poster_is_stored() {
+        let mut gif = picture(&png(40, 30, 1));
+        if let Shape::Raster { media, .. } = &mut gif {
+            *media = Some(Box::new(MediaRef { file: "g.gif".into(), kind: MediaKind::Gif, source_name: String::new(), meta: None, id: crate::canvas::shape::fresh_media_id() }));
+        }
+        let before = persistent_id(&gif);
+        if let Shape::Raster { picture, .. } = &mut gif {
+            *picture = Some(Box::new(PictureRef { file: "0123456789abcdef.png".into(), size: [40, 30], crop: None, mirror: false }));
+        }
+        assert_eq!(before.as_deref(), Some("media:g.gif"));
+        assert_eq!(persistent_id(&gif), before);
     }
 
     #[test]

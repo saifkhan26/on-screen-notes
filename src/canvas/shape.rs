@@ -668,8 +668,10 @@ pub enum Shape {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         media: Option<Box<MediaRef>>,
         /// Set when the full-size picture is a file in the media folder;
-        /// `png` is then a small preview. Never set together with
-        /// `media`.
+        /// `png` is then a small preview. Together with `media` it is the
+        /// video's or GIF's poster that is kept there: such an object is
+        /// known by its video or GIF, never by this file (two clips can
+        /// open on the same black frame).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         picture: Option<Box<PictureRef>>,
         /// Same as `Rect::pin`.
@@ -942,15 +944,15 @@ impl Shape {
         }
     }
 
-    /// The media-folder file this shape needs, if any: a video or GIF,
-    /// or the full-size pixels of a stored picture. Slide-delete cleanup
+    /// The media-folder files this shape needs: a video or GIF, and the
+    /// full-size pixels of a stored picture or poster. Media cleanup
     /// keeps every file some shape still names.
-    pub fn media_file(&self) -> Option<&str> {
-        match self {
-            Shape::Raster { media: Some(m), .. } => Some(&m.file),
-            Shape::Raster { picture: Some(p), .. } => Some(&p.file),
-            _ => None,
-        }
+    pub fn media_files(&self) -> impl Iterator<Item = &str> {
+        let (media, picture) = match self {
+            Shape::Raster { media, picture, .. } => (media.as_deref(), picture.as_deref()),
+            _ => (None, None),
+        };
+        media.map(|m| m.file.as_str()).into_iter().chain(picture.map(|p| p.file.as_str()))
     }
 
     /// Shift this shape by `d` canvas-local pixels. Control points move;
@@ -1366,7 +1368,7 @@ mod tests {
         assert!(!whole.contains("crop") && !whole.contains("mirror"), "{whole}");
         let shape = stored_picture(Some([1, 2, 3, 4]), true);
         let back: Shape = ron::from_str(&ron::to_string(&shape).unwrap()).unwrap();
-        assert_eq!(back.media_file(), Some("0123456789abcdef.jpg"), "slide-delete cleanup sees the file");
+        assert_eq!(back.media_files().collect::<Vec<_>>(), ["0123456789abcdef.jpg"], "slide-delete cleanup sees the file");
         assert!(back.media().is_none(), "nothing to play");
         let Shape::Raster { picture: Some(p), .. } = back else { panic!("picture lost") };
         assert_eq!((p.size, p.crop, p.mirror), ([400, 300], Some([1, 2, 3, 4]), true));

@@ -2611,6 +2611,31 @@ mod media_cleanup_tests {
         assert_eq!(files_of(&m, 0), names(&["v.mp4"]));
     }
 
+    /// The sweep at exit deletes what no slide names, so a stored poster
+    /// has to be named as well as its video.
+    #[test]
+    fn the_exit_sweep_keeps_a_video_and_its_stored_poster() {
+        use crate::canvas::shape::PictureRef;
+        let dir = std::env::temp_dir().join(format!("osn-sweep-poster-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = video("00000000000000aa.mp4");
+        if let Shape::Raster { picture, .. } = &mut s {
+            *picture = Some(Box::new(PictureRef { file: "00000000000000bb.png".into(), size: [480, 270], crop: None, mirror: false }));
+        }
+        let mut c = Canvas::default();
+        c.layers[0].shapes.push(s);
+        let m = manager(vec![c]);
+        // The poster under its hidden name, as "Hide media files" has it.
+        let poster = crate::persistence::media_files::hidden_name("00000000000000bb.png").unwrap();
+        for n in ["00000000000000aa.mp4", &poster, "00000000000000cc.png"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let gone = sweep_media_in(&dir, &m.saved_media(), std::time::Duration::ZERO);
+        let left: Vec<bool> = ["00000000000000aa.mp4", &poster, "00000000000000cc.png"].iter().map(|n| dir.join(n).exists()).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((gone.0, left), (1, vec![true, true, false]));
+    }
+
     #[test]
     fn deletion_stays_inside_the_media_folder() {
         let root = std::env::temp_dir().join(format!("osn-media-gc-{}", std::process::id()));

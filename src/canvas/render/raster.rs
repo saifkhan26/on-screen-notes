@@ -501,10 +501,10 @@ pub(super) fn draw_shape(
             // decoded inline. Slow per call but the screenshot path only
             // fires once per save, not per frame. A screenshot (the only
             // caller passing `media_frames`) draws a stored picture from
-            // its full-size file; thumbnails and flood fill make do with
-            // its preview.
+            // its full-size file, a video's stored poster included;
+            // thumbnails and flood fill make do with its preview.
             let live = media.as_ref().and_then(|m| media_frames?.get(&m.id));
-            let full = picture.as_ref().filter(|_| media_frames.is_some()).and_then(|p| {
+            let full = picture.as_ref().filter(|_| media_frames.is_some() && live.is_none()).and_then(|p| {
                 let path = crate::persistence::media_files::path(&crate::persistence::paths::media_dir().ok()?, &p.file);
                 let img = crate::persistence::media_files::open_image(&path).ok()?.to_rgba8();
                 rgba_pixmap(&p.view(&img, u32::MAX))

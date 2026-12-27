@@ -197,8 +197,9 @@ impl OnScreenNotesApp {
     /// bytes its slide keeps, as every other picture is read.
     fn find_like_shape(&mut self, at: (usize, usize, usize)) {
         let Some(c) = self.canvases.slide(at.0) else { return };
-        let Some(Shape::Raster { png, picture, .. }) = c.layers.get(at.1).and_then(|l| l.shapes.get(at.2)) else { return };
-        let origin = Origin { at: Some(at), file: picture.as_deref().cloned() };
+        let Some(Shape::Raster { png, picture, media, .. }) = c.layers.get(at.1).and_then(|l| l.shapes.get(at.2)) else { return };
+        // A video's or GIF's stored poster does not say which clip it is.
+        let origin = Origin { at: Some(at), file: picture.as_deref().filter(|_| media.is_none()).cloned() };
         let query = image::load_from_memory(png).ok().and_then(|img| PictureQuery::new(&img.to_rgba8(), "the selected picture", origin));
         match query {
             Some(q) => self.ws.find.find_picture(q),
@@ -656,17 +657,15 @@ impl OnScreenNotesApp {
                     for (shi, s) in l.shapes.iter().enumerate() {
                         let Shape::Raster { png, kind: RasterKind::Image, picture, media, .. } = s else { continue };
                         let mut keys = vec![format!("bytes:{}", Arc::as_ptr(png) as usize)];
-                        if let Some(p) = picture {
-                            keys.push(picture_id(p));
-                        }
-                        if let Some(m) = media {
-                            keys.push(format!("media:{}", m.file));
-                        }
-                        known.push(match (picture, media) {
-                            (Some(p), _) => Some(picture_id(p)),
-                            (None, Some(m)) => Some(format!("media:{}", m.file)),
+                        // A video or GIF by its own file, not by its stored
+                        // poster's: two clips can open on the same frame.
+                        let id = match (media, picture) {
+                            (Some(m), _) => Some(format!("media:{}", m.file)),
+                            (None, Some(p)) => Some(picture_id(p)),
                             (None, None) => None,
-                        });
+                        };
+                        keys.extend(id.clone());
+                        known.push(id);
                         items.push(similar::Item { print: index.print(png), keys });
                         places.push((si, li, shi, Arc::clone(png)));
                     }

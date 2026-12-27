@@ -136,6 +136,9 @@ struct Entry {
     scan: Option<Arc<Scan>>,
     /// Drawings to move by once it is known where they are.
     jump: i64,
+    /// Long side of its poster in pixels (`poster_long`), once asked for:
+    /// what shows while a video is dormant.
+    poster: Option<f32>,
 }
 
 impl Entry {
@@ -264,6 +267,21 @@ const MAX_STARTING: usize = 2;
 /// A dormant video is woken for a sharp frame once it is shown this
 /// many times bigger than its poster.
 const BLURRY_POSTER: f32 = 1.5;
+
+/// Long side, in pixels, of the poster that stands in for `shape`'s video:
+/// the one stored in the media folder `dir`, or what the slide keeps. A
+/// stored poster whose file is gone counts as the small preview it left in
+/// the slide, so the video is woken for a sharp frame instead. (App builds
+/// that kept posters in the slides delete the file as unused when they
+/// close.) Looks for the file, so asked once per player, and only for one
+/// shown bigger than that preview is good for: hundreds can come into view
+/// at once.
+fn poster_long(shape: &crate::canvas::shape::Shape, dir: Option<&std::path::Path>) -> f32 {
+    let crate::canvas::shape::Shape::Raster { px_size, picture, .. } = shape else { return 1.0 };
+    let stored = picture.as_ref().filter(|p| dir.is_some_and(|d| crate::persistence::media_files::is_file(d, &p.file)));
+    let [w, h] = stored.map_or(*px_size, |p| p.size);
+    w.max(h).max(1) as f32
+}
 
 /// Players for the media objects on the active slide.
 #[derive(Default)]
@@ -413,7 +431,7 @@ impl MediaHub {
                         }
                         MediaKind::Video => Player::Video(Box::new(VideoPlayer::new(path, ffmpeg::tools(), resume, playing))),
                     };
-                    v.insert(Entry { player, meta: m.meta, texture: None, uploaded: None, made_from: [0; 3], seen: tick, touched: false, scan, jump: 0 })
+                    v.insert(Entry { player, meta: m.meta, texture: None, uploaded: None, made_from: [0; 3], seen: tick, touched: false, scan, jump: 0, poster: None })
                 }
             };
             entry.seen = tick;
@@ -421,13 +439,18 @@ impl MediaHub {
                 v.set_on_screen(on_screen);
                 v.set_onion(self.onion);
                 if v.is_dormant() && inside {
-                    let poster = match shape {
-                        crate::canvas::shape::Shape::Raster { px_size, .. } => px_size[0].max(px_size[1]).max(1) as f32,
+                    let long = on_screen[0].max(on_screen[1]);
+                    let kept = match shape {
+                        crate::canvas::shape::Shape::Raster { px_size: [w, h], .. } => (*w).max(*h).max(1) as f32,
                         _ => 1.0,
                     };
-                    let ratio = on_screen[0].max(on_screen[1]) / poster;
-                    if ratio > BLURRY_POSTER {
-                        blurry.push((m.id, ratio));
+                    // A stored poster is never smaller than what the slide
+                    // keeps of it.
+                    if long / kept > BLURRY_POSTER {
+                        let ratio = long / *entry.poster.get_or_insert_with(|| poster_long(shape, dir.as_deref()));
+                        if ratio > BLURRY_POSTER {
+                            blurry.push((m.id, ratio));
+                        }
                     }
                 }
             }
@@ -565,6 +588,22 @@ mod tests {
     }
 
     #[test]
+    fn a_video_is_woken_by_the_poster_it_really_has() {
+        use crate::canvas::shape::{PictureRef, RasterKind, Shape};
+        let dir = std::env::temp_dir().join(format!("osn-poster-long-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("00000000000000ab.png"), b"x").unwrap();
+        let shape = |file: Option<&str>| Shape::Raster {
+            pos: [0.0; 2], size: [1.0; 2], png: Arc::new(Vec::new()), px_size: [96, 54], color: [0; 4], rotation: 0.0, kind: RasterKind::Image, media: None,
+            picture: file.map(|f| Box::new(PictureRef { file: f.into(), size: [270, 480], crop: None, mirror: false })),
+            pin: 0, flip: false, group: 0, tags: Vec::new(), turn: 0.0, anchor: 0, link: 0, paper: None, grain: None,
+        };
+        let long = [None, Some("00000000000000ab.png"), Some("00000000000000ff.png")].map(|f| poster_long(&shape(f), Some(&dir)));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(long, [96.0, 480.0, 96.0], "kept in the slide, stored, and stored but gone");
+    }
+
+    #[test]
     fn drawing_keys_skip_the_held_frames_of_a_gif() {
         let path = std::env::temp_dir().join(format!("osn-holds-{}.gif", std::process::id()));
         {
@@ -578,7 +617,7 @@ mod tests {
         }
         let mut hub = MediaHub::new();
         let player = Player::Gif(GifPlayer::new(GifData::load(path.clone()), None, true));
-        hub.entries.insert(1, Entry { player, meta: None, texture: None, uploaded: None, made_from: [0; 3], seen: 0, touched: false, scan: None, jump: 0 });
+        hub.entries.insert(1, Entry { player, meta: None, texture: None, uploaded: None, made_from: [0; 3], seen: 0, touched: false, scan: None, jump: 0, poster: None });
         // Pressed before the GIF is decoded: it waits.
         hub.command(1, Cmd::Drawing(1));
         let start = Instant::now();

@@ -858,7 +858,7 @@ mod tests {
             let before: Vec<usize> = c.layers.iter().map(|l| l.shapes.len()).collect();
             let strokes: usize = c.layers.iter().map(|l| l.strokes.len()).sum();
             let tags_before: usize = c.layers.iter().flat_map(|l| &l.shapes).map(|s| s.tags().len()).sum();
-            let files_before: HashSet<String> = c.layers.iter().flat_map(|l| &l.shapes).filter_map(|s| s.media_file().map(str::to_string)).collect();
+            let files_before: HashSet<String> = c.layers.iter().flat_map(|l| &l.shapes).flat_map(|s| s.media_files().map(str::to_string)).collect();
             let mut total_added = 0;
             for round in 0..2 {
                 let t = std::time::Instant::now();
@@ -886,7 +886,7 @@ mod tests {
                 assert!(after.iter().zip(&before).all(|(a, b)| a >= b));
                 assert_eq!(c.layers.iter().map(|l| l.strokes.len()).sum::<usize>(), strokes, "ink untouched");
                 assert!(c.layers.iter().flat_map(|l| &l.shapes).map(|s| s.tags().len()).sum::<usize>() >= tags_before, "no tag removed");
-                let files_after: HashSet<String> = c.layers.iter().flat_map(|l| &l.shapes).filter_map(|s| s.media_file().map(str::to_string)).collect();
+                let files_after: HashSet<String> = c.layers.iter().flat_map(|l| &l.shapes).flat_map(|s| s.media_files().map(str::to_string)).collect();
                 assert!(files_before.is_subset(&files_after), "every picture the slide showed it still shows");
                 if round == 1 {
                     assert_eq!((merged.report.updated, merged.report.added, merged.report.gone), (0, 0, 0), "a second resync changes nothing");
