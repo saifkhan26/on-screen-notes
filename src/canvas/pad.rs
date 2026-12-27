@@ -440,21 +440,91 @@ impl StrokeGrain {
 /// Most stamps one pen move may lay, so a wild jump cannot flood the GPU.
 const MAX_STAMPS_PER_MOVE: usize = 20_000;
 
+/// How far, in pixels, a stroke may run beside the curve it follows.
+const FLAT: f32 = 0.05;
+
+/// The pen's points nearer each other than this are one, in pixels.
+const SAME_POINT: f32 = 0.01;
+
+fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
+}
+
+/// The way of a stroke between two of the pen's points one after the other.
+#[derive(Debug, Clone, Copy)]
+struct Stretch {
+    /// The point before it; `None` at the stroke's start.
+    before: Option<[f32; 2]>,
+    from: [f32; 2],
+    to: [f32; 2],
+    /// Pressure at either end.
+    p: [f32; 2],
+}
+
+/// The curve from `from` to `to` for a pen that came from `before` and goes
+/// on to `after` (`None` at either end of a stroke), as points joined by
+/// straight lines too short to see: the first is the one after `from`, the
+/// last is `to`. It is the curve ink off a pad follows
+/// (`stroke::catmull_rom`): through every point, turning smoothly there,
+/// and without the loops at close points a plainer one makes.
+fn curve(before: Option<[f32; 2]>, from: [f32; 2], to: [f32; 2], after: Option<[f32; 2]>) -> Vec<[f32; 2]> {
+    let gap = dist(from, to).sqrt();
+    // Which way the curve goes at `q`, a point between `a` and `b`; no way
+    // at all at an end of the stroke, or beside a point on top of it.
+    let slope = |a: Option<[f32; 2]>, q: [f32; 2], b: Option<[f32; 2]>| -> [f32; 2] {
+        let (Some(a), Some(b)) = (a, b) else { return [0.0; 2] };
+        let (da, db) = (dist(a, q).sqrt(), dist(q, b).sqrt());
+        if da <= 0.0 || db <= 0.0 {
+            return [0.0; 2];
+        }
+        [0, 1].map(|k| gap * ((q[k] - a[k]) / da - (b[k] - a[k]) / (da + db) + (b[k] - q[k]) / db))
+    };
+    let (m1, m2) = (slope(before, from, Some(to)), slope(Some(from), to, after));
+    // As a Bezier curve: how far its two handles bend it.
+    let c1 = [0, 1].map(|k| from[k] + m1[k] / 3.0);
+    let c2 = [0, 1].map(|k| to[k] - m2[k] / 3.0);
+    let long = dist(from, to);
+    let off = |c: [f32; 2]| ((c[0] - from[0]) * (to[1] - from[1]) - (c[1] - from[1]) * (to[0] - from[0])).abs() / long;
+    if long <= 0.0 || off(c1).max(off(c2)) <= FLAT {
+        return vec![to];
+    }
+    let bend = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| ((a[0] - 2.0 * b[0] + c[0]).powi(2) + (a[1] - 2.0 * b[1] + c[1]).powi(2)).sqrt();
+    let n = (0.75 * bend(from, c1, c2).max(bend(c1, c2, to)) / FLAT).sqrt().ceil().clamp(1.0, 256.0) as usize;
+    let mut line: Vec<[f32; 2]> = (1..n)
+        .map(|i| {
+            let t = i as f32 / n as f32;
+            let u = 1.0 - t;
+            [0, 1].map(|k| u * u * u * from[k] + 3.0 * u * u * t * c1[k] + 3.0 * u * t * t * c2[k] + t * t * t * to[k])
+        })
+        .collect();
+    line.push(to);
+    line
+}
+
 /// Lays a stroke's stamps along the pen's path, evenly spaced however
 /// the pen samples fell. Positions in pixels, pressures after the curve.
+///
+/// The path is a smooth curve through the pen's points (`curve`). How it
+/// comes into a point depends on where the pen goes from there, so `step`
+/// lays the way up to the point before the newest one. `tail` gives the
+/// rest as it looks so far, to show until then; `finish` lays it once the
+/// pen is up.
 #[derive(Debug, Clone)]
 pub struct Walk {
     brush: Brush,
     r_max: f32,
     /// Pixels a screen point takes (`Brush::radius`).
     px: f32,
+    /// Where the pen is, and its pressure there.
     last: Option<([f32; 2], f32)>,
+    /// The way to `last`, not laid yet.
+    open: Option<Stretch>,
     /// Distance gone since the last stamp.
     carry: f32,
     /// Where the last stamp went.
     placed: Option<[f32; 2]>,
-    /// Stamps laid since the last `hold`: the pen is not still.
-    moved: bool,
+    /// Where the pen was when `hold` last found it had moved.
+    still: Option<[f32; 2]>,
     /// Airbrush stamps owed for time held still, not yet whole.
     held: f32,
 }
@@ -464,22 +534,25 @@ impl Walk {
     /// `px` pixels make a screen point.
     pub fn new(brush: Brush, r_max: f32, px: f32) -> Self {
         let px = if px.is_finite() && px > 0.0 { px } else { 1.0 };
-        Self { brush, r_max: r_max.max(0.5), px, last: None, carry: 0.0, placed: None, moved: false, held: 0.0 }
+        Self { brush, r_max: r_max.max(0.5), px, last: None, open: None, carry: 0.0, placed: None, still: None, held: 0.0 }
     }
 
     /// `dt` seconds went by with the pen down: an airbrush held still
-    /// (no stamps laid since last time) keeps spraying where it is. Other
-    /// brushes lay nothing.
+    /// (within a stamp's gap of where it was last time) keeps spraying
+    /// where it is. Other brushes lay nothing.
     pub fn hold(&mut self, dt: f32, out: &mut Vec<Stamp>) {
         if self.brush != Brush::Airbrush {
             return;
         }
         let Some((at, p)) = self.last else { return };
-        if std::mem::take(&mut self.moved) {
+        let r = self.radius(p);
+        if self.still.is_none_or(|q| dist(q, at) >= 0.85 * self.brush.spacing(r)) {
+            self.still = Some(at);
             self.held = 0.0;
             return;
         }
-        let r = self.radius(p);
+        // It stopped here: the way here is laid before the spray on it.
+        self.finish(out);
         // A long stall (a dropped frame, a debugger) sprays at most 1/4 s.
         self.held += self.brush.hold_rate(r) * dt.clamp(0.0, 0.25);
         let n = self.held.floor();
@@ -502,49 +575,102 @@ impl Walk {
         Stamp { c, r, flow: self.brush.flow(r, p) }
     }
 
-    /// The pen reached `at` with pressure `p`: the stamps up to there go
-    /// into `out`. The first point always gets one, so a tap leaves a dot.
+    /// The pen reached `at` with pressure `p`: the stamps up to the point
+    /// before go into `out`. The first point always gets one, so a tap
+    /// leaves a dot.
     pub fn step(&mut self, at: [f32; 2], p: f32, out: &mut Vec<Stamp>) {
+        if !(at[0].is_finite() && at[1].is_finite()) {
+            return;
+        }
         let Some((from, p0)) = self.last else {
             out.push(self.stamp(at, self.radius(p), p));
             self.last = Some((at, p));
-            self.carry = 0.0;
             self.placed = Some(at);
-            self.moved = true;
             return;
         };
-        let d = ((at[0] - from[0]).powi(2) + (at[1] - from[1]).powi(2)).sqrt();
-        if d.is_finite() && d > 0.0 {
-            let mut t = 0.0_f32;
-            let mut laid = 0;
-            while laid < MAX_STAMPS_PER_MOVE {
-                let pp = p0 + (p - p0) * (t / d);
-                let spacing = self.brush.spacing(self.radius(pp));
-                let need = (spacing - self.carry).max(0.0);
-                if t + need > d {
-                    self.carry += d - t;
-                    break;
-                }
-                t += need;
-                self.carry = 0.0;
-                laid += 1;
-                let f = t / d;
-                let c = [from[0] + (at[0] - from[0]) * f, from[1] + (at[1] - from[1]) * f];
-                let pf = p0 + (p - p0) * f;
-                let r = self.radius(pf);
-                // A slow pen wobbling within a pixel goes a long way along
-                // its path and hardly anywhere: no stamp there, or the
-                // pencil's would pile up into a blot. Going back over a
-                // line still lays them; it is farther than this.
-                if self.placed.is_some_and(|q| ((c[0] - q[0]).powi(2) + (c[1] - q[1]).powi(2)).sqrt() < 0.85 * spacing) {
-                    continue;
-                }
-                out.push(self.stamp(c, r, pf));
-                self.placed = Some(c);
-                self.moved = true;
-            }
+        if dist(from, at) < SAME_POINT {
+            // Only its pressure changed (a pen lifting, often): that is
+            // for the way on from here, not the way it came.
+            self.last = Some((from, p));
+            return;
         }
+        let before = self.open.map(|o| o.from);
+        if let Some(o) = self.open.take() {
+            self.lay(o, Some(at), out);
+        }
+        self.open = Some(Stretch { before, from, to: at, p: [p0, p] });
         self.last = Some((at, p));
+    }
+
+    /// The pen goes no further: the rest of the way to where it is goes
+    /// into `out`.
+    pub fn finish(&mut self, out: &mut Vec<Stamp>) {
+        if let Some(o) = self.open.take() {
+            self.lay(o, None, out);
+        }
+    }
+
+    /// The stamps `finish` would lay now: what to show, until the pen's
+    /// next point, of the way to where it is.
+    pub fn tail(&self) -> Vec<Stamp> {
+        let mut out = Vec::new();
+        self.clone().finish(&mut out);
+        out
+    }
+
+    /// Lay the stamps along `o`, the pen going on to `after` (`None`: it
+    /// ends there).
+    fn lay(&mut self, o: Stretch, after: Option<[f32; 2]>, out: &mut Vec<Stamp>) {
+        let line = curve(o.before, o.from, o.to, after);
+        let mut from = o.from;
+        let mut whole = 0.0;
+        for &q in &line {
+            whole += dist(from, q);
+            from = q;
+        }
+        let mut from = o.from;
+        let (mut gone, mut laid) = (0.0, 0);
+        for q in line {
+            let d = dist(from, q);
+            if d > 0.0 {
+                let p_at = |g: f32| o.p[0] + (o.p[1] - o.p[0]) * (g / whole).min(1.0);
+                self.lay_line((from, p_at(gone)), (q, p_at(gone + d)), &mut laid, out);
+                gone += d;
+            }
+            from = q;
+        }
+    }
+
+    /// Lay the stamps along the straight line between two points at their
+    /// pressures; `laid` counts those of the whole stretch.
+    fn lay_line(&mut self, (from, p0): ([f32; 2], f32), (at, p): ([f32; 2], f32), laid: &mut usize, out: &mut Vec<Stamp>) {
+        let d = dist(from, at);
+        let mut t = 0.0_f32;
+        while *laid < MAX_STAMPS_PER_MOVE {
+            let pp = p0 + (p - p0) * (t / d);
+            let spacing = self.brush.spacing(self.radius(pp));
+            let need = (spacing - self.carry).max(0.0);
+            if t + need > d {
+                self.carry += d - t;
+                break;
+            }
+            t += need;
+            self.carry = 0.0;
+            *laid += 1;
+            let f = t / d;
+            let c = [from[0] + (at[0] - from[0]) * f, from[1] + (at[1] - from[1]) * f];
+            let pf = p0 + (p - p0) * f;
+            let r = self.radius(pf);
+            // A slow pen wobbling within a pixel goes a long way along
+            // its path and hardly anywhere: no stamp there, or the
+            // pencil's would pile up into a blot. Going back over a
+            // line still lays them; it is farther than this.
+            if self.placed.is_some_and(|q| dist(c, q) < 0.85 * spacing) {
+                continue;
+            }
+            out.push(self.stamp(c, r, pf));
+            self.placed = Some(c);
+        }
     }
 }
 
@@ -1022,6 +1148,7 @@ mod tests {
         for x in [0.3_f32, 0.9, 5.0, 5.1, 12.0] {
             w.step([x, 0.0], 1.0, &mut out);
         }
+        w.finish(&mut out);
         let xs: Vec<f32> = out.iter().map(|s| s.c[0]).collect();
         assert_eq!(xs.len(), 11, "{xs:?}");
         for pair in xs.windows(2) {
@@ -1030,7 +1157,96 @@ mod tests {
         // A pen held still lays nothing more.
         let n = out.len();
         w.step([12.0, 0.0], 1.0, &mut out);
+        w.finish(&mut out);
         assert_eq!(out.len(), n);
+    }
+
+    /// Points `r` from the middle of a 300 px square, `turn` apart.
+    fn round(r: f32, turn: f32, n: usize) -> Vec<[f32; 2]> {
+        (0..n).map(|k| k as f32 * turn).map(|a| [150.0 + r * a.cos(), 150.0 + r * a.sin()]).collect()
+    }
+
+    fn lay(brush: Brush, pts: &[[f32; 2]]) -> Vec<Stamp> {
+        let mut w = Walk::new(brush, 4.0, 1.0);
+        let mut out = Vec::new();
+        for &q in pts {
+            w.step(q, 1.0, &mut out);
+        }
+        w.finish(&mut out);
+        out
+    }
+
+    #[test]
+    fn a_fast_pen_draws_round_curves_not_corners() {
+        // A circle drawn fast: a point every 30 degrees, 52 px apart.
+        // Straight lines between them would cut 3.4 px inside it.
+        let turn = std::f32::consts::PI / 6.0;
+        let out = lay(Brush::Pen, &round(100.0, turn, 25));
+        // From the second point to the last but one: a stroke's two ends
+        // have a point on one side only to bend by.
+        let from_mid = |s: &Stamp| dist(s.c, [150.0, 150.0]);
+        let one = (100.0 * turn / Brush::Pen.spacing(4.0)) as usize;
+        let worst = out[one + 2..out.len() - one - 2].iter().map(|s| (from_mid(s) - 100.0).abs()).fold(0.0, f32::max);
+        assert!(worst < 0.3, "{worst} px off the circle");
+        assert!(out.iter().all(|s| (from_mid(s) - 100.0).abs() < 2.0), "its ends too");
+        // As evenly spaced as on a straight line.
+        let gap = Brush::Pen.spacing(4.0);
+        for pair in out.windows(2) {
+            let d = dist(pair[0].c, pair[1].c);
+            assert!((0.97 * gap..=1.01 * gap).contains(&d), "{d} vs {gap}");
+        }
+        // Pencil stamps pile up: the same number as the way is long.
+        let long = 24.0 * turn * 100.0;
+        let n = lay(Brush::Pencil, &round(100.0, turn, 25)).len() as f32;
+        assert!((n - long / Brush::Pencil.spacing(4.0)).abs() < 0.02 * n, "{n}");
+    }
+
+    #[test]
+    fn a_stroke_goes_through_the_pens_points_and_to_the_last_one() {
+        let pts = [[10.0, 10.0], [40.0, 12.0], [60.0, 40.0], [61.0, 41.0], [20.0, 80.0], [90.0, 95.0]];
+        let out = lay(Brush::Pen, &pts);
+        let gap = Brush::Pen.spacing(4.0);
+        for q in pts {
+            let near = out.iter().map(|s| dist(s.c, q)).fold(f32::MAX, f32::min);
+            assert!(near <= gap, "{q:?}: {near}");
+        }
+        assert_eq!(out[0].c, pts[0]);
+        assert!(dist(out.last().unwrap().c, pts[5]) <= gap);
+    }
+
+    #[test]
+    fn a_corner_stays_a_corner() {
+        // Along, then straight down: samples 4 px apart, as a pen drawing
+        // a box gives. The curve keeps within a pixel of the box.
+        let mut pts: Vec<[f32; 2]> = (0..=20).map(|k| [k as f32 * 4.0, 50.0]).collect();
+        pts.extend((1..=20).map(|k| [80.0, 50.0 + k as f32 * 4.0]));
+        for s in lay(Brush::Pen, &pts) {
+            let off = if s.c[1] < 50.0 || s.c[0] < 76.0 { (s.c[1] - 50.0).abs() } else { (s.c[0] - 80.0).abs().min((s.c[1] - 50.0).abs()) };
+            assert!(off < 0.7 && s.c[0] < 80.7, "{:?}", s.c);
+        }
+        // Drawn straight it is straight, however the samples fell.
+        for s in lay(Brush::Pen, &[[0.0, 5.0], [1.0, 5.0], [90.0, 5.0], [91.0, 5.0], [300.0, 5.0]]) {
+            assert_eq!(s.c[1], 5.0);
+        }
+    }
+
+    #[test]
+    fn the_tail_is_the_rest_of_the_stroke_and_lays_nothing() {
+        let pts = round(60.0, 0.4, 9);
+        let mut w = Walk::new(Brush::Pencil, 4.0, 1.0);
+        let mut out = Vec::new();
+        assert!(w.tail().is_empty(), "no stroke yet");
+        for (k, &q) in pts.iter().enumerate() {
+            w.step(q, 1.0, &mut out);
+            let shown = [out.clone(), w.tail()].concat();
+            assert!(dist(shown.last().unwrap().c, q) <= Brush::Pencil.spacing(4.0), "what shows reaches the pen");
+            assert_eq!(shown, lay(Brush::Pencil, &pts[..=k]), "as if the pen lifted here");
+        }
+        w.finish(&mut out);
+        assert!(w.tail().is_empty());
+        assert_eq!(out, lay(Brush::Pencil, &pts), "looking at the tail changes nothing");
+        // A tap: its dot, no more.
+        assert_eq!(lay(Brush::Pen, &pts[..1]).len(), 1);
     }
 
     #[test]
@@ -1075,6 +1291,7 @@ mod tests {
         for k in 0..200 {
             w.step([if k % 2 == 0 { 0.3 } else { -0.3 }, 0.0], 1.0, &mut out);
         }
+        w.finish(&mut out);
         assert!(out.len() <= 2, "{}", out.len());
         // Going back over a line still lays stamps there.
         let mut w = Walk::new(Brush::Pencil, 4.0, 1.0);
@@ -1082,6 +1299,7 @@ mod tests {
         for x in [0.0, 20.0, 0.0] {
             w.step([x, 0.0], 1.0, &mut out);
         }
+        w.finish(&mut out);
         assert!(out.len() >= 45, "{}", out.len());
     }
 
@@ -1091,7 +1309,11 @@ mod tests {
         let mut out = Vec::new();
         w.step([0.0, 0.0], 0.0, &mut out);
         w.step([1.0e9, 0.0], 0.0, &mut out);
+        w.step([1.0e9, 5.0e8], 0.0, &mut out);
         assert!(out.len() <= MAX_STAMPS_PER_MOVE + 1);
+        assert!(w.tail().len() <= MAX_STAMPS_PER_MOVE);
+        w.step([f32::NAN, 0.0], 0.0, &mut out);
+        assert!(out.len() <= MAX_STAMPS_PER_MOVE + 1, "no place at all");
     }
 
     #[test]

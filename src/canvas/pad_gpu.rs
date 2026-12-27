@@ -422,6 +422,15 @@ pub struct Session {
     grained: bool,
     compose_bg: wgpu::BindGroup,
     pending: Vec<Stamp>,
+    /// The end of the stroke in hand as it looks so far (`set_tail`).
+    tail: Vec<Stamp>,
+    /// `tail` is not what shows yet.
+    tail_new: bool,
+    /// The stroke in hand without its tail, where the tail is drawn: put
+    /// back before more of the stroke is drawn. The texture is kept for
+    /// the next one.
+    under: Option<wgpu::Texture>,
+    under_rect: Option<[u32; 4]>,
     /// What the stroke in hand has touched so far.
     stroke_rect: Option<[u32; 4]>,
     /// The stroke in hand clears to see-through (an eraser on a picture
@@ -514,6 +523,10 @@ impl Unshown {
             grained: false,
             compose_bg,
             pending: Vec::new(),
+            tail: Vec::new(),
+            tail_new: false,
+            under: None,
+            under_rect: None,
             stroke_rect: None,
             clearing: false,
             pile: false,
@@ -615,38 +628,76 @@ impl Session {
         self.pending.extend_from_slice(stamps);
     }
 
-    /// Draw the stamps pushed since the last flush, and show them.
+    /// How the stroke in hand ends as it looks so far (`Walk::tail`), in
+    /// place of what was given last; drawn by the next `flush`. Where the
+    /// stroke is ended it stays.
+    pub fn set_tail(&mut self, stamps: Vec<Stamp>) {
+        if stamps != self.tail {
+            self.tail = stamps;
+            self.tail_new = true;
+        }
+    }
+
+    /// Draw the stamps pushed since the last flush and the tail after
+    /// them, and show them.
     pub fn flush(&mut self) {
         let Some(g) = GPU.get() else { return };
-        if self.pending.is_empty() {
+        if self.pending.is_empty() && !self.tail_new {
             return;
         }
-        let Some(rect) = pad::bounds(&self.pending, self.size) else {
+        self.tail_new = false;
+        let was = self.under_rect.take();
+        let (more, tail) = (pad::bounds(&self.pending, self.size), pad::bounds(&self.tail, self.size));
+        let Some(rect) = [was, more, tail].into_iter().flatten().reduce(|a, b| pad::union(Some(a), b)) else {
             self.pending.clear();
             return;
         };
         let device = &g.rs.device;
+        let (n, all) = (self.pending.len() as u32, (self.pending.len() + self.tail.len()) as u32);
+        self.pending.extend_from_slice(&self.tail);
         if self.pending.len() > self.instance_cap {
             self.instance_cap = self.pending.len().next_power_of_two();
             self.instances = instance_buffer(device, self.instance_cap);
         }
         g.rs.queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&self.pending));
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pad stamps") });
-        {
-            let mut pass = render_pass(&mut enc, &self.stroke_view, wgpu::LoadOp::Load);
-            pass.set_pipeline(if self.pile { &g.stamp_pile } else { &g.stamp });
-            let bg = match &self.grain_bg {
-                Some((_, bg)) if self.grained => bg,
-                _ => &self.stamp_bg,
+        if let (Some(r), Some(under)) = (was, &self.under) {
+            enc.copy_texture_to_texture(corner(under, 0, 0), corner(&self.stroke, r[0], r[1]), extent(r));
+        }
+        if more.is_some() {
+            self.draw(g, &mut enc, 0..n);
+        }
+        if let Some(r) = tail {
+            let (w, h) = (r[2] - r[0], r[3] - r[1]);
+            let under = match self.under.take().filter(|t| t.width() >= w && t.height() >= h) {
+                Some(t) => t,
+                None => {
+                    let side = |s: u32, max: u32| s.next_power_of_two().max(128).min(max);
+                    texture_as(device, "pad stroke under", side(w, self.size[0]), side(h, self.size[1]), STROKE_FMT, false)
+                }
             };
-            pass.set_bind_group(0, bg, &[]);
-            pass.set_vertex_buffer(0, self.instances.slice(..));
-            pass.draw(0..6, 0..self.pending.len() as u32);
+            enc.copy_texture_to_texture(corner(&self.stroke, r[0], r[1]), corner(&under, 0, 0), extent(r));
+            self.under = Some(under);
+            self.under_rect = Some(r);
+            self.draw(g, &mut enc, n..all);
         }
         self.show(g, &mut enc, rect);
         g.rs.queue.submit(Some(enc.finish()));
         self.stroke_rect = Some(pad::union(self.stroke_rect, rect));
         self.pending.clear();
+    }
+
+    /// Draw `stamps` of the instance buffer onto the stroke in hand.
+    fn draw(&self, g: &Gpu, enc: &mut wgpu::CommandEncoder, stamps: std::ops::Range<u32>) {
+        let mut pass = render_pass(enc, &self.stroke_view, wgpu::LoadOp::Load);
+        pass.set_pipeline(if self.pile { &g.stamp_pile } else { &g.stamp });
+        let bg = match &self.grain_bg {
+            Some((_, bg)) if self.grained => bg,
+            _ => &self.stamp_bg,
+        };
+        pass.set_bind_group(0, bg, &[]);
+        pass.set_vertex_buffer(0, self.instances.slice(..));
+        pass.draw(0..6, stamps);
     }
 
     /// What shows in `rect`: the pad with the whole stroke on it.
@@ -692,8 +743,12 @@ impl Session {
         self.end();
     }
 
-    /// Finish the stroke in hand: it becomes part of the pad, one undo step.
+    /// Finish the stroke in hand, its tail too: it becomes part of the
+    /// pad, one undo step.
     pub fn end(&mut self) {
+        let tail = std::mem::take(&mut self.tail);
+        self.tail_new |= !tail.is_empty();
+        self.pending.extend(tail);
         self.flush();
         let Some(g) = GPU.get() else { return };
         let Some(rect) = self.stroke_rect.take() else { return };
@@ -912,6 +967,7 @@ pub(crate) mod tests {
             let f = k as f32 / 20.0;
             walk.step([from[0] + (to[0] - from[0]) * f, from[1] + (to[1] - from[1]) * f], 1.0, out);
         }
+        walk.finish(out);
     }
 
     #[test]
@@ -963,6 +1019,58 @@ pub(crate) mod tests {
         assert_eq!(at(&s.read_pixels().unwrap(), w, 20, 16), on);
         assert_eq!(s.edits, 5);
         free_texture(s.texture_id());
+    }
+
+    /// The end of a stroke still changes as the pen goes on. Shown at every
+    /// step on the way, it leaves nothing behind.
+    #[test]
+    fn what_shows_of_a_strokes_end_is_replaced_as_the_pen_goes_on() {
+        if gpu().is_none() {
+            return;
+        }
+        let (w, h) = (220u32, 160u32);
+        let pts: Vec<[f32; 2]> = (0..14).map(|k| k as f32 * 0.9).map(|a| [110.0 + 6.0 * a * a.cos(), 80.0 + 5.0 * a * a.sin()]).collect();
+        for brush in [Brush::Pen, Brush::Pencil, Brush::Marker, Brush::Airbrush, Brush::Eraser] {
+            let before: Vec<u8> = if brush == Brush::Eraser { [30, 60, 90, 255].repeat((w * h) as usize) } else { vec![0; (w * h * 4) as usize] };
+            // Live, a frame a point, the end shown each time.
+            let mut live = Session::new(before.clone(), w, h, true).expect("opens");
+            live.begin(brush, [20, 20, 30, 255], None);
+            let mut walk = pad::Walk::new(brush, 7.0, 1.0);
+            for &q in &pts {
+                let mut stamps = Vec::new();
+                walk.step(q, 0.8, &mut stamps);
+                live.push(&stamps);
+                live.set_tail(walk.tail());
+                live.flush();
+            }
+            // Ended, it is as it showed.
+            live.end();
+            // All at once.
+            let mut whole = Session::new(before.clone(), w, h, true).expect("opens");
+            whole.begin(brush, [20, 20, 30, 255], None);
+            let mut walk = pad::Walk::new(brush, 7.0, 1.0);
+            let mut stamps = Vec::new();
+            for &q in &pts {
+                walk.step(q, 0.8, &mut stamps);
+            }
+            walk.finish(&mut stamps);
+            whole.push(&stamps);
+            whole.end();
+            let (a, b) = (live.read_pixels().unwrap(), whole.read_pixels().unwrap());
+            let worst = a.iter().zip(&b).map(|(a, b)| a.abs_diff(*b)).max();
+            assert!(worst <= Some(1), "{brush:?}: {worst:?}");
+            assert!(a != before, "{brush:?} drew");
+            // One undo step, all of it, and the next stroke has no end of
+            // this one in it.
+            assert_eq!(live.edits, 1);
+            assert!(live.undo(false));
+            assert_eq!(live.read_pixels().unwrap(), before, "{brush:?}");
+            live.begin(brush, [20, 20, 30, 255], None);
+            live.end();
+            assert_eq!(live.edits, 2, "nothing drawn, nothing to undo");
+            free_texture(live.texture_id());
+            free_texture(whole.texture_id());
+        }
     }
 
     /// As a pad is opened: taken up on another thread, in more writes than
@@ -1027,6 +1135,7 @@ pub(crate) mod tests {
                     walk.step([from + (to - from) * k as f32 / 40.0, y], p, &mut stamps);
                 }
             }
+            walk.finish(&mut stamps);
             s.push(&stamps);
             s.end();
         }
@@ -1170,6 +1279,7 @@ pub(crate) mod tests {
                         let y = y0 + if pass == 0 { (t * 9.0).sin() * 22.0 } else { 30.0 - t * 60.0 };
                         walk.step([x, y], if pass == 0 { 0.1 + 0.9 * t } else { 1.0 }, &mut stamps);
                     }
+                    walk.finish(&mut stamps);
                     s.push(&stamps);
                     s.end();
                 }
@@ -1182,6 +1292,7 @@ pub(crate) mod tests {
                         walk.hold(1.0 / 60.0, &mut stamps);
                     }
                     walk.step([800.0, y0], 1.0, &mut stamps);
+                    walk.finish(&mut stamps);
                     s.push(&stamps);
                     s.end();
                 }

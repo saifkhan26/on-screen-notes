@@ -138,6 +138,17 @@ struct PadEdit {
     paper_changed: bool,
 }
 
+impl PadEdit {
+    /// Finish the stroke in hand, if there is one, right to where the pen
+    /// is.
+    fn end_stroke(&mut self) {
+        if let Some(walk) = self.walk.take() {
+            self.session.set_tail(walk.tail());
+        }
+        self.session.end();
+    }
+}
+
 /// How long after a pad could not be put away it is tried again.
 const RETRY: Duration = Duration::from_secs(2);
 
@@ -663,7 +674,7 @@ impl OnScreenNotesApp {
     /// Start pad `e`, open no more, on its way into its slide. It goes on
     /// being shown as it is meanwhile.
     fn put_away(&mut self, mut e: PadEdit) {
-        e.session.end();
+        e.end_stroke();
         let shown_for = self.canvases.slide_by_id(e.slide).and_then(|c| bytes_at(c, e.key, e.at)).or_else(|| bytes_of(&e.original));
         if let Some(png) = shown_for {
             self.overlay_cache.stand_in(e.session.texture_id(), png);
@@ -792,6 +803,7 @@ impl OnScreenNotesApp {
         let mut stamps = Vec::new();
         match ev {
             PenEvent::Down(s) => {
+                e.end_stroke();
                 let mut walk = Walk::new(brush, r_max, px);
                 e.last_tick = Instant::now();
                 // The pad's own grain, or (with none) the last one picked.
@@ -807,9 +819,9 @@ impl OnScreenNotesApp {
             }
         }
         e.session.push(&stamps);
-        if matches!(ev, PenEvent::Up(_)) && e.walk.take().is_some() {
+        if matches!(ev, PenEvent::Up(_)) {
             // The slide gets the pixels when the pad is put away, not now.
-            e.session.end();
+            e.end_stroke();
         }
         true
     }
@@ -833,6 +845,9 @@ impl OnScreenNotesApp {
             e.session.push(&stamps);
             // A pen held still sends nothing: wake for the spray.
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        if let Some(walk) = e.walk.as_ref() {
+            e.session.set_tail(walk.tail());
         }
         e.session.flush();
         if let Some(poly) = lasso {
