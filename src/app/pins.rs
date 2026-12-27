@@ -42,7 +42,9 @@ impl OnScreenNotesApp {
     pub(super) fn toggle_pins_window(&mut self) {
         if self.running == Some(WindowKind::Pins) {
             self.window_close = true;
-        } else if self.pins_window.take().is_none() {
+        } else if let Some(s) = self.pins_window.take() {
+            self.put_away_pad_of(s);
+        } else {
             self.ensure_pins_window();
         }
     }

@@ -194,7 +194,13 @@ impl OnScreenNotesApp {
     /// Slide `idx` was deleted: each slide window follows its slide to its
     /// new number, or closes with it.
     pub(super) fn windows_slide_removed(&mut self, idx: usize) {
-        self.slide_windows.retain_mut(|s| s.win.slide_removed(idx));
+        for mut s in std::mem::take(&mut self.slide_windows) {
+            if s.win.slide_removed(idx) {
+                self.slide_windows.push(s);
+            } else {
+                self.put_away_pad_of(s);
+            }
+        }
     }
 
     /// Slides were renumbered by `map`: each slide window keeps its slide.

@@ -132,6 +132,8 @@ impl OnScreenNotesApp {
     }
 
     fn delete_layer_now(&mut self, layer: usize) {
+        // What was drawn on it goes with it, and comes back with it.
+        self.close_pad_on(layer);
         self.canvases.active_mut().delete_layer(layer);
         // The selection named objects by their place on a layer that may
         // be gone, or no longer the active one.
@@ -297,9 +299,9 @@ impl OnScreenNotesApp {
                 }
             }
             PendingEdit::ClearLayer { layer, .. } => {
-                let c = self.canvases.active_mut();
-                if c.active_layer == layer {
-                    c.clear();
+                if self.canvases.active().active_layer == layer {
+                    self.close_pad_on(layer);
+                    self.canvases.active_mut().clear();
                     self.ws.tool.select.sel.clear();
                     let msg = format!("Layer {} cleared — {} brings it back", layer + 1, self.undo_key());
                     self.toast = Some((msg, Instant::now()));

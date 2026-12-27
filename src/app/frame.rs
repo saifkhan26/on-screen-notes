@@ -407,6 +407,8 @@ impl OnScreenNotesApp {
             let s = self.slide_windows.remove(i);
             let kind = WindowKind::Slide(s.win.id());
             if let Some(s) = self.run_window(ctx, kind, s) {
+                // Deleting a slide in its frame closes the others on it.
+                i = i.min(self.slide_windows.len());
                 self.slide_windows.insert(i, s);
                 i += 1;
             }
@@ -529,10 +531,16 @@ impl OnScreenNotesApp {
             let area = self.overlay_cache.canvas_rect(ctx).size();
             self.open_pin_slide(id, area);
         }
+        let stays = !std::mem::take(&mut self.window_close) && open;
         // Pad textures let go of in the window's frame are freed by the
         // overlay's next one, never in the window's own pass.
-        self.ws.pad.take_retired(&mut ws.pad);
-        (open && !std::mem::take(&mut self.window_close)).then_some(second::Second { win, ws: Some(ws) })
+        self.ws.pad.take_left(&mut ws.pad);
+        let second = second::Second { win, ws: Some(ws) };
+        if stays {
+            return Some(second);
+        }
+        self.put_away_pad_of(second);
+        None
     }
 
     /// Start and stop the video and GIF players for what both windows

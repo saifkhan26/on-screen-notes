@@ -245,6 +245,20 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.memchr]
 opt-level = 3
+# So do the JPEG and WebP decoders and the deflate code under PNG, for
+# every picture on a slide just gone to and every drawing pad put away.
+[profile.release.package.zune-jpeg]
+opt-level = 3
+[profile.release.package.zune-core]
+opt-level = 3
+[profile.release.package.image-webp]
+opt-level = 3
+[profile.release.package.fdeflate]
+opt-level = 3
+[profile.release.package.miniz_oxide]
+opt-level = 3
+[profile.release.package.flate2]
+opt-level = 3
 
 # Dev profile keeps incremental compilation and debug info (faster edit-test
 # loop, slightly bigger binary — fine, we only ship release builds).

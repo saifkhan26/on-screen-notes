@@ -101,6 +101,23 @@ pub struct Canvas {
     /// Not saved.
     #[serde(skip)]
     pub(crate) portals: Vec<super::portal::PortalSpot>,
+
+    /// Which slide this is, whatever its number: it stays with the slide
+    /// when slides are moved, deleted or brought back. Not saved.
+    #[serde(skip, default = "SlideId::fresh")]
+    pub(crate) id: SlideId,
+}
+
+/// See `Canvas::id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlideId(u64);
+
+impl SlideId {
+    /// A new, never-used id.
+    fn fresh() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
 }
 
 /// See `Canvas::edit_stamp`.
@@ -219,6 +236,7 @@ impl Default for Canvas {
             landing: Default::default(),
             settled: None,
             portals: Vec::new(),
+            id: SlideId::fresh(),
         }
     }
 }

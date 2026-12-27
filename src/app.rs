@@ -799,8 +799,8 @@ impl eframe::App for OnScreenNotesApp {
         self.picture_vectors.stop();
         // Nothing more comes in from the browser.
         self.browser.stop();
-        // A pad still open goes into its slide first.
-        self.close_pad(false);
+        // Pads still open, in any window, go into their slides first.
+        self.close_every_pad();
         // A compression run stops after the files under way; any cut off
         // are whole either way (`persistence::compress`).
         self.stop_compress();

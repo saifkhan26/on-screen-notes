@@ -780,6 +780,35 @@ impl CanvasManager {
         Some(r)
     }
 
+    /// Slide `id` wherever it is now: in any place, the pins board, or
+    /// deleted and kept for undo.
+    pub fn slide_by_id(&self, id: canvas::SlideId) -> Option<&Canvas> {
+        self.canvases
+            .iter()
+            .flatten()
+            .chain(std::iter::once(&self.board))
+            .chain(self.deleted.iter().map(|d| &d.canvas))
+            .find(|c| c.id == id)
+    }
+
+    /// Run `f` on slide `id` wherever it is now (`slide_by_id`). Flags it
+    /// for the autosave only if `f` edited it (see `edit_active`).
+    pub fn edit_slide_by_id<R>(&mut self, id: canvas::SlideId, f: impl FnOnce(&mut Canvas) -> R) -> Option<R> {
+        let c = self
+            .canvases
+            .iter_mut()
+            .flatten()
+            .chain(std::iter::once(&mut self.board))
+            .chain(self.deleted.iter_mut().map(|d| &mut d.canvas))
+            .find(|c| c.id == id)?;
+        let before = c.edit_stamp();
+        let r = f(c);
+        if c.edit_stamp() != before {
+            c.dirty = true;
+        }
+        Some(r)
+    }
+
     /// Have slide `idx` read soon, without going to it: a slide shown
     /// somewhere other than the canvas (the slide window) asks for itself
     /// here. Does nothing for a slide that is in, or being read.
@@ -2542,6 +2571,30 @@ mod media_cleanup_tests {
         // Bringing it back on purpose still works.
         assert_eq!(m.restore_deleted(), Ok(0));
         assert_eq!(m.count(), 2);
+    }
+
+    /// A pad open while its slide is moved or deleted still finds it.
+    #[test]
+    fn a_slide_is_found_by_its_id_wherever_it_went() {
+        let three = || manager(vec![Canvas::default(), Canvas::default(), Canvas::default()]);
+        let mut m = three();
+        let id = m.slide(1).unwrap().id;
+        m.move_slide(1, 2).unwrap();
+        assert!(m.slide(2).is_some_and(|c| c.id == id) && m.slide_by_id(id).is_some());
+        // Deleted, it can still be written into, and comes back with that.
+        let mut m = three();
+        let id = m.slide(1).unwrap().id;
+        let is_at = |m: &CanvasManager, i: usize| m.slide(i).is_some_and(|c| c.id == id);
+        m.go_to(1);
+        m.delete_active();
+        assert!((0..m.count()).all(|i| !is_at(&m, i)));
+        m.edit_slide_by_id(id, |c| c.layers[0].shapes.push(video("v.mp4"))).unwrap();
+        assert_eq!(m.restore_deleted(), Ok(1));
+        assert!(is_at(&m, 1));
+        assert_eq!(files_of(&m, 1), names(&["v.mp4"]));
+        // The pins board is one too.
+        let board = m.board().id;
+        assert!(m.slide_by_id(board).is_some());
     }
 
     #[test]

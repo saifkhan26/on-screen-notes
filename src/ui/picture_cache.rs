@@ -8,16 +8,19 @@
 //!   * worker threads decode them and scale them to about the size they
 //!     are shown at (the next power of two up), newest request first,
 //!     so what is on screen comes first; a stored picture's small
-//!     preview comes before its file;
+//!     preview comes before its file, and shown no bigger than that
+//!     preview it needs no file at all;
 //!   * the first new picture or two of a frame are still decoded at
 //!     once, so one that an edit just made (a fill, a paste, an erase)
 //!     shows without a blank frame;
 //!   * zooming in asks for a bigger copy; pictures off screen or on a
 //!     hidden layer ask for nothing;
-//!   * a texture not drawn for a while is dropped, and when the total
-//!     grows past a budget, oversized ones are swapped for smaller.
+//!   * textures stay for going back to a slide, up to a budget: past it
+//!     the ones drawn longest ago go first, then oversized ones are
+//!     swapped for smaller.
 
 use crate::canvas::shape::PictureRef;
+use crate::media::pureref::PREVIEW_SIDE;
 use egui::{ColorImage, TextureHandle, TextureId, TextureOptions};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -28,19 +31,21 @@ use std::time::{Duration, Instant};
 /// Smallest copy asked for, so a tiny on-screen picture does not reload
 /// every time it grows by a few pixels.
 const MIN_SIDE: u32 = 128;
-/// How long a stored picture may go undrawn before its full-size
-/// texture goes; its preview stays. Time, not frames: the frame rate
-/// swings from ~90 to several hundred, and flipping between two slides
-/// should not reload their pictures.
+/// How long a stored picture must have gone undrawn before its texture
+/// may go to make room (`BUDGET_BYTES`); its preview stays. Time, not
+/// frames: the frame rate swings from ~90 to several hundred.
 const DROP_AFTER: Duration = Duration::from_secs(3);
-/// How long before a stored picture's preview and bookkeeping go too,
-/// and before a picture kept in a slide (which has no preview to fall
-/// back on) gives up its texture.
+/// How long a stored picture may go undrawn before its texture and its
+/// preview go, room or not: going back to a slide in that time loads
+/// nothing again, and a slide left for good gives its memory back.
+const KEEP_STORED: Duration = Duration::from_secs(600);
+/// The same for a picture kept in a slide.
 const FORGET_AFTER: Duration = Duration::from_secs(60);
 /// Frames count too for a picture kept in a slide, so hiding the overlay
 /// for a while (no frames) does not throw away the active slide's.
 const FORGET_FRAMES: u64 = 600;
-/// Texture memory above which oversized copies are replaced by smaller.
+/// Texture memory above which stored pictures not drawn lately go, and
+/// then oversized copies are replaced by smaller.
 const BUDGET_BYTES: usize = 768 << 20;
 /// Most pixel bytes uploaded per frame, to keep frames even.
 const UPLOAD_PER_FRAME: usize = 48 << 20;
@@ -99,6 +104,8 @@ struct Entry {
     pending: u32,
     /// The preview is being decoded.
     preview_pending: bool,
+    /// The preview could not be read: only the file will do.
+    preview_broken: bool,
     /// Long side the picture is shown at now.
     want: u32,
     /// Long side of the whole picture, as far as known.
@@ -117,6 +124,18 @@ struct Entry {
 impl Entry {
     fn showable(&self) -> bool {
         self.tex.is_some() || self.preview.is_some()
+    }
+
+    /// Whether the picture's preview has the pixels to show it `shown`
+    /// physical pixels long, so its file need not be read. One still to
+    /// be decoded is taken to be as big as they are made.
+    fn preview_does(&self, shown: f32) -> bool {
+        let has = match &self.preview {
+            Some(t) => t.size()[0].max(t.size()[1]) as u32,
+            None if self.preview_broken => return false,
+            None => PREVIEW_SIDE,
+        };
+        shown <= has as f32 || self.full <= has
     }
 }
 
@@ -205,9 +224,12 @@ impl PictureCache {
     /// eviction below. So eviction runs first, each picture gets at most
     /// one new copy a frame, and only while it is still being drawn.
     pub fn begin_frame(&mut self, ctx: &egui::Context) {
+        self.begin_frame_at(ctx, Instant::now());
+    }
+
+    fn begin_frame_at(&mut self, ctx: &egui::Context, now: Instant) {
         self.tick += 1;
         let tick = self.tick;
-        let now = Instant::now();
         self.fresh = 0;
 
         // Take in finished work, keeping the biggest copy per picture.
@@ -215,6 +237,7 @@ impl PictureCache {
             let Some(e) = self.entries.get_mut(&done.source) else { continue };
             if done.side == 0 {
                 e.preview_pending = false;
+                e.preview_broken = done.image.is_none();
             } else {
                 if e.pending <= done.side {
                     e.pending = 0;
@@ -235,33 +258,15 @@ impl PictureCache {
             }
         }
 
-        // Undrawn for a while: free the texture; for longer: forget it.
-        // A picture kept in a slide has no preview to show meanwhile, so
-        // it keeps its texture as long as it is remembered at all.
+        // Undrawn for long: forgotten, texture and all.
         self.entries.retain(|source, e| {
             let idle = now.saturating_duration_since(e.seen_at);
             match source {
-                Source::File(_) => {
-                    if idle > DROP_AFTER {
-                        e.tex = None;
-                        e.pending = 0;
-                    }
-                    idle <= FORGET_AFTER
-                }
+                Source::File(_) => idle <= KEEP_STORED,
                 Source::Inline(_) => idle <= FORGET_AFTER || tick.saturating_sub(e.seen) <= FORGET_FRAMES,
             }
         });
-        // Over budget: copies much bigger than they are shown at go back
-        // to the size they are shown at.
-        let bytes: usize = self.entries.values().filter_map(|e| e.tex.as_ref()).map(|(_, t)| t.byte_size()).sum();
-        if bytes > BUDGET_BYTES {
-            for e in self.entries.values_mut() {
-                if e.tex.as_ref().is_some_and(|(s, _)| *s > e.want.saturating_mul(2)) {
-                    e.tex = None;
-                    e.pending = 0;
-                }
-            }
-        }
+        self.make_room(now, BUDGET_BYTES);
 
         // Upload, within the per-frame budget. A copy for a picture not
         // drawn last frame is let go; it is asked for again if the
@@ -315,6 +320,42 @@ impl PictureCache {
         }
     }
 
+    /// Bring the textures back under `budget` bytes: the stored pictures
+    /// drawn longest ago give theirs up (their previews stay), then
+    /// copies much bigger than they are shown at go back to the size they
+    /// are shown at. A picture kept in a slide has no preview to show
+    /// meanwhile, so it keeps its texture as long as it is remembered.
+    fn make_room(&mut self, now: Instant, budget: usize) {
+        let size = |e: &Entry| e.tex.as_ref().map_or(0, |(_, t)| t.byte_size());
+        let mut bytes: usize = self.entries.values().map(size).sum();
+        if bytes <= budget {
+            return;
+        }
+        let mut idle: Vec<&mut Entry> = self
+            .entries
+            .iter_mut()
+            .filter(|(s, e)| matches!(s, Source::File(_)) && e.tex.is_some() && now.saturating_duration_since(e.seen_at) > DROP_AFTER)
+            .map(|(_, e)| e)
+            .collect();
+        idle.sort_unstable_by_key(|e| e.seen_at);
+        for e in idle {
+            if bytes <= budget {
+                return;
+            }
+            bytes -= size(e);
+            e.tex = None;
+            e.pending = 0;
+        }
+        if bytes > budget {
+            for e in self.entries.values_mut() {
+                if e.tex.as_ref().is_some_and(|(s, _)| *s > e.want.saturating_mul(2)) {
+                    e.tex = None;
+                    e.pending = 0;
+                }
+            }
+        }
+    }
+
     /// The texture to draw a picture with: the best copy loaded so far,
     /// else a stored picture's `preview` (its small PNG). `shown` is its
     /// long side on screen in physical pixels and `full` its long side
@@ -345,6 +386,7 @@ impl PictureCache {
                     preview: None,
                     pending: 0,
                     preview_pending: false,
+                    preview_broken: false,
                     want: 0,
                     full,
                     seen: tick,
@@ -386,16 +428,17 @@ impl PictureCache {
                             e.tex = Some((want, ctx.load_texture(format!("osn_picture_{label}"), img, TextureOptions::LINEAR)));
                         }
                     }
-                    None if !is_preview => e.broken = true,
-                    None => {}
+                    None if is_preview => e.preview_broken = true,
+                    None => e.broken = true,
                 }
             }
         }
 
         let want = side_for(shown, e.full);
         let have = e.tex.as_ref().map_or(0, |(s, _)| *s);
-        let request = (visible && !e.broken && have < want && e.pending < want).then_some(want);
-        let ask_preview = visible && e.preview.is_none() && !e.preview_pending && e.tex.is_none() && preview.is_some();
+        let enough = preview.is_some() && e.preview_does(shown);
+        let request = (visible && !e.broken && !enough && have < want && e.pending < want).then_some(want);
+        let ask_preview = visible && e.preview.is_none() && !e.preview_pending && !e.preview_broken && e.tex.is_none() && preview.is_some();
         let id = e.tex.as_ref().map(|(_, t)| t.id()).or_else(|| e.preview.as_ref().map(|t| t.id()));
         if ask_preview {
             e.preview_pending = true;
@@ -654,15 +697,88 @@ mod tests {
         assert_eq!((d.set.len(), d.free.len()), (1, 0), "one copy, the bigger");
         assert_eq!(cache.entries[&p].tex.as_ref().map(|(s, _)| *s), Some(256));
 
-        // It goes off screen past `DROP_AFTER` while a bigger copy
-        // finishes: the old copy goes, the new one is not made.
-        let e = cache.entries.get_mut(&p).unwrap();
-        e.seen_at -= DROP_AFTER * 2;
-        e.seen = cache.tick.saturating_sub(10);
+        // It goes off screen for good while a bigger copy finishes: the
+        // old copy and the preview go, the new one is not made.
+        cache.tick += 10;
         cache.done_tx.send(Loaded { source: p.clone(), side: 512, full: 4000, image: copy(512) }).unwrap();
-        let d = frame(&ctx, |ctx| cache.begin_frame(ctx));
+        let d = frame(&ctx, |ctx| cache.begin_frame_at(ctx, Instant::now() + KEEP_STORED * 2));
         assert!(!made_and_freed(&d));
-        assert_eq!((d.set.len(), d.free.len()), (0, 1));
+        assert_eq!((d.set.len(), d.free.len()), (0, 2));
+    }
+
+    fn stored(name: &str) -> Source {
+        Source::File(PictureRef { file: name.into(), size: [4000, 3000], crop: None, mirror: false })
+    }
+
+    /// A slide of hundreds of pictures shown small read every file in
+    /// full, though each has a preview with pixels enough.
+    #[test]
+    fn a_picture_shown_small_needs_only_its_preview() {
+        let ctx = egui::Context::default();
+        let mut cache = PictureCache::default();
+        let p = stored("no-such-file.png");
+        let preview = png(PREVIEW_SIDE, 72);
+        let _ = frame(&ctx, |ctx| {
+            cache.begin_frame(ctx);
+            assert!(cache.texture(ctx, &p, Some(&preview), PREVIEW_SIDE as f32, 0, true).is_some());
+        });
+        assert!(!cache.busy() && !cache.workers_started, "no file asked for");
+        // Shown bigger, it needs the file; the preview shows meanwhile.
+        let _ = frame(&ctx, |ctx| {
+            cache.begin_frame(ctx);
+            assert!(cache.texture(ctx, &p, Some(&preview), PREVIEW_SIDE as f32 + 1.0, 0, true).is_some());
+        });
+        assert_eq!(cache.entries[&p].pending, MIN_SIDE);
+    }
+
+    #[test]
+    fn a_preview_that_cannot_be_read_leaves_it_to_the_file() {
+        let ctx = egui::Context::default();
+        let mut cache = PictureCache::default();
+        let p = stored("no-such-file.png");
+        let _ = frame(&ctx, |ctx| {
+            cache.begin_frame(ctx);
+            cache.texture(ctx, &p, Some(&Arc::new(vec![0; 10])), 50.0, 0, true);
+        });
+        let e = &cache.entries[&p];
+        assert!(e.preview_broken && !e.preview_pending);
+        assert_eq!(e.pending, MIN_SIDE);
+    }
+
+    #[test]
+    fn stored_pictures_stay_loaded_until_room_is_needed() {
+        let ctx = egui::Context::default();
+        let mut cache = PictureCache::default();
+        let (old, older, shown) = (stored("old.png"), stored("older.png"), stored("shown.png"));
+        let load = |cache: &mut PictureCache, s: &Source| {
+            let _ = frame(&ctx, |ctx| {
+                cache.begin_frame(ctx);
+                cache.texture(ctx, s, None, 200.0, 0, false);
+            });
+            cache.done_tx.send(Loaded { source: s.clone(), side: 256, full: 4000, image: copy(256) }).unwrap();
+            let _ = frame(&ctx, |ctx| {
+                cache.begin_frame(ctx);
+                cache.texture(ctx, s, None, 200.0, 0, false);
+            });
+        };
+        for s in [&older, &old, &shown] {
+            load(&mut cache, s);
+        }
+        // Drawn in that order, the first two long enough ago.
+        let now = Instant::now() + DROP_AFTER * 4;
+        cache.entries.get_mut(&old).unwrap().seen_at = now - DROP_AFTER * 2;
+        cache.entries.get_mut(&older).unwrap().seen_at = now - DROP_AFTER * 3;
+        cache.entries.get_mut(&shown).unwrap().seen_at = now;
+        let loaded = |cache: &PictureCache| [&older, &old, &shown].map(|s| cache.entries[s].tex.is_some());
+        let _ = frame(&ctx, |ctx| cache.begin_frame_at(ctx, now));
+        assert_eq!(loaded(&cache), [true; 3], "a slide left a moment ago keeps its pictures");
+        // Room for two: the one drawn longest ago goes. For none: what is
+        // on screen still stays.
+        let one = 256 * 256 * 4;
+        cache.make_room(now, one * 2);
+        assert_eq!(loaded(&cache), [false, true, true]);
+        cache.make_room(now, 0);
+        assert_eq!(loaded(&cache), [false, false, true]);
     }
 
     #[test]

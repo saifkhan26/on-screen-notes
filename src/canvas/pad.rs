@@ -22,10 +22,12 @@
 //! width; the airbrush a very soft spray whose pressure sets how much it
 //! lays, and which keeps spraying while the pen is held still.
 
+use crate::canvas::canvas::{Canvas, UndoEntry};
 use crate::canvas::grain::{self, Grain, Tile};
 use crate::canvas::shape::{Obb, Shape};
 use crate::canvas::stroke::StrokeStyle;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// Longest side of a picture that can be drawn on, in pixels.
 pub const MAX_SIDE: u32 = 4096;
@@ -728,11 +730,80 @@ pub fn encode_png(img: &image::RgbaImage) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Where on slide `c`, as `[layer, shape]`, the picture is whose `png`
+/// bytes are at address `key`: at `hint` if it is still there, else
+/// wherever it went (its layer moved up or down, say).
+pub fn find(c: &Canvas, key: usize, hint: [usize; 2]) -> Option<[usize; 2]> {
+    let is = |s: &Shape| matches!(s, Shape::Raster { png, .. } if Arc::as_ptr(png) as usize == key);
+    if c.layers.get(hint[0]).and_then(|l| l.shapes.get(hint[1])).is_some_and(is) {
+        return Some(hint);
+    }
+    c.layers.iter().enumerate().find_map(|(li, l)| Some([li, l.shapes.iter().position(is)?]))
+}
+
+/// What became of a pad put away (`put_back`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Put {
+    /// It is in its picture.
+    InPlace,
+    /// Its picture was gone from the slide, so what was drawn is there as
+    /// a new one.
+    AsNew,
+    /// Its picture was gone, and nothing had been drawn.
+    Gone,
+}
+
+/// Put a pad away into its slide `c`, one undo step for the whole time it
+/// was open: the picture at address `key` (`find`), `original` when it was
+/// opened, gets the pixels `drawn` (a PNG and its size; `None` to leave
+/// them, only its paper having changed). With that picture gone (deleted
+/// or changed in another window), the drawing goes in as a new one, on
+/// `paper` and `grain`, rather than being lost.
+pub fn put_back(
+    c: &mut Canvas,
+    key: usize,
+    hint: [usize; 2],
+    original: &Shape,
+    drawn: Option<(Vec<u8>, [u32; 2])>,
+    paper: Option<[u8; 4]>,
+    grain: Option<Grain>,
+) -> Put {
+    let draw = |s: &mut Shape, (bytes, size): (Vec<u8>, [u32; 2])| {
+        if let Shape::Raster { png, px_size, picture, .. } = s {
+            *png = Arc::new(bytes);
+            *px_size = size;
+            // The pixels are the slide's own now; the picture store
+            // moves big ones to the media folder again.
+            *picture = None;
+        }
+    };
+    if let Some([li, si]) = find(c, key, hint) {
+        let l = &mut c.layers[li];
+        if let Some(d) = drawn {
+            draw(&mut l.shapes[si], d);
+        }
+        l.rev = l.rev.wrapping_add(1);
+        let now = l.shapes[si].clone();
+        c.undo_log.push(UndoEntry::ShapeReplaced(li, si, original.clone(), now));
+        c.redo_log.clear();
+        return Put::InPlace;
+    }
+    let Some(d) = drawn else { return Put::Gone };
+    let mut s = original.clone();
+    draw(&mut s, d);
+    if let Shape::Raster { paper: p, grain: g, pin, group, anchor, link, .. } = &mut s {
+        (*p, *g) = (paper, grain);
+        // Those are the picture's that went, and may be in use still.
+        (*pin, *group, *anchor, *link) = (0, 0, 0, 0);
+    }
+    c.add_shape(s);
+    Put::AsNew
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::canvas::shape::RasterKind;
-    use std::sync::Arc;
 
     fn picture(pos: [f32; 2], size: [f32; 2], rotation: f32, flip: bool) -> Shape {
         Shape::Raster {
@@ -1072,6 +1143,56 @@ mod tests {
         crate::canvas::render::render_canvas(&mut pixmap.as_mut(), &canvas, None, None, 1.0, None);
         let c = pixmap.pixel(5, 5).unwrap().demultiply();
         assert_eq!((c.red(), c.green(), c.blue(), c.alpha()), (200, 30, 40, 255));
+    }
+
+    /// A slide with a pad on the second of its two layers, and the pad's
+    /// address.
+    fn slide_with_pad() -> (Canvas, usize) {
+        let layer = |x: f32| crate::canvas::canvas::Layer { shapes: vec![picture([x, 0.0], [10.0, 10.0], 0.0, false)], ..Default::default() };
+        let mut c = Canvas { layers: vec![layer(0.0), layer(50.0)], ..Default::default() };
+        let key = Arc::new(vec![7]);
+        let at = Arc::as_ptr(&key) as usize;
+        if let Shape::Raster { png, pin, .. } = &mut c.layers[1].shapes[0] {
+            (*png, *pin) = (key, 9);
+        }
+        (c, at)
+    }
+
+    fn bytes(s: &Shape) -> &[u8] {
+        match s {
+            Shape::Raster { png, .. } => png,
+            _ => panic!("not a picture"),
+        }
+    }
+
+    #[test]
+    fn a_pad_put_away_finds_its_picture_after_its_layer_moved() {
+        let (mut c, key) = slide_with_pad();
+        let original = c.layers[1].shapes[0].clone();
+        c.layers.swap(0, 1);
+        let put = put_back(&mut c, key, [1, 0], &original, Some((vec![1, 2], [4, 4])), None, None);
+        assert_eq!(put, Put::InPlace);
+        assert_eq!(bytes(&c.layers[0].shapes[0]), [1, 2]);
+        assert_ne!(bytes(&c.layers[1].shapes[0]), [1, 2], "the other picture is left alone");
+        // One undo step back to how it was opened.
+        c.undo();
+        assert_eq!(bytes(&c.layers[0].shapes[0]), [7]);
+    }
+
+    #[test]
+    fn a_drawing_whose_picture_went_is_kept_as_a_new_one() {
+        let (mut c, key) = slide_with_pad();
+        let original = c.layers[1].shapes.remove(0);
+        // Nothing drawn: nothing comes back.
+        assert_eq!(put_back(&mut c, key, [1, 0], &original, None, Some(WHITE), None), Put::Gone);
+        assert!(c.layers.iter().map(|l| l.shapes.len()).eq([1, 0]) && c.undo_log.is_empty());
+        let put = put_back(&mut c, key, [1, 0], &original, Some((vec![1, 2], [4, 4])), Some(WHITE), None);
+        assert_eq!(put, Put::AsNew);
+        let s = c.layers[c.active_layer].shapes.last().unwrap();
+        assert_eq!(bytes(s), [1, 2]);
+        assert!(matches!(s, Shape::Raster { pos: [50.0, 0.0], paper: Some(WHITE), pin: 0, px_size: [4, 4], .. }));
+        c.undo();
+        assert!(c.layers.iter().map(|l| l.shapes.len()).eq([1, 0]), "one undo takes it out again");
     }
 
     /// Straight `ink` over straight `under`, as the screen blends them.
