@@ -132,7 +132,7 @@ pub struct OnScreenNotesApp {
     /// xcap capture, then restore the prior UI state.
     pending_screenshot: Option<PendingShot>,
 
-    /// Active magnifier loupe. `Some` while the user holds `Z`; the
+    /// Active magnifier loupe. `Some` while the user holds its key; the
     /// snapshot is captured once on the rising edge and dropped on
     /// the falling edge, so re-pressing Z grabs a fresh frame.
     loupe: Option<ui::loupe::LoupeState>,

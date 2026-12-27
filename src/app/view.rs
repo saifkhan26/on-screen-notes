@@ -229,6 +229,15 @@ impl OnScreenNotesApp {
         }
     }
 
+    /// Letters go into something being typed or answered, not to the keys.
+    pub(super) fn typing(&self, ctx: &egui::Context) -> bool {
+        self.ws.tool.in_progress_text.is_some()
+            || self.ws.slide_panel.is_renaming()
+            || self.ws.confirm_delete.is_some()
+            || self.ws.confirm_edit.is_some()
+            || ctx.wants_keyboard_input()
+    }
+
     /// The peek key (`canvas.hold_zoom_to_selection`): pressed, the view
     /// glides to the selection (the whole slide with nothing selected);
     /// held a moment and let go, it glides back. A quick tap stays.
@@ -236,19 +245,9 @@ impl OnScreenNotesApp {
         /// Shorter than this is a tap, which keeps the new view.
         const TAP: std::time::Duration = std::time::Duration::from_millis(300);
         let Some(b) = self.hotkeys_cfg.canvas.hold_zoom_to_selection else { return };
-        let typing = self.ws.tool.in_progress_text.is_some()
-            || self.ws.slide_panel.is_renaming()
-            || self.ws.confirm_delete.is_some()
-            || self.ws.confirm_edit.is_some()
-            || ctx.wants_keyboard_input();
-        let held = ctx.input(|i| {
-            let ctrl = i.modifiers.ctrl || i.modifiers.command;
-            // Once going, only the key itself matters.
-            i.key_down(b.key)
-                && (self.ws.peek.is_some() || (b.ctrl == ctrl && b.shift == i.modifiers.shift && b.alt == i.modifiers.alt))
-        });
+        let held = ctx.input(|i| b.held(i, self.ws.peek.is_some()));
         match (&self.ws.peek, held) {
-            (None, true) if !typing => {
+            (None, true) if !self.typing(ctx) => {
                 let target = match self.selection_bounds() {
                     Some(sel) => Some((sel, interaction::zoom_pan::FIT_SELECTION_MAX_ZOOM)),
                     None => self.slide_bounds().map(|all| (all, interaction::zoom_pan::FIT_MAX_ZOOM)),

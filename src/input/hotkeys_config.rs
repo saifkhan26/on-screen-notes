@@ -46,6 +46,13 @@ impl Binding {
             && self.alt   == mods.alt
     }
 
+    /// Whether this binding, one that does something for as long as it is
+    /// held, is held now. Once it is `going` only the key itself matters:
+    /// letting go of its Shift first does not end it.
+    pub fn held(&self, i: &egui::InputState, going: bool) -> bool {
+        i.key_down(self.key) && (going || self.matches(self.key, i.modifiers))
+    }
+
     /// How the binding reads to the user, e.g. "Ctrl+R" or "Ctrl+↑".
     pub fn label(&self) -> String {
         use egui::Key as K;
@@ -306,6 +313,8 @@ pub struct ToolSection {
     #[serde(default = "d_ellipse")]        pub ellipse: String,
     #[serde(default = "d_arrow")]          pub arrow: String,
     #[serde(default = "d_freehand_arrow")] pub freehand_arrow: String,
+    /// Held: a magnifier round the pointer, gone when let go.
+    #[serde(default = "d_magnifier")]      pub magnifier: String,
     // Unbound until set: the empty string binds nothing.
     #[serde(default)] pub line: String,
     /// Dashed or solid border for new rectangles, ellipses, lines and
@@ -326,6 +335,7 @@ impl Default for ToolSection {
             select: d_select(),
             eyedropper: d_eyedropper(), rect: d_rect(), ellipse: d_ellipse(),
             arrow: d_arrow(), freehand_arrow: d_freehand_arrow(),
+            magnifier: d_magnifier(),
             line: String::new(), dashed_border: String::new(), filled_shape: String::new(),
         }
     }
@@ -346,6 +356,7 @@ fn d_rect()           -> String { "r".into() }
 fn d_ellipse()        -> String { "o".into() }
 fn d_arrow()          -> String { "a".into() }
 fn d_freehand_arrow() -> String { "shift+a".into() }
+fn d_magnifier()      -> String { "z".into() }
 
 /// Canvas-level shortcuts (undo / nav / view / freeze / layer opacity).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -791,8 +802,9 @@ fn d_media_next_drawing() -> String { "shift+period".into() }
 /// box or the selection; 17 filled shapes, and the Fill tool's key gone
 /// with the tool; 18 flipping the view; 21 going from drawing to drawing
 /// in a video or GIF; 22 locking every slide at once, and a new slide's
-/// key bound (`upgrade_22_line`) now that the next-slide key adds none.
-const FORMAT: u32 = 22;
+/// key bound (`upgrade_22_line`) now that the next-slide key adds none;
+/// 23 the magnifier's key, always Z before.
+const FORMAT: u32 = 23;
 
 /// Top-level hotkeys file shape.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -843,6 +855,7 @@ pub struct ToolBindings {
     pub ellipse: Option<Binding>,
     pub arrow: Option<Binding>,
     pub freehand_arrow: Option<Binding>,
+    pub magnifier: Option<Binding>,
     pub line: Option<Binding>,
     pub dashed_border: Option<Binding>,
     pub filled_shape: Option<Binding>,
@@ -1043,6 +1056,7 @@ impl HotkeysConfig {
                 ellipse:        p("tool.ellipse",        &self.tool.ellipse),
                 arrow:          p("tool.arrow",          &self.tool.arrow),
                 freehand_arrow: p("tool.freehand_arrow", &self.tool.freehand_arrow),
+                magnifier:      p("tool.magnifier",      &self.tool.magnifier),
                 line:           p("tool.line",           &self.tool.line),
                 dashed_border:  p("tool.dashed_border",  &self.tool.dashed_border),
                 filled_shape:   p("tool.filled_shape",   &self.tool.filled_shape),
@@ -1508,6 +1522,7 @@ fn note(section: &str, key: &str) -> Option<String> {
         ("tool", "ellipse")        => "Ellipse",
         ("tool", "arrow")          => "Arrow (again: straight, curved, right angles)",
         ("tool", "freehand_arrow") => "Freehand arrow",
+        ("tool", "magnifier")      => "Hold: magnifier round the pointer (the wheel zooms it)",
         ("tool", "line")           => "Line",
         ("tool", "dashed_border")  => "Dashed / solid border for new rectangles, ellipses, lines, arrows",
         ("tool", "filled_shape")   => "Filled / outlined rectangles and ellipses (the selected ones too)",
@@ -1840,6 +1855,44 @@ mod tests {
     }
 
     #[test]
+    fn the_magnifier_has_a_key_of_its_own() {
+        let z = |c: &HotkeysConfig| c.parsed().tool.magnifier.map(|b| (b.key, b.ctrl, b.shift));
+        assert_eq!(z(&HotkeysConfig::default()), Some((egui::Key::Z, false, false)), "as before it could be set");
+        // Undo and redo are not it.
+        let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+        let b = HotkeysConfig::default().parsed().tool.magnifier.unwrap();
+        assert!(!b.matches(egui::Key::Z, ctrl) && !b.matches(egui::Key::Z, egui::Modifiers { shift: true, ..ctrl }));
+
+        // Held: exactly its keys start it, the key alone keeps it up.
+        let ctx = egui::Context::default();
+        let frame = |down: bool, modifiers: egui::Modifiers| {
+            let ev = egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed: down, repeat: false, modifiers };
+            ctx.begin_pass(egui::RawInput { events: vec![ev], modifiers, ..Default::default() });
+            let shift_z = parse("shift+z").unwrap();
+            let held = ctx.input(|i| (b.held(i, false), shift_z.held(i, false), shift_z.held(i, true)));
+            let _ = ctx.end_pass();
+            held
+        };
+        let shift = egui::Modifiers::SHIFT;
+        assert_eq!(frame(true, shift), (false, true, true));
+        assert_eq!(frame(true, egui::Modifiers::NONE), (true, false, true), "Shift let go first");
+        assert_eq!(frame(true, ctrl), (false, false, true));
+        assert_eq!(frame(false, shift), (false, false, false));
+
+        // A file from before gets the line; one that has it already, put
+        // there by hand while it still did nothing, keeps it as it is.
+        let old = "version = 22\n\n[tool]\npen = \"p\"\n";
+        let new = add_missing_keys(&upgrade_text(old, 22));
+        assert!(new.contains("\nmagnifier = \"z\" ") && new.contains("# Hold: magnifier"), "{new}");
+        let old = "version = 22\n\n[tool]\npen = \"p\"\nmagnifier = \"shift+z\"\n";
+        let new = add_missing_keys(&upgrade_text(old, 22));
+        assert_eq!(new.matches("magnifier").count(), 1, "{new}");
+        let cfg: HotkeysConfig = toml::from_str(&new).unwrap();
+        assert_eq!((cfg.version, z(&cfg)), (FORMAT, Some((egui::Key::Z, false, true))));
+        assert_eq!(cfg.clashes(), vec![]);
+    }
+
+    #[test]
     fn button_actions_start_unbound_and_take_any_key() {
         let keys = HotkeysConfig::default().parsed();
         assert!(keys.arrange.align_left.is_none() && keys.toolbar.colour[0].is_none() && keys.tool.line.is_none());
@@ -1883,7 +1936,7 @@ mod tests {
         // user's choice by now.
         let up = upgrade_text(FORMAT_2, 2);
         assert!(up.contains("toggle_overlay = \"ctrl+shift+n\""));
-        assert!(up.contains("version = 22"));
+        assert!(up.contains("version = 23"));
 
         let new = add_missing_keys(&up);
         let cfg: HotkeysConfig = toml::from_str(&new).unwrap();
@@ -1892,7 +1945,7 @@ mod tests {
         assert_eq!(cfg.tool.pen, "q");
         // What was there stays as written, the new lines go at the end of
         // their section and new sections at the end of the file.
-        assert!(new.starts_with("# On-Screen Notes — hotkeys.toml\n\nversion = 22\n\n[global]\ntoggle_overlay = \"ctrl+shift+n\"\n"));
+        assert!(new.starts_with("# On-Screen Notes — hotkeys.toml\n\nversion = 23\n\n[global]\ntoggle_overlay = \"ctrl+shift+n\"\n"));
         assert!(new.contains("pencil = \"b\"\n# Added by an update; \"\" leaves an action unbound.\nmarker = \"m\" "));
         assert!(new.contains("pen = \"q\"  # mine\n"));
         assert!(new.contains("  # Filled / outlined rectangles and ellipses (the selected ones too)\n\n[canvas]\nundo = \"ctrl+z\"\n# Added"));
@@ -1929,7 +1982,7 @@ mod tests {
     fn format_3_files_gain_the_nudge_keys() {
         let old = "version = 3\n\n[canvas]\nprev_canvas = \"alt+a\"\nsend_back = \"\"\n\n[arrange]\nalign_left = \"ctrl+arrowleft\"\n";
         let new = add_missing_keys(&upgrade_text(old, 3));
-        assert!(new.starts_with("version = 22\n\n[canvas]\nprev_canvas = \"alt+a\"\nsend_back = \"\"\n# Added by an update"));
+        assert!(new.starts_with("version = 23\n\n[canvas]\nprev_canvas = \"alt+a\"\nsend_back = \"\"\n# Added by an update"));
         let cfg: HotkeysConfig = toml::from_str(&new).unwrap();
         assert_eq!(cfg.version, FORMAT);
         assert_eq!((cfg.canvas.prev_canvas.as_str(), cfg.canvas.send_back.as_str()), ("alt+a", ""));
@@ -2066,7 +2119,7 @@ mod tests {
         assert_eq!(
             new,
             "# On-Screen Notes — hotkeys.toml\n\n\
-             version = 22\n\n\
+             version = 23\n\n\
              [global]\n\
              toggle_overlay = \"ctrl+alt+shift+n\"\n\
              screenshot = \"F9\"\n\
@@ -2087,13 +2140,13 @@ mod tests {
     #[test]
     fn upgrade_without_a_global_section_records_the_format() {
         let new = upgrade_text("[canvas]\r\nundo = \"ctrl+z\"\r\n", 0);
-        assert_eq!(new, "version = 22\r\n\r\n[canvas]\r\nundo = \"ctrl+z\"\r\n");
+        assert_eq!(new, "version = 23\r\n\r\n[canvas]\r\nundo = \"ctrl+z\"\r\n");
         let cfg: HotkeysConfig = toml::from_str(&new).unwrap();
         assert_eq!(cfg.global.toggle_overlay, "ctrl+alt+shift+n");
 
         let new = upgrade_text("version = 1", 1);
-        assert_eq!(new, "version = 22");
-        assert_eq!(upgrade_text("", 0), "version = 22\n");
+        assert_eq!(new, "version = 23");
+        assert_eq!(upgrade_text("", 0), "version = 23\n");
     }
 
     /// The Fill tool is gone: a file from before 17 loses its key, so the
@@ -2102,13 +2155,13 @@ mod tests {
     fn format_16_files_lose_the_fill_key() {
         let old = "version = 16\n\n[tool]\npen = \"p\"\nfill = \"f\"  # Fill\nlaser = \"l\"\n";
         let up = upgrade_text(old, 16);
-        assert_eq!(up, "version = 22\n\n[tool]\npen = \"p\"\nlaser = \"l\"\n");
+        assert_eq!(up, "version = 23\n\n[tool]\npen = \"p\"\nlaser = \"l\"\n");
         let new = add_missing_keys(&up);
         assert!(new.contains("filled_shape = \"\""), "{new}");
         let cfg: HotkeysConfig = toml::from_str(&new).unwrap();
         assert_eq!(cfg.tool.laser, "l");
         // A file already at 17 keeps what it says.
-        assert_eq!(upgrade_text("version = 17\n[tool]\nfill = \"f\"\n", 17), "version = 22\n[tool]\nfill = \"f\"\n");
+        assert_eq!(upgrade_text("version = 17\n[tool]\nfill = \"f\"\n", 17), "version = 23\n[tool]\nfill = \"f\"\n");
     }
 
     /// Format 22: the new-slide key, unbound until then, gets its default
@@ -2131,11 +2184,11 @@ mod tests {
         assert_eq!(cfg.version, FORMAT);
         assert_eq!((cfg.canvas.new_slide.as_str(), cfg.canvas.lock_all_slides.as_str()), ("ctrl+n", "ctrl+shift+r"));
         // No note: the value alone changes.
-        assert_eq!(upgrade_text("version = 21\n[canvas]\nnew_slide = ''\n", 21), "version = 22\n[canvas]\nnew_slide = \"ctrl+n\"\n");
+        assert_eq!(upgrade_text("version = 21\n[canvas]\nnew_slide = ''\n", 21), "version = 23\n[canvas]\nnew_slide = \"ctrl+n\"\n");
         // A key the user chose stays.
-        assert_eq!(upgrade_text("version = 21\n[canvas]\nnew_slide = \"insert\"  # mine\n", 21), "version = 22\n[canvas]\nnew_slide = \"insert\"  # mine\n");
+        assert_eq!(upgrade_text("version = 21\n[canvas]\nnew_slide = \"insert\"  # mine\n", 21), "version = 23\n[canvas]\nnew_slide = \"insert\"  # mine\n");
         // Unbound again after the upgrade, it stays unbound.
-        assert_eq!(upgrade_text("version = 22\n[canvas]\nnew_slide = \"\"\n", 22), "version = 22\n[canvas]\nnew_slide = \"\"\n");
+        assert_eq!(upgrade_text("version = 22\n[canvas]\nnew_slide = \"\"\n", 22), "version = 23\n[canvas]\nnew_slide = \"\"\n");
     }
 
     #[test]

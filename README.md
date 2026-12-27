@@ -607,6 +607,7 @@ All hotkeys (globals + in-overlay shortcuts) are configurable via
 | Zoom to fit everything on the slide | `Ctrl+1` |
 | Zoom to the selection (nothing selected: the whole slide) | `Ctrl+2` |
 | Look at the selection while held, back when let go (a quick tap stays) | hold `C` |
+| Magnifier round the pointer while held: the screen behind and your drawing, live; scroll zooms it 1.5–12× (`magnifier` under `[tool]`) | hold `Z` |
 | Flip the view left to right / upside down, and back (view only) | `F` / `Shift+F` |
 | Reset active layer position | `Ctrl+Shift+0` |
 | Reset active layer zoom | `Ctrl+Shift+9` |
@@ -688,6 +689,7 @@ rect       = "r"
 ellipse    = "o"
 arrow      = "a"
 freehand_arrow = "shift+a"
+magnifier  = "z"
 
 [canvas]
 undo          = "ctrl+z"

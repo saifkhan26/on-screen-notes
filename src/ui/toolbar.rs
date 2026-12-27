@@ -853,7 +853,7 @@ fn fixed_help_sections(keys: &ParsedHotkeys) -> Vec<HelpSection> {
             ("Lasso capture (screen to picture)", k(t.lasso_select)),
             ("Select",                      k(t.select)),
             ("Eyedropper (one pick)",       k(t.eyedropper)),
-            ("Magnifier loupe",             s("hold Z (wheel zooms)")),
+            ("Magnifier loupe",             t.magnifier.map_or_else(|| s("—"), |b| format!("hold {} (wheel zooms)", b.label()))),
         ]),
         ("Text & lasso", vec![
             ("Text: commit / new line",     s("Enter / Shift+Enter")),

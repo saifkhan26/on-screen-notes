@@ -259,30 +259,26 @@ impl OnScreenNotesApp {
         }
     }
 
-    /// The magnifier loupe while Z is held (not Ctrl+Z): start it, feed it the
-    /// screen behind the window, drop it on release.
+    /// The magnifier loupe while its key (`tool.magnifier`) is held: start
+    /// it, feed it the screen behind the window, drop it on release.
     pub(super) fn update_loupe(&mut self, ctx: &egui::Context) {
-        // ---- Magnifier loupe (Z-held modal) -----------------------------
+        // ---- Magnifier loupe (held modal) -------------------------------
         // Rising edge → start the live loupe, which captures the screen
         // under the window on a worker thread and uploads each frame as
         // a texture. Falling edge → drop the state so the GPU memory
         // is reclaimed. Captures cost ~30 ms; keeping them off the UI
         // thread keeps the loupe at full overlay refresh while held.
-        //
-        // Gated on !ctrl so Ctrl+Z (undo) and Ctrl+Shift+Z (redo) do
-        // not accidentally arm the loupe.
         {
-            let z_held = ctx.input(|i| i.key_down(egui::Key::Z));
-            let z_ctrl = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
-            // A "z" typed into a slide name is not the loupe.
-            let z_modal = z_held && !z_ctrl && !self.ws.slide_panel.is_renaming();
-            if z_modal && self.loupe.is_none() {
+            let going = self.loupe.is_some();
+            let held = self.hotkeys_cfg.tool.magnifier.is_some_and(|b| ctx.input(|i| b.held(i, going)));
+            // A "z" typed into a label or a name is not the loupe.
+            if held && !going && !self.typing(ctx) {
                 match ui::loupe::LoupeState::start_live(ctx, self.osn_hwnd) {
                     Ok(l) => self.loupe = Some(l),
                     Err(e) => log::warn!("loupe capture failed: {e}"),
                 }
             }
-            if !z_modal && self.loupe.is_some() {
+            if !held {
                 self.loupe = None;
             }
             // Drain any new frame the worker has produced and push

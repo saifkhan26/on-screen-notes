@@ -1,4 +1,4 @@
-//! Magnifier loupe — a held-Z modal magnifier showing a live view of
+//! Magnifier loupe — a magnifier shown while its key is held, a live view of
 //! the desktop sampled around the cursor.
 //!
 //! Each frame is the screen under the OSN window's client area, taken
