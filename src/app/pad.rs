@@ -342,6 +342,15 @@ impl OnScreenNotesApp {
             }
         }
         self.ws.tool.pad_open = self.ws.pad.is_open();
+        // Between strokes, what the lightest touch would lay: the ring at
+        // the pointer grows from there as the pen presses.
+        self.ws.tool.pad_reach = self.ws.tool.pad_open.then(|| {
+            let drawn = self.ws.pad.edit.as_ref().and_then(|e| e.walk.as_ref()?.reach());
+            drawn.unwrap_or_else(|| {
+                let (brush, r_max) = self.pad_brush(false);
+                brush.radius(r_max, 0.0, 1.0)
+            })
+        });
         if !self.ws.tool.pad_open {
             self.ws.tool.pending_pad_erase = None;
         }
@@ -758,6 +767,18 @@ impl OnScreenNotesApp {
         Some((put, png.or(there)))
     }
 
+    /// The brush the tool draws with on a pad (`erase`: Ctrl is held), and
+    /// its full radius in screen points.
+    fn pad_brush(&self, erase: bool) -> (Brush, f32) {
+        let tool = &self.ws.tool;
+        // The tool's size is on screen: a diameter, the eraser's a radius.
+        if erase || tool.kind == ToolKind::Eraser {
+            (Brush::Eraser, tool.size.max(2.0))
+        } else {
+            (Brush::of_style(tool.style), tool.size * 0.5)
+        }
+    }
+
     /// A pen or mouse step, in canvas units. `true` when the pad took it:
     /// a pad is open, or a press outside one just put it away.
     pub(super) fn pad_pointer(&mut self, ev: PenEvent, erase: bool) -> bool {
@@ -787,12 +808,10 @@ impl OnScreenNotesApp {
             o.held.push((ev, erase));
             return true;
         }
-        let brush = if erase || self.ws.tool.kind == ToolKind::Eraser { Brush::Eraser } else { Brush::of_style(self.ws.tool.style) };
+        let (brush, on_screen) = self.pad_brush(erase);
         let brush_grain = self.config.pad_brush_grain.get(brush);
         let paper_grain = self.config.pad_grain;
-        // The tool's size is on screen: a diameter, the eraser's a radius.
         let zoom = self.canvases.active().zoom.max(1e-3);
-        let on_screen = if brush == Brush::Eraser { self.ws.tool.size.max(2.0) } else { self.ws.tool.size * 0.5 };
         let color = self.ws.tool.color;
         // The settings' pressure curve, as ink off a pad takes it.
         let curve = crate::canvas::stroke::pressure_curve();

@@ -85,7 +85,7 @@ pub enum Brush {
     Pencil,
     /// Takes paint away: to clear on a pad (its paper shows) or a picture
     /// with see-through parts; on an opaque picture with no paper, back
-    /// to white (`pad_gpu::Session::erase_white`).
+    /// to white (`pad_gpu::Session::erase_white`). Pressure sets its width.
     Eraser,
     /// A felt tip: one width whatever the pressure, `MARKER_ALPHA` of the
     /// colour. Within a stroke the strongest stamp wins, so crossing
@@ -132,14 +132,13 @@ impl Brush {
 
     /// A stamp's radius in pixels at pressure `p` (0..1, after the
     /// pressure curve), for a brush whose full radius is `r_max` pixels,
-    /// `px` pixels making a screen point. The pen and pencil follow
-    /// pressure as ink does off a pad (`stroke::width_at_pressure`), never
-    /// thinner than a pixel; the eraser reaches between half and all of
-    /// its size; the marker and the airbrush are always their size.
+    /// `px` pixels making a screen point. The pen, the pencil and the
+    /// eraser follow pressure as ink does off a pad
+    /// (`stroke::width_at_pressure`), never thinner than a pixel; the
+    /// marker and the airbrush are always their size.
     pub fn radius(self, r_max: f32, p: f32, px: f32) -> f32 {
         match self {
-            Brush::Pen | Brush::Pencil => 0.5 * crate::canvas::stroke::width_at_pressure(2.0 * r_max, p, px),
-            Brush::Eraser => r_max * (0.5 + 0.5 * p.clamp(0.0, 1.0)),
+            Brush::Pen | Brush::Pencil | Brush::Eraser => 0.5 * crate::canvas::stroke::width_at_pressure(2.0 * r_max, p, px),
             Brush::Marker | Brush::Airbrush => r_max,
         }
         .max(0.5)
@@ -564,6 +563,12 @@ impl Walk {
 
     fn radius(&self, p: f32) -> f32 {
         self.brush.radius(self.r_max, p, self.px)
+    }
+
+    /// How far it reaches from where the pen is now, pressed as it is, in
+    /// screen points: the size of the ring at the pointer.
+    pub fn reach(&self) -> Option<f32> {
+        self.last.map(|(_, p)| self.radius(p) / self.px)
     }
 
     /// The brush it lays.
@@ -1256,12 +1261,34 @@ mod tests {
             let ink = width_at_pressure(20.0, p, 1.0);
             assert_eq!(Brush::Pen.radius(10.0, p, 1.0), 0.5 * ink, "{p}");
             assert_eq!(Brush::Pencil.radius(10.0, p, 1.0), 0.5 * ink, "the pencil only softens the edge");
+            assert_eq!(Brush::Eraser.radius(10.0, p, 1.0), 0.5 * ink, "the eraser is pressed like the pen");
         }
         assert!(Brush::Pen.radius(10.0, 0.1, 1.0) < Brush::Pen.radius(10.0, 1.0, 1.0));
         // Zoomed out the floor is a screen point's, as ink's.
         assert_eq!(Brush::Pen.radius(10.0, 0.0, 4.0), 0.5 * (0.8 * 4.0));
         // Never thinner than a pixel, however far zoomed in.
         assert!(Brush::Pen.radius(0.1, 0.0, 0.01) >= 0.5);
+    }
+
+    /// The ring at the pointer is as wide as what the pen lays there, in
+    /// screen points, and follows a pen that only presses harder.
+    #[test]
+    fn a_strokes_reach_grows_with_the_pressure() {
+        // 20 screen points across, 4 pad pixels to a point.
+        let reach = |brush, pressures: &[f32]| {
+            let mut w = Walk::new(brush, 40.0, 4.0);
+            let mut out = Vec::new();
+            for &p in pressures {
+                w.step([50.0, 50.0], p, &mut out);
+            }
+            w.reach()
+        };
+        assert_eq!(reach(Brush::Pen, &[]), None, "the pen is not down yet");
+        assert_eq!(reach(Brush::Pen, &[0.25]), Some(2.5));
+        assert_eq!(reach(Brush::Pen, &[0.25, 0.5]), Some(5.0));
+        assert_eq!(reach(Brush::Pencil, &[0.25, 1.0]), Some(10.0));
+        assert_eq!(reach(Brush::Eraser, &[0.25, 0.5]), Some(5.0));
+        assert_eq!(reach(Brush::Marker, &[0.1]), Some(10.0), "one width whatever the pressure");
     }
 
     #[test]

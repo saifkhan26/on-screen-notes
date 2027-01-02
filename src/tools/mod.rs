@@ -311,6 +311,10 @@ pub struct ActiveTool {
     /// the pen's style picks the pad's brush, and lasso erase rubs out
     /// the pad's pixels instead of ink (`pending_pad_erase`).
     pub pad_open: bool,
+    /// Radius, in screen points, of what the pen lays on the open pad at
+    /// its pressure now, the lightest touch's between strokes; set by the
+    /// app each frame. The ring at the pointer follows it. `None` off a pad.
+    pub pad_reach: Option<f32>,
     /// Lasso erase closed a shape over an open pad: the app rubs out the
     /// pad's pixels inside it (canvas-local points). Cleared once used.
     pub pending_pad_erase: Option<Vec<[f32; 2]>>,
@@ -392,6 +396,7 @@ impl ActiveTool {
             shape_snap: cfg.shape_snap,
             snap: SnapState::default(),
             pad_open: false,
+            pad_reach: None,
             pending_pad_erase: None,
             pad_only_brush: None,
             select_press: None,
@@ -630,8 +635,12 @@ impl ActiveTool {
 
     /// Radius, in screen points, of the ring that previews the tool at
     /// the pointer: the widest line a pen-down would draw, or how far
-    /// the eraser reaches.
+    /// the eraser reaches. On an open pad, as wide as the pen's pressure
+    /// makes the stroke (`pad_reach`).
     pub fn cursor_radius(&self, zoom: f32) -> f32 {
+        if let Some(r) = self.pad_reach {
+            return r.max(2.0);
+        }
         match self.kind {
             ToolKind::Pen => (self.size * 0.5).max(2.0),
             ToolKind::Eraser => self.size.max(2.0),
@@ -1569,6 +1578,11 @@ mod tests {
         tool.kind = ToolKind::Pen;
         assert_eq!(tool.cursor_radius(4.0), 4.0, "an 8 px line, whatever the zoom");
         assert_eq!(tool.cursor_radius(0.5), 4.0);
+        tool.pad_reach = Some(3.0);
+        assert_eq!(tool.cursor_radius(4.0), 3.0, "a pad stroke's width where the pen is");
+        tool.pad_reach = Some(0.4);
+        assert_eq!(tool.cursor_radius(4.0), 2.0, "never too small to see");
+        tool.pad_reach = None;
         tool.kind = ToolKind::FreehandArrow;
         assert_eq!(tool.cursor_radius(4.0), 16.0, "the arrow keeps canvas units");
     }
